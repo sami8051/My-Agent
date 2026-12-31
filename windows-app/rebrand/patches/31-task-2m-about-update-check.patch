@@ -1,0 +1,204 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index caeec1c..1515d3b 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -123,6 +123,7 @@ import {
+   readKeeperState,
+   writeStopMarker,
+ } from './myagent/keeper.mjs';
++import { readAbout, startUpdateCheck } from './myagent/about.mjs';
+ 
+ trustSystemCertificates();
+ 
+@@ -4827,6 +4828,14 @@ async function runTestProfilePages(hook) {
+     } catch (error) {
+       result.aboutError = String(error?.message || error);
+     }
++    try {
++      result.aboutCheck = await window.webContents.executeJavaScript(
++        'window.myAgentDesktop.aboutCheck()',
++        true,
++      );
++    } catch (error) {
++      result.aboutCheckError = String(error?.message || error);
++    }
+     if (hook.appViewShots) {
+       try {
+         result.appView = await runTestAppViewScenario({
+@@ -5714,21 +5723,25 @@ else {
+           if (typeof manifest.releaseTag === 'string' && /^nod-v\d/.test(manifest.releaseTag))
+             nod = manifest.releaseTag.replace(/^nod-v/, '');
+         } catch {}
+-        let file = join(app.getPath('exe'), '..', 'updater', 'last-result.json');
+-        if (testInstall && typeof process.env.MY_AGENT_TEST_UPDATER_RESULT === 'string')
+-          file = process.env.MY_AGENT_TEST_UPDATER_RESULT;
+-        let lastLook = null;
+-        let n8nVersion = '';
+-        let lastResult = '';
+-        try {
+-          const parsed = JSON.parse(await readFile(file, 'utf8'));
+-          if (parsed && typeof parsed === 'object') {
+-            if (typeof parsed.at === 'string') lastLook = parsed.at;
+-            if (typeof parsed.n8n === 'string') n8nVersion = parsed.n8n;
+-            if (typeof parsed.result === 'string') lastResult = parsed.result;
+-          }
+-        } catch {}
+-        return { myAgent: app.getVersion(), nod, n8n: n8nVersion, lastLook, lastResult };
++        const info = await readAbout({
++          myAgent: app.getVersion(),
++          nod,
++          appData: app.getPath('appData'),
++          testInstall,
++          env: process.env,
++        });
++        const n8nVersion = info.automation;
++        return {
++          myAgent: info.myAgent,
++          nod: info.nod,
++          n8n: n8nVersion,
++          lastLook: info.lastLook,
++          lastResult: info.lastResult,
++        };
++      });
++      ipcMain.handle('myagent:about:check', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return startUpdateCheck({ testInstall, env: process.env });
+       });
+       ipcMain.handle('myagent:apps:list', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 29ea8bf..f6c224f 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -147,6 +147,7 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     onClosed: (listener) => subscribe('myagent:apps:closed', listener),
+   },
+   about: () => invoke('myagent:about'),
++  aboutCheck: () => invoke('myagent:about:check'),
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/web/components/settings-preferences.tsx b/src/web/components/settings-preferences.tsx
+index 2ee687f..7ba428e 100644
+--- a/src/web/components/settings-preferences.tsx
++++ b/src/web/components/settings-preferences.tsx
+@@ -21,7 +21,7 @@ import {
+   setDesktopZoomFactor,
+ } from '../lib/desktop';
+ import { savePreferences } from '../lib/preferences';
+-import { myAgentAbout, type MyAgentAbout } from '../lib/myagent-desktop';
++import { myAgentAbout, myAgentCheckUpdate, type MyAgentAbout } from '../lib/myagent-desktop';
+ import { localeRegion } from '../../shared/date-locale';
+ import { legalLinks } from '../../shared/onboarding';
+ import { LicencesDialog } from './licences';
+@@ -186,6 +186,8 @@ export function GeneralPreferences({
+   const [error, setError] = useState('');
+   const [licencesOpen, setLicencesOpen] = useState(false);
+   const [about, setAbout] = useState<MyAgentAbout | null>(null);
++  const [checking, setChecking] = useState(false);
++  const [checkError, setCheckError] = useState('');
+   const controller = useRef<AbortController | null>(null);
+   const active = useRef(true);
+   const id = useId();
+@@ -208,6 +210,36 @@ export function GeneralPreferences({
+       live = false;
+     };
+   }, [desktop]);
++  async function checkNow() {
++    if (checking) return;
++    setChecking(true);
++    setCheckError('');
++    const before = about?.lastLook ?? '';
++    try {
++      const started = await myAgentCheckUpdate();
++      if (!started.ok) {
++        setCheckError(started.message || 'The update check could not be started.');
++        setChecking(false);
++        return;
++      }
++      const until = Date.now() + 10 * 60 * 1000;
++      while (Date.now() < until) {
++        await new Promise((resolve) => setTimeout(resolve, 2000));
++        if (!active.current) return;
++        const next = await myAgentAbout();
++        if (next && next.lastLook && next.lastLook !== before) {
++          setAbout(next);
++          setChecking(false);
++          return;
++        }
++      }
++      setChecking(false);
++      setCheckError('The update check is still running. Its result shows here after it ends.');
++    } catch {
++      setChecking(false);
++      setCheckError('The update check could not be started.');
++    }
++  }
+   useSettingsDraft('general', { changes: [], busy, save: async () => !busy, discard: () => {} });
+   async function save(change: Partial<AccountPreferences>) {
+     if (controller.current) return;
+@@ -401,9 +433,23 @@ export function GeneralPreferences({
+             <SettingRow
+               label="Last update check"
+               description={
+-                about.lastLook ? new Date(about.lastLook).toLocaleString() : 'Not checked yet'
++                checking
++                  ? 'Checking…'
++                  : about.lastLook
++                    ? new Date(about.lastLook).toLocaleString()
++                    : 'Not checked yet'
+               }
+-            />
++            >
++              <Button
++                variant="outline"
++                size="sm"
++                disabled={checking}
++                onClick={() => void checkNow()}
++              >
++                {checking ? 'Checking…' : 'Check now'}
++              </Button>
++            </SettingRow>
++            {checkError && <Notice>{checkError}</Notice>}
+             {about.lastResult && (
+               <SettingRow label="Last update result" description={about.lastResult} />
+             )}
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 751c707..1758658 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -90,8 +90,11 @@ export type MyAgentDesktopBridge = {
+     onClosed(listener: (value: { id: string; reason: string }) => void): () => void;
+   };
+   about(): Promise<MyAgentAbout>;
++  aboutCheck(): Promise<MyAgentCheckUpdate>;
+ };
+ 
++export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; message?: string };
++
+ export type MyAgentAbout = {
+   myAgent: string;
+   nod: string;
+@@ -112,6 +115,22 @@ export async function myAgentAbout(): Promise<MyAgentAbout | null> {
+   }
+ }
+ 
++export async function myAgentCheckUpdate(): Promise<MyAgentCheckUpdate> {
++  const bridge = (
++    window as unknown as { myAgentDesktop?: { aboutCheck?: () => Promise<MyAgentCheckUpdate> } }
++  ).myAgentDesktop;
++  if (typeof bridge?.aboutCheck !== 'function')
++    return { ok: false, message: 'The update check is not available in this window.' };
++  try {
++    const value = await bridge.aboutCheck();
++    return value && typeof value === 'object'
++      ? value
++      : { ok: false, message: 'The update check could not be started.' };
++  } catch {
++    return { ok: false, message: 'The update check could not be started.' };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')

@@ -359,6 +359,8 @@ test('the real app window reaches its desktop functions on every menu and Settin
     const resultFile = path.join(base, 'pages-result.json');
     const updaterAt = '2026-12-31T03:00:00Z';
     const updaterResultFile = path.join(base, 'last-result.json');
+    const schtasksLog = path.join(base, 'schtasks-calls.jsonl');
+    const dockerLog = path.join(base, 'docker-calls.jsonl');
     fs.writeFileSync(
       updaterResultFile,
       `${JSON.stringify({ at: updaterAt, myAgent: '0.11.4', nod: '0.11.4', n8n: '1.42.0', result: 'n8n 1.42.0 was updated. Nod 0.11.4 is current.' })}\n`,
@@ -370,6 +372,12 @@ test('the real app window reaches its desktop functions on every menu and Settin
       MY_AGENT_TEST_STANDIN: standin.origin,
       MY_AGENT_TEST_RESULT: resultFile,
       MY_AGENT_TEST_UPDATER_RESULT: updaterResultFile,
+      MY_AGENT_TEST_SCHTASKS: path.join(import.meta.dirname, 'fake-schtasks.mjs'),
+      FAKE_SCHTASKS_LOG: schtasksLog,
+      MY_AGENT_TEST_DOCKER: path.join(import.meta.dirname, 'fake-docker.mjs'),
+      FAKE_DOCKER_LOG: dockerLog,
+      FAKE_DOCKER_STARTED_AT: '2026-01-01T00:00:00Z',
+      FAKE_DOCKER_VERSION: '1.42.0',
     });
     const done = await waitFor(() => fs.existsSync(resultFile), 120_000, 200);
     assert.equal(done, true, `the app did not write its page results: ${running.output()}`);
@@ -457,6 +465,27 @@ test('the real app window reaches its desktop functions on every menu and Settin
     assert.equal(result.about.n8n, '1.42.0', 'n8n version');
     assert.equal(result.about.lastLook, updaterAt, 'last look time');
     assert.match(result.about.lastResult, /n8n 1\.42\.0 was updated/, 'last result text');
+    // Check now starts only the fixed nightly task, through the fake scheduler.
+    assert.equal(result.aboutCheckError, undefined, `aboutCheck() failed: ${result.aboutCheckError}`);
+    assert.deepEqual(result.aboutCheck, { ok: true }, 'Check now did not start the task');
+    const taskCalls = fs
+      .readFileSync(schtasksLog, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      taskCalls,
+      [
+        ['/Query', '/TN', 'My Agent nightly update'],
+        ['/Run', '/TN', 'My Agent nightly update'],
+      ],
+      'Check now must use only the fixed task name with no other arguments',
+    );
+    assert.match(
+      fs.readFileSync(dockerLog, 'utf8'),
+      /com\.docker\.compose\.project=my-agent/,
+      'the About handler did not read the running container from the fake Docker',
+    );
   } finally {
     if (running?.child?.pid) killTree(running.child.pid);
     if (standin) await standin.close().catch(() => {});

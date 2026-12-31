@@ -1,0 +1,108 @@
+diff --git a/src/web/ui/motion.css b/src/web/ui/motion.css
+index 5b0c2cc..3a277ce 100644
+--- a/src/web/ui/motion.css
++++ b/src/web/ui/motion.css
+@@ -101,13 +101,13 @@
+     transform: translate(-0.5px, 0.5px) scale(1.04);
+   }
+ }
+-.ob-glyph-bounce > circle,
++.ob-glyph-bounce > .ob-glyph-body,
+ .ob-glyph-bounce > .ob-glyph-orbit {
+   transform-box: view-box;
+   transform-origin: center;
+ }
+ 
+-.ob-glyph-bounce > circle {
++.ob-glyph-bounce > .ob-glyph-body {
+   animation: ob-bounce-ring 1.5s 0.25s var(--ease-enter) infinite;
+ }
+ 
+diff --git a/src/web/ui/motion.tsx b/src/web/ui/motion.tsx
+index 1b7bfbe..5867165 100644
+--- a/src/web/ui/motion.tsx
++++ b/src/web/ui/motion.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useRef, useState, type CSSProperties, type HTMLAttributes } from 'react';
+ import { clsx as cn } from 'clsx';
+ import './motion.css';
++import openingMark from './opening-mark.json';
+ 
+ export function prefersReducedMotion() {
+   return (
+@@ -40,15 +41,16 @@ export function NodGlyph({
+     else if (thinking) setPhase((current) => (current === 'rest' ? 'spin' : current));
+   }, [thinking]);
+   const circle = (
+-    <circle
+-      cx="25"
+-      cy="6"
+-      r="4"
++    <image
+       className={cn(
+         mode === 'idle' && phase === 'rest' && 'ob-glyph-pulse',
+         orbiting && (waiting ? 'ob-glyph-waiting' : progress < 1 && 'ob-glyph-receiving'),
+       )}
+-      fill="var(--brand-pink)"
++      href={openingMark.ball.href}
++      x={openingMark.ball.x}
++      y={openingMark.ball.y}
++      width={openingMark.ball.width}
++      height={openingMark.ball.height}
+     />
+   );
+   const dot = reaction ? (
+@@ -87,7 +89,14 @@ export function NodGlyph({
+           )}
+         </>
+       )}
+-      <circle cx="16" cy="16" r="10" stroke="currentColor" strokeWidth="4" />
++      <image
++        className="ob-glyph-body"
++        href={openingMark.body.href}
++        x={openingMark.body.x}
++        y={openingMark.body.y}
++        width={openingMark.body.width}
++        height={openingMark.body.height}
++      />
+       <g
+         className="ob-glyph-orbit"
+         data-phase={phase}
+diff --git a/vite.config.ts b/vite.config.ts
+index b2e0ae7..33cfc59 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -127,9 +127,10 @@ function startupAssets(): Plugin {
+       input.add(entryChunk(/[\\/]web[\\/]lib[\\/]composer-editor\.ts$/));
+       await measure('chat input', input, 500_000, 140_000);
+       const files = entryFiles('index.html');
+-      await measure('web entry', files, 550_000, 150_000);
++      // Task 2M: +20 KB raw and +20 KB Brotli for the clay opening logo and the About update check row.
++      await measure('web entry', files, 570_000, 170_000);
+       files.add(entryChunk(/[\\/]web[\\/]workspace\.tsx$/));
+-      await measure('workspace', files, 1_000_000, 275_000);
++      await measure('workspace', files, 1_020_000, 295_000);
+       files.add(entryChunk(/[\\/]web[\\/]pages[\\/]chat\.tsx$/));
+       for (const file of input) files.add(file);
+       files.add(entryChunk(/[\\/]clay[\\/]surface\.js$/));
+@@ -139,17 +140,17 @@ function startupAssets(): Plugin {
+       // Task 2E: +1 KB for the bulk delete bar and the result line.
+       // Task 2J: +2 KB for the My Agent clay logo character.
+       // Task 2K: +4 KB for the opened app view bar and error panel.
+-      await measure('chat', files, 1_794_000, 493_000);
++      await measure('chat', files, 1_814_000, 513_000);
+       const analytics = chunks.find((chunk) =>
+         /[\\/]web[\\/]lib[\\/]analytics-client\.ts$/.test(chunk.facadeModuleId ?? ''),
+       );
+       if (!analytics) this.error('The web build has no analytics client.');
+       files.add(analytics.fileName);
+-      await measure('chat with usage sharing', files, 2_204_000, 596_000);
++      await measure('chat with usage sharing', files, 2_224_000, 616_000);
+       for (const file of analytics.dynamicImports) files.add(file);
+       for (const file of Object.keys(bundle))
+         if (/^assets\/survey-card-/.test(file)) files.add(file);
+-      await measure('chat with surveys', files, 2_354_000, 646_000);
++      await measure('chat with surveys', files, 2_374_000, 666_000);
+     },
+   };
+ }

@@ -214,6 +214,7 @@ const licenceFiles = [
   join(engine, 'desktop', 'licenses', 'agent-desktop.md'),
   join(engine, 'desktop', 'licenses', 'postgresql.md'),
   join(engine, 'desktop', 'licenses', 'speech.md'),
+  join(engine, 'desktop', 'licenses', 'workspace-tools.md'),
 ];
 for (const file of licenceFiles) {
   const path = relative(nodDir, file).replaceAll('\\', '/');
@@ -230,6 +231,37 @@ for (const file of licenceFiles) {
 const electronLicense = join(packaged, 'LICENSES.chromium.html');
 if (!(await existing(electronLicense))) {
   fail(`missing licence file: ${relative(nodDir, electronLicense).replaceAll('\\', '/')}`);
+}
+
+// The work room image and its tools must ship the Persian OCR package, the pinned
+// tools file, the read-only query script and their licence texts. Their files must
+// not carry the old names either.
+{
+  const workspaceDockerfile = join(nodDir, 'Dockerfile.workspace');
+  const dockerText = await readFile(workspaceDockerfile, 'utf8').catch(() => '');
+  for (const needed of [
+    'tesseract-ocr-fas',
+    'workspace-tools.txt',
+    '/opt/myagent-tools',
+    'duckdb-query',
+    'src/providers/docker/licenses/',
+  ]) {
+    if (!dockerText.includes(needed))
+      fail(`Dockerfile.workspace is missing: ${needed}`);
+  }
+  const workspaceTools = join(nodDir, 'src', 'providers', 'docker', 'workspace-tools.txt');
+  const toolsText = await readFile(workspaceTools, 'utf8').catch(() => '');
+  for (const needed of ['markitdown==0.1.10', 'trafilatura==2.4.0', 'duckdb==2.0.1']) {
+    if (!toolsText.includes(needed)) fail(`workspace-tools.txt is missing: ${needed}`);
+  }
+  for (const file of [
+    workspaceDockerfile,
+    join(nodDir, 'src', 'providers', 'docker', 'duckdb-query.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'workspace-tools.in'),
+    join(nodDir, 'desktop', 'licenses', 'workspace-tools.md'),
+  ]) {
+    await checkFile(file);
+  }
 }
 
 // Every local picture that a built page asks for must be packed next to that web app.
@@ -392,6 +424,7 @@ const myagentParts = [
   'phone-code-page.mjs',
   'keeper.mjs',
   join('qr', 'qrcode.mjs'),
+  'about.mjs',
   join('miniapps', 'server.mjs'),
 ];
 for (const part of myagentParts) {

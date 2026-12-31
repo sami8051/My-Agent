@@ -184,12 +184,16 @@ async function inputs() {
   const miniappsFiles = await hashMiniapps();
   const rebrandHash = await hashFiles(rebrandFiles);
   const brandHash = await hashFiles(brandFiles);
+  const extensionHash = await hashFiles(await listFiles(join(appRoot, 'extension')));
+  const skillsHash = await hashFiles(await listFiles(join(appRoot, 'skills')));
   const tagCommit = output('git', ['-C', nodSource, 'rev-parse', `${NOD_TAG}^{commit}`]);
   if (!tagCommit) fail(`cannot find tag ${NOD_TAG} in ${nodSource}`);
   const prepareHash = createHash('sha256')
     .update(tagCommit)
     .update(rebrandHash)
     .update(brandHash)
+    .update(extensionHash)
+    .update(skillsHash)
     .update(await hashAbsolute(appFiles))
     .update(miniappsFiles)
     .digest('hex');
@@ -229,6 +233,7 @@ async function prepare(state) {
     ['brand/brand.css', 'src/web/my-agent.css'],
     ['brand/brand.css', 'src/web/my-agent-opening.css'],
     ['brand/brand-setup.css', 'desktop/ui/my-agent-setup.css'],
+    ['brand/opening-mark.json', 'src/web/ui/opening-mark.json'],
   ];
   for (const [from, to] of copies) {
     await mkdir(dirname(join(nodDir, to)), { recursive: true });
@@ -281,6 +286,16 @@ async function prepare(state) {
   });
   // Git for Windows may write patched files with CRLF; keep the source LF like upstream.
   await normalizeLineEndings(nodDir);
+  // The extension and the studio skills of this folder replace the prepared copies,
+  // so a new install never ships the old extension.
+  await rm(join(nodDir, 'extension', 'chrome'), { recursive: true, force: true });
+  await cp(join(appRoot, 'extension'), join(nodDir, 'extension', 'chrome'), { recursive: true });
+  for (const entry of await readdir(join(appRoot, 'skills'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const target = join(nodDir, 'src', 'runtime', 'skills', entry.name);
+    await rm(target, { recursive: true, force: true });
+    await cp(join(appRoot, 'skills', entry.name), target, { recursive: true });
+  }
   await writeFile(join(nodDir, '.myagent-prepared'), `${prepareHash}\n`);
   await writeFile(join(nodDir, '.myagent-root-installed'), `${prepareHash}\n`);
   state.prepare = prepareHash;

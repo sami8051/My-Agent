@@ -79,7 +79,10 @@ test('the extension version is raised and an older connected version asks for a 
   const { extensionNeedsReload, compareExtensionVersions } = await import(
     pathToFileURL(join(nodDir(), 'src', 'web', 'lib', 'extension-version.ts')).href
   );
-  assert.equal(manifest.version, '0.1.1');
+  assert.ok(
+    compareExtensionVersions(manifest.version, '0.1.1') >= 0,
+    `manifest version ${manifest.version} is older than 0.1.1`,
+  );
   assert.equal(compareExtensionVersions('0.1.0', '0.1.1') < 0, true);
   assert.equal(extensionNeedsReload('0.1.0', '0.1.1'), true);
   assert.equal(extensionNeedsReload('0.1.1', '0.1.1'), false);
