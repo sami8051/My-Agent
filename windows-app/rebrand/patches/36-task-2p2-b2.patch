@@ -1,0 +1,2444 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 20d89aa..ee84c31 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -96,6 +96,7 @@ import { createSystemAwake } from './system-awake.mjs';
+ import { createPhoneAccess } from './myagent/phone-access.mjs';
+ import { readAbout, startUpdateCheck, restartChoice } from './myagent/about.mjs';
+ import { mediaRequest, isSafeConnectUrl, SERVICE_OFF_MESSAGE } from './myagent/media.mjs';
++import { todosRequest } from './myagent/todos.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -3079,9 +3080,12 @@ async function startPhoneAccess() {
+         sharedSync = createSharedSync({
+           call: (method, apiPath, options) => access.serviceCall(method, apiPath, options),
+         });
+-        sharedSync.setListener((values, revision) =>
+-          notifyEngines('myagent:shared:changed', { ...values, revision }),
+-        );
++        sharedSync.setListener((values, revision) => {
++          notifyEngines('myagent:shared:changed', { ...values, revision });
++          // TASK-2P2: To-dos, reminders and media jobs bump the same revision.
++          notifyEngines('myagent:todos:changed', { revision });
++          notifyEngines('myagent:media:jobs:changed', { revision });
++        });
+         void sharedSync.start().catch(() => {});
+       }
+       await access.start();
+@@ -5854,6 +5858,19 @@ else {
+           return { ok: false, message: message || SERVICE_OFF_MESSAGE };
+         }
+       });
++      ipcMain.handle('myagent:todos:request', async (event, action, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof action !== 'string' || action.length > 40) {
++          return { ok: false, message: 'This task action is not available.' };
++        }
++        if (!phoneAccess) return { ok: false, off: true, message: SERVICE_OFF_MESSAGE };
++        const safePayload = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
++        return todosRequest(
++          (method, apiPath, options) => phoneAccess.serviceCall(method, apiPath, options),
++          action,
++          safePayload,
++        );
++      });
+       ipcMain.handle('myagent:apps:list', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         if (!phoneAccess) return { ok: false, error: 'My apps is starting. Try again in a moment.' };
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 270c2ce..1b28a47 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -157,6 +157,13 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     save: (patch) => invoke('myagent:shared:save', patch),
+     onChanged: (listener) => subscribe('myagent:shared:changed', listener),
+   },
++  todos: {
++    request: (action, payload) => invoke('myagent:todos:request', action, payload),
++    onChanged: (listener) => subscribe('myagent:todos:changed', listener),
++  },
++  jobs: {
++    onChanged: (listener) => subscribe('myagent:media:jobs:changed', listener),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index beaafab..469098f 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -2,6 +2,7 @@
+   "/": "Chat",
+   "/library": "Library",
+   "/tasks": "Scheduled",
++  "/reminders": "Tasks & reminders",
+   "/apps": "Connections",
+   "/phones": "Phones",
+   "/channels": "Channels",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index bed67a2..0ee1b80 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -1,5 +1,5 @@
+ {
+-  "sidebar": ["/", "/library", "/tasks", "/apps", "/phones", "/channels", "/usage", "/vault"],
++  "sidebar": ["/", "/library", "/tasks", "/reminders", "/apps", "/phones", "/channels", "/usage", "/vault"],
+   "settings": [
+     "/settings",
+     "/settings/notifications",
+@@ -20,6 +20,7 @@
+     "/my-apps",
+     "/new",
+     "/tasks",
++    "/reminders",
+     "/apps",
+     "/phones",
+     "/channels",
+diff --git a/src/web/components/attachment-images.tsx b/src/web/components/attachment-images.tsx
+index 387468b..575309a 100644
+--- a/src/web/components/attachment-images.tsx
++++ b/src/web/components/attachment-images.tsx
+@@ -1,5 +1,6 @@
+ import { Maximize2, Play } from '../ui/icons';
+-import { useEffect, useRef } from 'react';
++import { useEffect, useRef, useState } from 'react';
++import { PictureViewer, VideoPlayer } from './media-viewer';
+ import { FileActions, fileDrag, prepareFile } from './file-actions';
+ import type { Artifact } from '../../shared/contracts';
+ import type { Presentation } from '../../shared/presentation';
+@@ -101,6 +102,11 @@ export function ImageGallery({ images }: { images: ImagePreview[] }) {
+   );
+   const drawer = useArtifactDrawer();
+   const gallery = useRef<HTMLDivElement>(null);
++  const [viewer, setViewer] = useState<
++    | { kind: 'picture'; image: ImagePreview; trigger: AttachmentTrigger }
++    | { kind: 'video'; image: ImagePreview }
++    | null
++  >(null);
+   useEffect(() => {
+     if (drawer.selectedId)
+       gallery.current?.querySelectorAll('video').forEach((video) => video.pause());
+@@ -127,6 +133,16 @@ export function ImageGallery({ images }: { images: ImagePreview[] }) {
+               <AttachmentVideo item={image} />
+               <div className="attachment-video-toolbar">
+                 <FileActions item={image} />
++                <Button
++                  type="button"
++                  variant="ghost"
++                  size="icon"
++                  aria-label={`Open video player: ${image.name}`}
++                  title="Open video player"
++                  onClick={() => setViewer({ kind: 'video', image })}
++                >
++                  <Play size={16} />
++                </Button>
+                 <Button
+                   draggable
+                   onDragStart={(event) => fileDrag(event, image)}
+@@ -173,9 +189,10 @@ export function ImageGallery({ images }: { images: ImagePreview[] }) {
+                 aria-label={`View ${itemLabel} ${index + 1} of ${images.length}`}
+                 aria-current={drawer.selectedId === image.id || undefined}
+                 onClick={(event) =>
+-                  drawer.open(image.id, {
+-                    element: event.currentTarget,
+-                    keyboard: event.detail === 0,
++                  setViewer({
++                    kind: 'picture',
++                    image,
++                    trigger: { element: event.currentTarget, keyboard: event.detail === 0 },
+                   })
+                 }
+               >
+@@ -191,6 +208,24 @@ export function ImageGallery({ images }: { images: ImagePreview[] }) {
+           )}
+         </div>
+       ))}
++      {viewer?.kind === 'picture' && (
++        <PictureViewer
++          src={viewer.image.url}
++          alt={viewer.image.name}
++          downloadUrl={viewer.image.downloadUrl}
++          fileName={viewer.image.name}
++          onClose={() => setViewer(null)}
++          onOpenDrawer={() => drawer.open(viewer.image.id, viewer.trigger)}
++        />
++      )}
++      {viewer?.kind === 'video' && (
++        <VideoPlayer
++          src={viewer.image.url}
++          name={viewer.image.name}
++          downloadUrl={viewer.image.downloadUrl}
++          onClose={() => setViewer(null)}
++        />
++      )}
+     </div>
+   );
+ }
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index 43af4b0..bd25ec5 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -22,6 +22,7 @@ import {
+   Blocks,
+   Check,
+   FileText,
++  ListChecks,
+   LoaderCircle,
+   Plus,
+   Send,
+@@ -269,6 +270,7 @@ function BotScroll({ children }: { children: ReactNode }) {
+ 
+ const sidebarIcons: Partial<Record<(typeof sidebarItems)[number]['path'], IconComponent>> = {
+   '/apps': Blocks,
++  '/reminders': ListChecks,
+   '/phones': Smartphone,
+   '/channels': Send,
+   '/library': FileText,
+diff --git a/src/web/components/media-viewer.css b/src/web/components/media-viewer.css
+new file mode 100644
+index 0000000..e97fe43
+--- /dev/null
++++ b/src/web/components/media-viewer.css
+@@ -0,0 +1,133 @@
++.media-viewer-overlay {
++  position: fixed;
++  inset: 0;
++  z-index: 1200;
++  display: flex;
++  flex-direction: column;
++  background: var(--color-bg-overlay);
++  color: var(--color-text);
++}
++
++.media-viewer-bar {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px 14px;
++  padding: 10px 16px;
++  border-bottom: 1px solid var(--color-border-secondary);
++  background: var(--color-bg-raised);
++}
++
++.media-viewer-heading {
++  font-size: 14px;
++  font-weight: 600;
++  white-space: nowrap;
++}
++
++.media-viewer-name {
++  flex: 1 1 120px;
++  min-width: 0;
++  overflow: hidden;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.media-viewer-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px;
++}
++
++.media-viewer-button {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  min-height: 32px;
++  padding: 0 10px;
++  border: 1px solid var(--color-border);
++  border-radius: var(--control-radius);
++  background: var(--color-bg-raised);
++  color: var(--color-text);
++  font: inherit;
++  font-size: 13px;
++  text-decoration: none;
++  cursor: pointer;
++}
++
++.media-viewer-button:hover:not(:disabled) {
++  background: var(--control-hover);
++}
++
++.media-viewer-button:disabled {
++  opacity: 0.55;
++  cursor: default;
++}
++
++.media-viewer-button:focus-visible,
++.media-viewer-speed select:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.media-viewer-zoom {
++  min-width: 44px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  text-align: center;
++}
++
++.media-viewer-speed {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++}
++
++.media-viewer-speed select {
++  min-height: 32px;
++  padding: 0 6px;
++  border: 1px solid var(--color-border);
++  border-radius: var(--control-radius);
++  background: var(--color-bg-raised);
++  color: var(--color-text);
++  font: inherit;
++  font-size: 13px;
++}
++
++.media-viewer-stage {
++  display: flex;
++  flex: 1;
++  align-items: center;
++  justify-content: center;
++  min-height: 0;
++  padding: 16px;
++  overflow: auto;
++  background: var(--color-bg-subtle);
++}
++
++.media-viewer-image {
++  display: block;
++  max-width: 100%;
++  max-height: calc(100vh - 120px);
++  object-fit: contain;
++  transform-origin: center center;
++  transition: transform 120ms ease;
++}
++
++.media-viewer-video {
++  display: block;
++  width: min(100%, 960px);
++  max-height: calc(100vh - 120px);
++  border-radius: 10px;
++  background: #000;
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .media-viewer-image {
++    transition: none;
++  }
++}
+diff --git a/src/web/components/media-viewer.tsx b/src/web/components/media-viewer.tsx
+new file mode 100644
+index 0000000..27cdd80
+--- /dev/null
++++ b/src/web/components/media-viewer.tsx
+@@ -0,0 +1,203 @@
++// TASK-2P2 3: full-window Picture viewer and Video player overlays in Windows chat.
++// Network pictures open with zoom in, zoom out, reset, save and Close (Escape also closes).
++// Videos open with native controls, playback speed, download and Close.
++import { useEffect, useRef, useState, type RefObject } from 'react';
++import { createPortal } from 'react-dom';
++import './media-viewer.css';
++
++const MIN_ZOOM = 0.25;
++const MAX_ZOOM = 4;
++const ZOOM_STEP = 0.25;
++const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
++
++function useOverlayKeys(onClose: () => void, closeRef: RefObject<HTMLButtonElement | null>) {
++  useEffect(() => {
++    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
++    const frame = window.requestAnimationFrame(() => closeRef.current?.focus());
++    const onKey = (event: KeyboardEvent) => {
++      if (event.key !== 'Escape') return;
++      event.preventDefault();
++      event.stopPropagation();
++      onClose();
++    };
++    window.addEventListener('keydown', onKey, true);
++    return () => {
++      window.cancelAnimationFrame(frame);
++      window.removeEventListener('keydown', onKey, true);
++      previous?.focus?.({ preventScroll: true });
++    };
++  }, [onClose, closeRef]);
++}
++
++export function PictureViewer({
++  src,
++  alt,
++  downloadUrl,
++  fileName,
++  onClose,
++  onOpenDrawer,
++}: {
++  src: string;
++  alt: string;
++  downloadUrl?: string;
++  fileName?: string;
++  onClose(): void;
++  onOpenDrawer?(): void;
++}) {
++  const [zoom, setZoom] = useState(1);
++  const closeRef = useRef<HTMLButtonElement>(null);
++  useOverlayKeys(onClose, closeRef);
++
++  const zoomIn = () => setZoom((value) => Math.min(MAX_ZOOM, Math.round((value + ZOOM_STEP) * 100) / 100));
++  const zoomOut = () => setZoom((value) => Math.max(MIN_ZOOM, Math.round((value - ZOOM_STEP) * 100) / 100));
++  const resetZoom = () => setZoom(1);
++
++  return createPortal(
++    <div className="media-viewer-overlay" role="dialog" aria-modal="true" aria-label="Picture viewer">
++      <header className="media-viewer-bar">
++        <span className="media-viewer-heading">Picture viewer</span>
++        <span className="media-viewer-name" dir="auto">
++          {alt}
++        </span>
++        <div className="media-viewer-actions">
++          <button
++            type="button"
++            className="media-viewer-button"
++            aria-label="Zoom out"
++            disabled={zoom <= MIN_ZOOM}
++            onClick={zoomOut}
++          >
++            Zoom out
++          </button>
++          <span className="media-viewer-zoom" aria-live="polite">
++            {Math.round(zoom * 100)}%
++          </span>
++          <button
++            type="button"
++            className="media-viewer-button"
++            aria-label="Zoom in"
++            disabled={zoom >= MAX_ZOOM}
++            onClick={zoomIn}
++          >
++            Zoom in
++          </button>
++          <button type="button" className="media-viewer-button" aria-label="Reset zoom" onClick={resetZoom}>
++            Reset
++          </button>
++          {onOpenDrawer && (
++            <button
++              type="button"
++              className="media-viewer-button"
++              onClick={() => {
++                onClose();
++                onOpenDrawer();
++              }}
++            >
++              Open in drawer
++            </button>
++          )}
++          <a className="media-viewer-button" href={downloadUrl || src} download={fileName || 'picture'}>
++            Save
++          </a>
++          <button
++            ref={closeRef}
++            type="button"
++            className="media-viewer-button media-viewer-close"
++            aria-label="Close picture viewer"
++            onClick={onClose}
++          >
++            Close
++          </button>
++        </div>
++      </header>
++      <div
++        className="media-viewer-stage"
++        onClick={(event) => {
++          if (event.target === event.currentTarget) onClose();
++        }}
++      >
++        <img
++          className="media-viewer-image"
++          src={src}
++          alt={alt}
++          draggable={false}
++          style={{ transform: `scale(${zoom})` }}
++        />
++      </div>
++    </div>,
++    document.body,
++  );
++}
++
++export function VideoPlayer({
++  src,
++  name,
++  downloadUrl,
++  onClose,
++}: {
++  src: string;
++  name: string;
++  downloadUrl?: string;
++  onClose(): void;
++}) {
++  const [speed, setSpeed] = useState(1);
++  const videoRef = useRef<HTMLVideoElement>(null);
++  const closeRef = useRef<HTMLButtonElement>(null);
++  useOverlayKeys(onClose, closeRef);
++
++  useEffect(() => {
++    const element = videoRef.current;
++    if (element) element.playbackRate = speed;
++  }, [speed]);
++
++  return createPortal(
++    <div className="media-viewer-overlay" role="dialog" aria-modal="true" aria-label="Video player">
++      <header className="media-viewer-bar">
++        <span className="media-viewer-heading">Video player</span>
++        <span className="media-viewer-name" dir="auto">
++          {name}
++        </span>
++        <div className="media-viewer-actions">
++          <label className="media-viewer-speed">
++            <span>Speed</span>
++            <select
++              aria-label="Playback speed"
++              value={speed}
++              onChange={(event) => setSpeed(Number(event.target.value))}
++            >
++              {SPEEDS.map((value) => (
++                <option key={value} value={value}>
++                  {value}x
++                </option>
++              ))}
++            </select>
++          </label>
++          <a className="media-viewer-button" href={downloadUrl || src} download={name || 'video'}>
++            Download
++          </a>
++          <button
++            ref={closeRef}
++            type="button"
++            className="media-viewer-button media-viewer-close"
++            aria-label="Close video player"
++            onClick={onClose}
++          >
++            Close
++          </button>
++        </div>
++      </header>
++      <div className="media-viewer-stage">
++        <video
++          ref={videoRef}
++          className="media-viewer-video"
++          controls
++          playsInline
++          preload="metadata"
++          src={src}
++          aria-label={name}
++        />
++      </div>
++    </div>,
++    document.body,
++  );
++}
+diff --git a/src/web/components/message-presentation.css b/src/web/components/message-presentation.css
+index 3002b53..306a2cb 100644
+--- a/src/web/components/message-presentation.css
++++ b/src/web/components/message-presentation.css
+@@ -159,16 +159,33 @@
+ }
+ .presentation-image-actions {
+   display: flex;
++  align-items: center;
+   justify-content: flex-end;
++  gap: 10px;
+   padding: 6px 12px;
+   border-top: 1px solid var(--color-border-secondary);
+   background: var(--color-bg-raised);
+ }
+-.presentation-image-actions a {
++.presentation-image-actions a,
++.presentation-image-drawer {
+   min-height: 28px;
+   padding: 0 4px;
++  border: 0;
++  background: transparent;
++  color: var(--color-text-secondary);
++  font: inherit;
+   font-size: 13px;
+   font-weight: 500;
++  cursor: pointer;
++}
++.presentation-image-actions a:hover,
++.presentation-image-drawer:hover {
++  color: var(--color-text);
++}
++.presentation-image-drawer:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++  border-radius: 4px;
+ }
+ .presentation-image-button {
+   position: relative;
+diff --git a/src/web/components/message-presentation.tsx b/src/web/components/message-presentation.tsx
+index 94ffd24..7fc7aa4 100644
+--- a/src/web/components/message-presentation.tsx
++++ b/src/web/components/message-presentation.tsx
+@@ -9,6 +9,7 @@ import { useArtifactDrawer } from './artifact-context';
+ import { useAnalyticsView } from '../hooks/use-analytics-view';
+ import { captureAnalytics } from '../lib/analytics';
+ import { Button, Notice } from '../ui/ui';
++import { PictureViewer } from './media-viewer';
+ import './message-presentation.css';
+ 
+ export {
+@@ -327,6 +328,8 @@ export function MessagePresentation({
+ function PresentedImage({ visual }: { visual: Visual<'image'> }) {
+   const drawer = useArtifactDrawer();
+   const [failed, setFailed] = useState(false);
++  const [viewerOpen, setViewerOpen] = useState(false);
++  const imageButton = useRef<HTMLButtonElement>(null);
+   return failed ? (
+     <p className="presentation-empty">
+       {visual.alt}
+@@ -336,14 +339,12 @@ function PresentedImage({ visual }: { visual: Visual<'image'> }) {
+   ) : (
+     <div className="presentation-image-card">
+       <button
++        ref={imageButton}
+         type="button"
+         className="presentation-image-button"
+         aria-label={`Open image: ${visual.alt}`}
+         onClick={(event) => {
+-          drawer.open(visual.artifactId, {
+-            element: event.currentTarget,
+-            keyboard: event.detail === 0,
+-          });
++          setViewerOpen(true);
+           captureAnalytics('presentation_action', {
+             kind: visual.type,
+             location: 'message',
+@@ -359,8 +360,39 @@ function PresentedImage({ visual }: { visual: Visual<'image'> }) {
+         />
+       </button>
+       <div className="presentation-image-actions">
++        <button
++          type="button"
++          className="presentation-image-drawer"
++          onClick={(event) => {
++            drawer.open(visual.artifactId, {
++              element: event.currentTarget,
++              keyboard: event.detail === 0,
++            });
++            captureAnalytics('presentation_action', {
++              kind: visual.type,
++              location: 'message',
++              action: 'open',
++            });
++          }}
++        >
++          Open in drawer
++        </button>
+         <a href="/settings/models">Change model</a>
+       </div>
++      {viewerOpen && (
++        <PictureViewer
++          src={`/api/artifacts/${visual.artifactId}`}
++          alt={visual.alt}
++          fileName={visual.alt}
++          onClose={() => setViewerOpen(false)}
++          onOpenDrawer={() => {
++            drawer.open(visual.artifactId, {
++              element: imageButton.current ?? document.body,
++              keyboard: false,
++            });
++          }}
++        />
++      )}
+     </div>
+   );
+ }
+diff --git a/src/web/components/message.tsx b/src/web/components/message.tsx
+index 894e1ad..2761e1c 100644
+--- a/src/web/components/message.tsx
++++ b/src/web/components/message.tsx
+@@ -63,6 +63,7 @@ const BrowserHandoff = lazy(() =>
+   import('./browser-handoff').then((m) => ({ default: m.BrowserHandoff })),
+ );
+ import { AudioPlayer } from './media-players';
++import { MorningBriefCard } from './morning-brief-card';
+ import { ChoiceAnswer } from './choice';
+ import type { AnswerChoicesProps } from './answer-choices';
+ import { ApprovalCard, ApprovalChoiceCard, ApprovalFields, CodeRequestCard } from './action-card';
+@@ -1362,6 +1363,9 @@ export const MessageBubble = memo(function MessageBubble({
+                   )}
+                 />
+               )}
++              {message.role === 'assistant' && !streaming && (
++                <MorningBriefCard message={message} />
++              )}
+             </div>
+             {!streaming && (
+               <TooltipGroup>
+diff --git a/src/web/components/morning-brief-card.css b/src/web/components/morning-brief-card.css
+new file mode 100644
+index 0000000..4bd9597
+--- /dev/null
++++ b/src/web/components/morning-brief-card.css
+@@ -0,0 +1,122 @@
++.morning-brief-card {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin-top: 10px;
++  padding: 14px 16px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++  color: var(--color-text);
++}
++
++.morning-brief-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 4px 12px;
++}
++
++.morning-brief-head h3 {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.morning-brief-date {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++}
++
++.morning-brief-points {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.morning-brief-point.can-wait {
++  opacity: 0.65;
++}
++
++.morning-brief-check {
++  display: flex;
++  align-items: flex-start;
++  gap: 10px;
++  width: 100%;
++  min-height: 36px;
++  padding: 6px 4px;
++  border: 0;
++  border-radius: 8px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  text-align: start;
++  cursor: pointer;
++}
++
++.morning-brief-check:hover {
++  background: var(--color-bg-subtle);
++}
++
++.morning-brief-check:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.morning-brief-box {
++  flex: none;
++  width: 20px;
++  color: var(--color-text-tertiary);
++  font-size: 16px;
++  line-height: 1.3;
++}
++
++.morning-brief-point.is-ticked .morning-brief-box {
++  color: var(--accent);
++}
++
++.morning-brief-point.is-ticked .morning-brief-title {
++  color: var(--color-text-secondary);
++  text-decoration: line-through;
++}
++
++.morning-brief-copy {
++  display: flex;
++  flex: 1;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.morning-brief-title {
++  font-size: 14px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.morning-brief-sub {
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.morning-brief-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.morning-brief-error {
++  color: var(--error);
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .morning-brief-check {
++    transition: none;
++  }
++}
+diff --git a/src/web/components/morning-brief-card.tsx b/src/web/components/morning-brief-card.tsx
+new file mode 100644
+index 0000000..c76889d
+--- /dev/null
++++ b/src/web/components/morning-brief-card.tsx
+@@ -0,0 +1,174 @@
++// TASK-2P2 4: the calm Morning brief card in Windows chat.
++// Its checkable points read and write /api/shared-settings morningBriefTicks
++// through the narrow myAgentDesktop.shared bridge, so the same ticks show on
++// the phone and on Windows within 5 seconds.
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import type { Message, Schedule } from '../../shared/contracts';
++import { usePageData } from '../hooks/use-page-data';
++import { schedulesPath } from '../lib/schedule-reconciliation';
++import {
++  briefDateLabel,
++  briefTickKey,
++  isMorningBriefMessage,
++  parseBriefPoints,
++  toggleBriefTick,
++} from '../lib/morning-brief';
++import {
++  myAgentSharedGet,
++  myAgentSharedOnChanged,
++  myAgentSharedSave,
++} from '../lib/myagent-desktop';
++import './morning-brief-card.css';
++
++function ticksFrom(values: Record<string, unknown> | null | undefined): Record<string, boolean> {
++  const raw = values?.morningBriefTicks;
++  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
++  const out: Record<string, boolean> = {};
++  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
++    if (value === true) out[key] = true;
++  }
++  return out;
++}
++
++export function MorningBriefCard({ message }: { message: Message }) {
++  const schedules = usePageData<Schedule[]>(schedulesPath);
++  const parsed = useMemo(() => parseBriefPoints(message.text), [message.text]);
++  const isBrief = useMemo(
++    () => isMorningBriefMessage(message, schedules.data),
++    [message, schedules.data],
++  );
++  const [ticks, setTicks] = useState<Record<string, boolean>>({});
++  const ticksRef = useRef<Record<string, boolean>>({});
++  const [notice, setNotice] = useState('');
++  const [saving, setSaving] = useState(false);
++  const queue = useRef<Promise<void>>(Promise.resolve());
++  const pending = useRef(0);
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  useEffect(() => {
++    if (!isBrief) return undefined;
++    let active = true;
++    void myAgentSharedGet().then((answer) => {
++      if (!active || !mounted.current || !answer.ok) return;
++      const next = ticksFrom(answer);
++      ticksRef.current = next;
++      setTicks(next);
++    });
++    const stop = myAgentSharedOnChanged((values) => {
++      if (!active || !mounted.current) return;
++      const next = ticksFrom(values);
++      ticksRef.current = next;
++      setTicks(next);
++    });
++    return () => {
++      active = false;
++      stop();
++    };
++  }, [isBrief]);
++
++  const toggle = useCallback((key: string) => {
++    const current = ticksRef.current;
++    const nextList = toggleBriefTick(current[key] ? [key] : [], key);
++    const next: Record<string, boolean> = { ...current };
++    if (nextList.includes(key)) next[key] = true;
++    else delete next[key];
++    ticksRef.current = next;
++    setTicks(next);
++    setNotice('');
++    pending.current += 1;
++    setSaving(true);
++    queue.current = queue.current
++      .then(async () => {
++        const answer = await myAgentSharedSave({ morningBriefTicks: next });
++        if (!mounted.current) return;
++        if (!answer.ok) {
++          setNotice(answer.message || 'The tick could not be saved. Try again.');
++          const latest = await myAgentSharedGet();
++          if (latest.ok && mounted.current) {
++            const truth = ticksFrom(latest);
++            ticksRef.current = truth;
++            setTicks(truth);
++          }
++          return;
++        }
++        if (answer.morningBriefTicks && typeof answer.morningBriefTicks === 'object') {
++          const truth = ticksFrom(answer);
++          ticksRef.current = truth;
++          setTicks(truth);
++        }
++      })
++      .catch(() => {
++        if (mounted.current) setNotice('The tick could not be saved. Try again.');
++      })
++      .finally(() => {
++        pending.current = Math.max(0, pending.current - 1);
++        if (mounted.current && pending.current === 0) setSaving(false);
++      });
++  }, []);
++
++  if (!isBrief || parsed.kind !== 'points') return null;
++  const date = briefDateLabel(message.createdAt);
++
++  return (
++    <section className="morning-brief-card" aria-label="Morning brief">
++      <header className="morning-brief-head">
++        <h3>Morning brief</h3>
++        {date && <span className="morning-brief-date">{date}</span>}
++      </header>
++      <ul className="morning-brief-points">
++        {parsed.points.map((point, index) => {
++          const key = briefTickKey(message.id, index);
++          const ticked = Boolean(ticks[key]);
++          return (
++            <li
++              key={key}
++              className={`morning-brief-point${point.canWait ? ' can-wait' : ''}${ticked ? ' is-ticked' : ''}`}
++            >
++              <button
++                type="button"
++                role="checkbox"
++                aria-checked={ticked}
++                className="morning-brief-check"
++                aria-label={`${point.title}${point.sub ? `. ${point.sub}` : ''}`}
++                onClick={() => toggle(key)}
++              >
++                <span className="morning-brief-box" aria-hidden="true">
++                  {ticked ? '☑' : '☐'}
++                </span>
++                <span className="morning-brief-copy">
++                  <span className="morning-brief-title" dir="auto">
++                    {point.title}
++                  </span>
++                  {point.sub && (
++                    <span className="morning-brief-sub" dir="auto">
++                      {point.sub}
++                    </span>
++                  )}
++                </span>
++              </button>
++            </li>
++          );
++        })}
++      </ul>
++      {saving && (
++        <p className="morning-brief-note" role="status">
++          Saving…
++        </p>
++      )}
++      {notice && (
++        <p className="morning-brief-note morning-brief-error" role="status">
++          {notice}
++        </p>
++      )}
++    </section>
++  );
++}
++
++export default MorningBriefCard;
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index d3604cd..35dd7c8 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -4,6 +4,7 @@ import './page-title.css';
+ 
+ const subtitles: Record<string, string> = {
+   '/tasks': 'Every schedule in one place.',
++  '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
+ };
+ 
+ export const pagesWithOwnHeader = new Set(['/library', '/apps', '/channels', '/phones']);
+diff --git a/src/web/lib/morning-brief.ts b/src/web/lib/morning-brief.ts
+new file mode 100644
+index 0000000..a62a864
+--- /dev/null
++++ b/src/web/lib/morning-brief.ts
+@@ -0,0 +1,142 @@
++// TASK-2P2 4: morning brief rules for the Windows window.
++// The same points as the phone: the brief answer becomes checkable points, and
++// the tick state lives in /api/shared-settings under morningBriefTicks.
++import type { Message, Schedule } from '../../shared/contracts';
++
++export const MORNING_BRIEF_TITLE = 'Morning brief';
++export const MORNING_BRIEF_KEY = 'morning-brief';
++export const MORNING_BRIEF_TICKS_SETTING = 'morningBriefTicks';
++
++export interface BriefPoint {
++  title: string;
++  sub: string;
++  canWait: boolean;
++  raw: string;
++}
++
++export type BriefParse = { kind: 'points'; points: BriefPoint[] } | { kind: 'text' };
++
++const WAIT_MARKER =
++  /(?:\(\s*)?(?:can wait|no rush|not urgent|when you can|later|قابل تأخیر|می‌تواند صبر کند|می‌توان بعداً|بعداً|بعدا)(?:\s*\))?/i;
++const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/;
++const HEADING = /^\s*#{1,6}\s+(.*)$/;
++const QUOTE = /^\s*>\s?(.*)$/;
++
++function cleanInline(text: string): string {
++  return text
++    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
++    .replace(/`([^`]*)`/g, '$1')
++    .replace(/(\*\*|__)(.*?)\1/g, '$2')
++    .replace(/(\*|_)(.*?)\1/g, '$2')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
++
++function stripWaitMarker(text: string): { text: string; canWait: boolean } {
++  const match = WAIT_MARKER.exec(text);
++  if (!match) return { text: text.trim(), canWait: false };
++  const cleaned = `${text.slice(0, match.index)} ${text.slice(match.index + match[0].length)}`
++    .replace(/\s{2,}/g, ' ')
++    .replace(/\s+([.,;؛،])/g, '$1')
++    .replace(/[.\s]+$/g, '')
++    .trim();
++  return { text: cleaned, canWait: true };
++}
++
++/** Splits text into sentences at . ! ? ؟ ؛ and line breaks. Never drops words. */
++export function briefSentences(text: string): string[] {
++  const out: string[] = [];
++  for (const line of text.split(/\n+/)) {
++    const trimmed = line.trim();
++    if (!trimmed) continue;
++    const pieces = trimmed.split(/(?<=[.!?؟؛])\s+/u);
++    for (const piece of pieces) {
++      const value = piece.trim();
++      if (value) out.push(value);
++    }
++  }
++  return out;
++}
++
++function pointFromText(raw: string): BriefPoint {
++  const stripped = stripWaitMarker(raw);
++  const sentences = briefSentences(stripped.text);
++  const title = sentences[0] ?? stripped.text;
++  const sub = sentences.slice(1).join(' ');
++  return { title, sub, canWait: stripped.canWait, raw };
++}
++
++/**
++ * Reads a morning brief answer into points. The answer must have at least one
++ * list item; otherwise it is shown as normal text. Every sentence stays in a
++ * point. Points marked able to wait go last and keep their order.
++ */
++export function parseBriefPoints(source: string): BriefParse {
++  if (typeof source !== 'string' || !source.trim()) return { kind: 'text' };
++  const lines = source.split(/\r?\n/);
++  if (!lines.some((line) => LIST_ITEM.test(line))) return { kind: 'text' };
++  const texts: string[] = [];
++  for (const line of lines) {
++    const list = LIST_ITEM.exec(line);
++    const heading = HEADING.exec(line);
++    const quote = QUOTE.exec(line);
++    const body = list ? list[1] : heading ? heading[1] : quote ? quote[1] : line;
++    const text = cleanInline(body);
++    if (text) texts.push(text);
++  }
++  if (!texts.length) return { kind: 'text' };
++  const points = texts.map(pointFromText).filter((point) => point.title);
++  if (!points.length) return { kind: 'text' };
++  const ordered = points.filter((point) => !point.canWait).concat(points.filter((point) => point.canWait));
++  return { kind: 'points', points: ordered };
++}
++
++/** The date shown on the brief card, for example "31 Dec 2026". */
++export function briefDateLabel(iso: string | null | undefined): string {
++  const date = iso ? new Date(iso) : new Date(NaN);
++  if (Number.isNaN(date.getTime())) return '';
++  const day = date.getDate();
++  const month = date.toLocaleString('en-GB', { month: 'short' });
++  return `${day} ${month} ${date.getFullYear()}`;
++}
++
++/** True when the message has a line or heading that names the morning brief, and points. */
++export function looksLikeMorningBriefText(text: string): boolean {
++  if (typeof text !== 'string') return false;
++  const named = /(^|\n)\s*(?:#{1,6}\s*)?(?:\*\*|__)?morning brief(?:\*\*|__)?\s*:?\s*(?:\n|$)/i.test(text);
++  if (!named) return false;
++  return parseBriefPoints(text).kind === 'points';
++}
++
++/** Finds the one morning brief schedule the engine owns (by key when given, else by title). */
++export function findMorningBriefSchedule(schedules: readonly Schedule[] | null | undefined): Schedule | null {
++  const list = schedules ?? [];
++  const keyed = list.find(
++    (schedule) => (schedule as Schedule & { defaultKey?: string | null }).defaultKey === MORNING_BRIEF_KEY,
++  );
++  if (keyed) return keyed;
++  const byTitle = list.find(
++    (schedule) => schedule.title.trim().toLowerCase() === MORNING_BRIEF_TITLE.toLowerCase(),
++  );
++  return byTitle ?? null;
++}
++
++/** True when this message is the answer of the morning brief schedule, or has the brief format. */
++export function isMorningBriefMessage(
++  message: Pick<Message, 'role' | 'text' | 'scheduleId'>,
++  schedules: readonly Schedule[] | null | undefined,
++): boolean {
++  if (!message || message.role !== 'assistant') return false;
++  const schedule = findMorningBriefSchedule(schedules);
++  if (message.scheduleId) return Boolean(schedule && message.scheduleId === schedule.id);
++  return looksLikeMorningBriefText(message.text);
++}
++
++/** Stable tick storage key of one brief point. */
++export function briefTickKey(messageId: string, index: number): string {
++  return `${messageId}:${index}`;
++}
++
++export function toggleBriefTick(ticks: readonly string[], key: string): string[] {
++  return ticks.includes(key) ? ticks.filter((entry) => entry !== key) : [...ticks, key];
++}
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index d51ade8..04100d2 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -100,6 +100,13 @@ export type MyAgentDesktopBridge = {
+     save(patch: Record<string, unknown>): Promise<MyAgentSharedAnswer>;
+     onChanged(listener: (values: Record<string, unknown> & { revision?: number }) => void): () => void;
+   };
++  todos?: {
++    request(action: string, payload?: Record<string, unknown>): Promise<MyAgentTodosAnswer>;
++    onChanged(listener: (value: { revision?: number }) => void): () => void;
++  };
++  jobs?: {
++    onChanged(listener: (value: { revision?: number }) => void): () => void;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -129,6 +136,7 @@ export type MyAgentMediaAnswer = {
+   data?: unknown;
+   message?: string;
+   off?: boolean;
++  status?: number;
+ };
+ 
+ export type MyAgentSharedAnswer = {
+@@ -138,6 +146,15 @@ export type MyAgentSharedAnswer = {
+   message?: string;
+   queued?: boolean;
+   stale?: boolean;
++  [key: string]: unknown;
++};
++
++export type MyAgentTodosAnswer = {
++  ok: boolean;
++  data?: unknown;
++  message?: string;
++  off?: boolean;
++  status?: number;
+ };
+ 
+ export async function myAgentAbout(): Promise<MyAgentAbout | null> {
+@@ -193,6 +210,100 @@ export async function myAgentMediaRequest(
+   }
+ }
+ 
++export async function myAgentTodosRequest(
++  action: string,
++  payload: Record<string, unknown> = {},
++): Promise<MyAgentTodosAnswer> {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: { todos?: { request?: (action: string, payload?: Record<string, unknown>) => Promise<MyAgentTodosAnswer> } };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.todos?.request !== 'function')
++    return { ok: false, message: 'My apps is not running on this PC. Start My Agent again.' };
++  try {
++    const answer = await bridge.todos.request(action, payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'My apps is not running on this PC. Start My Agent again.' };
++  } catch (cause) {
++    const message = cause instanceof Error ? cause.message : '';
++    return {
++      ok: false,
++      message: message || 'My apps is not running on this PC. Start My Agent again.',
++    };
++  }
++}
++
++/** Subscribe to live changes of To-dos and reminders (through /api/changes). */
++export function myAgentTodosOnChanged(listener: (value: { revision?: number }) => void): () => void {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: { todos?: { onChanged?: (cb: (value: { revision?: number }) => void) => () => void } };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.todos?.onChanged !== 'function') return () => {};
++  try {
++    return bridge.todos.onChanged(listener) || (() => {});
++  } catch {
++    return () => {};
++  }
++}
++
++/** Subscribe to live changes of media jobs (through /api/changes). */
++export function myAgentJobsOnChanged(listener: (value: { revision?: number }) => void): () => void {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: { jobs?: { onChanged?: (cb: (value: { revision?: number }) => void) => () => void } };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.jobs?.onChanged !== 'function') return () => {};
++  try {
++    return bridge.jobs.onChanged(listener) || (() => {});
++  } catch {
++    return () => {};
++  }
++}
++
++/** Read every shared setting (including morningBriefTicks) from the PC service. */
++export async function myAgentSharedGet(): Promise<MyAgentSharedAnswer> {
++  const bridge = (
++    window as unknown as { myAgentDesktop?: { shared?: { get?: () => Promise<MyAgentSharedAnswer> } } }
++  ).myAgentDesktop;
++  if (typeof bridge?.shared?.get !== 'function')
++    return { ok: false, message: 'My apps is not running on this PC. Start My Agent again.' };
++  try {
++    const answer = await bridge.shared.get();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The shared settings could not be read.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The shared settings could not be read.',
++    };
++  }
++}
++
++/** Subscribe to live shared-settings changes (through /api/changes). */
++export function myAgentSharedOnChanged(
++  listener: (values: Record<string, unknown> & { revision?: number }) => void,
++): () => void {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: {
++        shared?: { onChanged?: (cb: (values: Record<string, unknown> & { revision?: number }) => void) => () => void };
++      };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.shared?.onChanged !== 'function') return () => {};
++  try {
++    return bridge.shared.onChanged(listener) || (() => {});
++  } catch {
++    return () => {};
++  }
++}
++
+ export async function myAgentSharedSave(
+   patch: Record<string, unknown>,
+ ): Promise<MyAgentSharedAnswer> {
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index f7b091e..451f634 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -5,6 +5,7 @@ const sidebarKeys: Record<string, string> = {
+   '/': '1',
+   '/library': '7',
+   '/tasks': '2',
++  '/reminders': '9',
+   '/apps': '3',
+   '/phones': '8',
+   '/channels': '4',
+diff --git a/src/web/pages/tasks-reminders.css b/src/web/pages/tasks-reminders.css
+new file mode 100644
+index 0000000..9685875
+--- /dev/null
++++ b/src/web/pages/tasks-reminders.css
+@@ -0,0 +1,333 @@
++.tr-page {
++  display: flex;
++  flex-direction: column;
++  gap: 20px;
++  max-width: 880px;
++  padding-bottom: 48px;
++}
++
++.tr-heading p {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++
++.tr-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.tr-section h2 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.tr-section-note,
++.tr-empty {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.tr-form,
++.tr-edit {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++}
++
++.tr-edit {
++  flex: 1 1 100%;
++}
++
++.tr-field {
++  display: flex;
++  flex: 0 1 150px;
++  flex-direction: column;
++  gap: 4px;
++  min-width: 120px;
++}
++
++.tr-field-text {
++  flex: 1 1 240px;
++}
++
++.tr-field-note {
++  flex: 1 1 200px;
++}
++
++.tr-field > span {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++}
++
++.tr-field select {
++  min-height: 32px;
++  padding: 0 8px;
++  border: 1px solid var(--input-border, var(--color-border));
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: var(--text-control);
++}
++
++.tr-field select:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++
++.tr-field-prefix {
++  display: none;
++}
++
++.tr-form-actions {
++  display: flex;
++  flex: 1 1 100%;
++  flex-wrap: wrap;
++  gap: 8px;
++  justify-content: flex-end;
++}
++
++.tr-list {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.tr-item,
++.tr-job {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.tr-item-main {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-start;
++  gap: 10px;
++}
++
++.tr-check {
++  display: inline-flex;
++  flex: none;
++  align-items: center;
++  justify-content: center;
++  width: 32px;
++  height: 32px;
++  padding: 0;
++  border: 0;
++  border-radius: 8px;
++  background: transparent;
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 18px;
++  cursor: pointer;
++}
++
++.tr-check:hover:not(:disabled) {
++  background: var(--control-hover);
++  color: var(--accent);
++}
++
++.tr-check:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.tr-check-done {
++  color: var(--accent);
++  cursor: default;
++}
++
++.tr-item-copy {
++  display: flex;
++  flex: 1 1 200px;
++  flex-direction: column;
++  gap: 3px;
++  min-width: 0;
++}
++
++.tr-item-text {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.tr-item.is-done .tr-item-text {
++  color: var(--color-text-secondary);
++  text-decoration: line-through;
++}
++
++.tr-item-meta {
++  margin: 0;
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.tr-item-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.tr-item-actions {
++  display: flex;
++  flex: none;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++
++.tr-confirm {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding: 10px 12px;
++  border: 1px solid var(--error);
++  border-radius: 10px;
++  background: var(--error-soft);
++}
++
++.tr-confirm p {
++  margin: 0;
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.tr-confirm-actions {
++  display: flex;
++  gap: 8px;
++}
++
++.tr-job-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 10px;
++}
++
++.tr-job-kind {
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.tr-job-status {
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.tr-job-status.is-done {
++  background: var(--success-soft);
++  color: var(--success);
++}
++
++.tr-job-status.is-failed,
++.tr-job-status.is-stopped,
++.tr-job-status.is-cancelled {
++  background: var(--error-soft);
++  color: var(--error);
++}
++
++.tr-job-status.is-waiting {
++  background: var(--warning-soft);
++  color: var(--warning);
++}
++
++.tr-job-model {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++}
++
++.tr-job-prompt {
++  margin: 0;
++  font-size: 14px;
++  line-height: 1.45;
++}
++
++.tr-job-price {
++  margin: 0;
++  font-size: 13px;
++  font-weight: 500;
++}
++
++.tr-job-progress {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.tr-job-progress progress {
++  flex: 1;
++  height: 6px;
++  overflow: hidden;
++  border: 0;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  accent-color: var(--accent);
++}
++
++.tr-job-failure {
++  margin: 0;
++  color: var(--error);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.tr-job-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.tr-job-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.tr-job-actions:empty {
++  display: none;
++}
++
++@media (max-width: 640px) {
++  .tr-page {
++    padding-bottom: 32px;
++  }
++  .tr-section {
++    padding: 14px;
++  }
++  .tr-field {
++    flex: 1 1 140px;
++  }
++}
+diff --git a/src/web/pages/tasks-reminders.tsx b/src/web/pages/tasks-reminders.tsx
+new file mode 100644
+index 0000000..b6f8aa4
+--- /dev/null
++++ b/src/web/pages/tasks-reminders.tsx
+@@ -0,0 +1,770 @@
++// TASK-2P2 1 and 2: Tasks & reminders and media Jobs on Windows.
++// To-dos and reminders with "keep reminding" live on the PC service
++// (/api/todos, /api/reminders); picture, video and studio jobs live on
++// (/api/media/jobs). Nothing is stored a second time here. Both sections
++// refresh live when /api/changes fires.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import {
++  myAgentJobsOnChanged,
++  myAgentMediaRequest,
++  myAgentTodosOnChanged,
++  myAgentTodosRequest,
++} from '../lib/myagent-desktop';
++import './tasks-reminders.css';
++
++const SERVICE_OFF_PLAIN = 'My apps is not running on this PC. Start My Agent again.';
++
++type ReminderKind = 'todo' | 'timed';
++type Repeat = 'none' | 'daily' | 'weekly' | 'monthly';
++
++type Reminder = {
++  id: string;
++  text: string;
++  kind: ReminderKind;
++  state: 'open' | 'done';
++  due?: string | null;
++  date?: string | null;
++  time?: string | null;
++  repeat?: Repeat | null;
++  againEvery?: number | null;
++  againUntil?: string | null;
++  note?: string | null;
++  doneAt?: string | null;
++  snoozedTo?: { date: string; time: string } | null;
++};
++
++type MediaJobFile = {
++  id: string;
++  kind: string;
++  type?: string;
++  name?: string;
++  createdAt?: string;
++};
++
++type MediaJob = {
++  id: string;
++  kind: string;
++  status: string;
++  model?: string;
++  prompt?: string;
++  progress?: number | null;
++  waitReason?: string | null;
++  failure?: string | null;
++  note?: string | null;
++  priceText?: string;
++  estimateUsd?: number | null;
++  estimateKnown?: boolean;
++  realCostUsd?: number | null;
++  canStop?: boolean;
++  canConfirm?: boolean;
++  files?: MediaJobFile[];
++  createdAt?: string;
++  updatedAt?: string;
++};
++
++type Draft = {
++  text: string;
++  kind: ReminderKind;
++  due: string;
++  date: string;
++  time: string;
++  repeat: Repeat;
++  againEvery: string;
++  againUntil: string;
++  note: string;
++};
++
++const EMPTY_DRAFT: Draft = {
++  text: '',
++  kind: 'todo',
++  due: '',
++  date: '',
++  time: '',
++  repeat: 'none',
++  againEvery: '',
++  againUntil: '',
++  note: '',
++};
++
++function draftFrom(reminder: Reminder): Draft {
++  return {
++    text: reminder.text,
++    kind: reminder.kind === 'timed' ? 'timed' : 'todo',
++    due: reminder.due ?? '',
++    date: reminder.date ?? '',
++    time: reminder.time ?? '',
++    repeat: reminder.repeat ?? 'none',
++    againEvery: reminder.againEvery ? String(reminder.againEvery) : '',
++    againUntil: reminder.againUntil ?? '',
++    note: reminder.note ?? '',
++  };
++}
++
++function toPayload(draft: Draft): { payload: Record<string, unknown> } | { error: string } {
++  const payload: Record<string, unknown> = { text: draft.text, kind: draft.kind };
++  if (draft.kind === 'todo') {
++    payload.due = draft.due.trim() || null;
++  } else {
++    payload.date = draft.date.trim() || null;
++    payload.time = draft.time.trim() || null;
++    payload.repeat = draft.repeat;
++  }
++  const every = draft.againEvery.trim();
++  const until = draft.againUntil.trim();
++  if (!every && until) {
++    return { error: 'Set how many minutes between rings when you set keep reminding until.' };
++  }
++  payload.againEvery = every ? (/^\d+$/.test(every) ? Number(every) : every) : null;
++  payload.againUntil = until || null;
++  payload.note = draft.note;
++  return { payload };
++}
++
++function dueLine(reminder: Reminder): string {
++  if (reminder.kind === 'todo') return reminder.due ? `Due ${reminder.due}` : 'No due date';
++  const base = `${reminder.date ?? ''} ${reminder.time ?? ''}`.trim();
++  if (reminder.repeat && reminder.repeat !== 'none') return `${base} · Repeats ${reminder.repeat}`;
++  return base;
++}
++
++function keepReminding(reminder: Reminder): string {
++  if (!reminder.againEvery) return '';
++  const until = reminder.againUntil ? ` until ${reminder.againUntil}` : '';
++  return `Keep reminding every ${reminder.againEvery} minutes${until}`;
++}
++
++function kindLabel(kind: string): string {
++  if (kind === 'picture') return 'Picture';
++  if (kind === 'video') return 'Video';
++  if (kind === 'studio') return 'Studio';
++  return kind ? kind[0].toUpperCase() + kind.slice(1) : 'Job';
++}
++
++function jobStatusLabel(job: MediaJob): string {
++  if (job.status === 'waiting') return job.waitReason === 'connect' ? 'Waiting for OpenRouter' : 'Waiting for your yes';
++  if (job.status === 'queued') return 'In line';
++  if (job.status === 'running') return 'Making';
++  if (job.status === 'done') return 'Done';
++  if (job.status === 'failed') return 'Failed';
++  if (job.status === 'stopped') return 'Stopped';
++  if (job.status === 'cancelled') return 'Cancelled';
++  return 'Unknown';
++}
++
++function progressPercent(job: MediaJob): number | null {
++  if (typeof job.progress !== 'number' || !Number.isFinite(job.progress)) return null;
++  const value = job.progress <= 1 ? job.progress * 100 : job.progress;
++  return Math.max(0, Math.min(100, Math.round(value)));
++}
++
++function DraftFields({
++  draft,
++  onChange,
++}: {
++  draft: Draft;
++  onChange(next: Draft): void;
++}) {
++  const set = <K extends keyof Draft>(key: K, value: Draft[K]) => onChange({ ...draft, [key]: value });
++  return (
++    <>
++      <label className="tr-field tr-field-text">
++        <span>What to remember</span>
++        <Input
++          aria-label="Task text"
++          dir="auto"
++          maxLength={200}
++          placeholder="For example: call the bank"
++          value={draft.text}
++          onChange={(event) => set('text', event.target.value)}
++        />
++      </label>
++      <label className="tr-field">
++        <span>Kind</span>
++        <select aria-label="Kind" value={draft.kind} onChange={(event) => set('kind', event.target.value as ReminderKind)}>
++          <option value="todo">To-do</option>
++          <option value="timed">Reminder</option>
++        </select>
++      </label>
++      {draft.kind === 'todo' ? (
++        <label className="tr-field">
++          <span>Due date</span>
++          <Input aria-label="Due date" type="date" value={draft.due} onChange={(event) => set('due', event.target.value)} />
++        </label>
++      ) : (
++        <>
++          <label className="tr-field">
++            <span>Date</span>
++            <Input aria-label="Date" type="date" value={draft.date} onChange={(event) => set('date', event.target.value)} />
++          </label>
++          <label className="tr-field">
++            <span>Time</span>
++            <Input aria-label="Time" type="time" value={draft.time} onChange={(event) => set('time', event.target.value)} />
++          </label>
++          <label className="tr-field">
++            <span>Repeat</span>
++            <select aria-label="Repeat" value={draft.repeat} onChange={(event) => set('repeat', event.target.value as Repeat)}>
++              <option value="none">Does not repeat</option>
++              <option value="daily">Daily</option>
++              <option value="weekly">Weekly</option>
++              <option value="monthly">Monthly</option>
++            </select>
++          </label>
++        </>
++      )}
++      <label className="tr-field">
++        <span>Keep reminding every (minutes)</span>
++        <Input
++          aria-label="Keep reminding every minutes"
++          inputMode="numeric"
++          placeholder="Off"
++          value={draft.againEvery}
++          onChange={(event) => set('againEvery', event.target.value)}
++        />
++      </label>
++      <label className="tr-field">
++        <span>Keep reminding until</span>
++        <Input
++          aria-label="Keep reminding until"
++          type="time"
++          value={draft.againUntil}
++          onChange={(event) => set('againUntil', event.target.value)}
++        />
++      </label>
++      <label className="tr-field tr-field-note">
++        <span>Note</span>
++        <Input
++          aria-label="Note"
++          dir="auto"
++          maxLength={500}
++          placeholder="Optional note"
++          value={draft.note}
++          onChange={(event) => set('note', event.target.value)}
++        />
++      </label>
++    </>
++  );
++}
++
++export function TasksReminders() {
++  const [tasks, setTasks] = useState<Reminder[] | null>(null);
++  const [jobs, setJobs] = useState<MediaJob[] | null>(null);
++  const [offline, setOffline] = useState('');
++  const [error, setError] = useState('');
++  const [jobsError, setJobsError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [form, setForm] = useState<Draft>(EMPTY_DRAFT);
++  const [editing, setEditing] = useState<{ id: string; draft: Draft } | null>(null);
++  const [deleting, setDeleting] = useState<Reminder | null>(null);
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const loadTasks = useCallback(async () => {
++    const [todos, reminders] = await Promise.all([
++      myAgentTodosRequest('todos'),
++      myAgentTodosRequest('reminders'),
++    ]);
++    if (!mounted.current) return;
++    const bad = !todos.ok ? todos : !reminders.ok ? reminders : null;
++    if (bad && !bad.ok) {
++      if (bad.off) setOffline(bad.message || SERVICE_OFF_PLAIN);
++      else setError(bad.message || 'Tasks could not be read. Try again.');
++      setTasks((current) => current ?? []);
++      return;
++    }
++    setError('');
++    if (todos.ok && reminders.ok) setOffline('');
++    const todoList =
++      todos.ok && todos.data && Array.isArray((todos.data as { todos?: unknown }).todos)
++        ? (todos.data as { todos: Reminder[] }).todos
++        : [];
++    const fullList =
++      reminders.ok && reminders.data && Array.isArray((reminders.data as { reminders?: unknown }).reminders)
++        ? (reminders.data as { reminders: Reminder[] }).reminders
++        : [];
++    const byId = new Map<string, Reminder>();
++    for (const item of [...todoList, ...fullList]) byId.set(item.id, item);
++    setTasks([...byId.values()]);
++  }, []);
++
++  const loadJobs = useCallback(async () => {
++    const answer = await myAgentMediaRequest('jobs', {});
++    if (!mounted.current) return;
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setJobsError(answer.message || 'Jobs could not be read. Try again.');
++      setJobs((current) => current ?? []);
++      return;
++    }
++    setJobsError('');
++    const data = answer.data as { jobs?: MediaJob[] } | null;
++    setJobs(Array.isArray(data?.jobs) ? data.jobs : []);
++  }, []);
++
++  useEffect(() => {
++    void loadTasks();
++    void loadJobs();
++  }, [loadTasks, loadJobs]);
++
++  useEffect(() => {
++    const stopTasks = myAgentTodosOnChanged(() => {
++      void loadTasks();
++    });
++    const stopJobs = myAgentJobsOnChanged(() => {
++      void loadJobs();
++    });
++    return () => {
++      stopTasks();
++      stopJobs();
++    };
++  }, [loadTasks, loadJobs]);
++
++  async function addTask() {
++    if (busy) return;
++    const built = toPayload(form);
++    if ('error' in built) {
++      setNotice(built.error);
++      return;
++    }
++    setBusy('create');
++    setNotice('');
++    const answer = await myAgentTodosRequest('reminder-create', built.payload);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setNotice(answer.message || 'The task could not be saved.');
++      return;
++    }
++    setForm(EMPTY_DRAFT);
++    await loadTasks();
++  }
++
++  async function saveEdit() {
++    if (!editing || busy) return;
++    const built = toPayload(editing.draft);
++    if ('error' in built) {
++      setNotice(built.error);
++      return;
++    }
++    setBusy(editing.id);
++    setNotice('');
++    const answer = await myAgentTodosRequest('reminder-update', { id: editing.id, ...built.payload });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setNotice(answer.message || 'The change could not be saved.');
++      return;
++    }
++    setEditing(null);
++    await loadTasks();
++  }
++
++  async function finishTask(reminder: Reminder) {
++    if (busy) return;
++    setBusy(reminder.id);
++    setNotice('');
++    const answer = await myAgentTodosRequest('reminder-done', { id: reminder.id });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setNotice(answer.message || 'The task could not be marked done.');
++      return;
++    }
++    await loadTasks();
++  }
++
++  async function reopenTask(reminder: Reminder) {
++    if (busy) return;
++    setBusy(reminder.id);
++    setNotice('');
++    const answer = await myAgentTodosRequest('reminder-undo', { id: reminder.id });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setNotice(answer.message || 'The task could not be reopened.');
++      return;
++    }
++    await loadTasks();
++  }
++
++  async function removeTask(reminder: Reminder) {
++    if (busy) return;
++    setBusy(reminder.id);
++    setNotice('');
++    const answer = await myAgentTodosRequest('reminder-delete', { id: reminder.id });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setNotice(answer.message || 'The task could not be deleted.');
++      return;
++    }
++    setDeleting(null);
++    await loadTasks();
++  }
++
++  async function runJobAction(
++    job: MediaJob,
++    action: 'job-confirm' | 'job-stop' | 'job-retry' | 'job-cancel',
++    payload: Record<string, unknown>,
++    fallback: string,
++  ) {
++    const key = `${action}:${job.id}`;
++    if (busy) return;
++    setBusy(key);
++    setNotice('');
++    let answer = await myAgentMediaRequest(action, payload);
++    if (!answer.ok && action === 'job-cancel' && answer.status === 404) {
++      // This media service answers a waiting job on stop: cancel means the same here.
++      answer = await myAgentMediaRequest('job-stop', { id: job.id });
++    }
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      if (answer.off) setOffline(answer.message || SERVICE_OFF_PLAIN);
++      else setNotice(answer.message || fallback);
++      return;
++    }
++    await loadJobs();
++  }
++
++  const openTasks = (tasks ?? []).filter((item) => item.state !== 'done');
++  const doneTasks = (tasks ?? []).filter((item) => item.state === 'done');
++  const canAdd = !busy && Boolean(form.text.trim());
++
++  return (
++    <section className="content-page secondary-page tr-page">
++      <header className="tr-heading">
++        <p>To-dos, reminders and media jobs on your phone and this PC stay in step here.</p>
++      </header>
++
++      {offline && <Notice kind="info">{offline}</Notice>}
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && <Notice kind="error">{notice}</Notice>}
++
++      <section className="tr-section" aria-labelledby="tr-add-heading">
++        <h2 id="tr-add-heading">Tasks &amp; reminders</h2>
++        <form
++          className="tr-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void addTask();
++          }}
++        >
++          <DraftFields draft={form} onChange={setForm} />
++          <div className="tr-form-actions">
++            <Button type="submit" variant="outline" size="sm" disabled={!canAdd}>
++              {form.kind === 'todo' ? 'Add to-do' : 'Add reminder'}
++            </Button>
++          </div>
++        </form>
++      </section>
++
++      <section className="tr-section" aria-labelledby="tr-open-heading">
++        <h2 id="tr-open-heading">Open</h2>
++        {tasks === null ? (
++          <p className="tr-empty">Loading…</p>
++        ) : openTasks.length === 0 ? (
++          <p className="tr-empty">Nothing open. Add a to-do or a reminder above.</p>
++        ) : (
++          <ul className="tr-list">
++            {openTasks.map((item) => (
++              <li key={item.id} className="tr-item">
++                {editing?.id === item.id ? (
++                  <form
++                    className="tr-edit"
++                    onSubmit={(event) => {
++                      event.preventDefault();
++                      void saveEdit();
++                    }}
++                  >
++                    <DraftFields
++                      draft={editing.draft}
++                      onChange={(draft) => setEditing({ id: item.id, draft })}
++                    />
++                    <div className="tr-form-actions">
++                      <Button type="submit" variant="outline" size="sm" disabled={busy === item.id || !editing.draft.text.trim()}>
++                        Save changes
++                      </Button>
++                      <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)}>
++                        Cancel
++                      </Button>
++                    </div>
++                  </form>
++                ) : (
++                  <>
++                    <div className="tr-item-main">
++                      <button
++                        type="button"
++                        role="checkbox"
++                        aria-checked={false}
++                        aria-label={`Mark done: ${item.text}`}
++                        className="tr-check"
++                        disabled={busy === item.id}
++                        onClick={() => void finishTask(item)}
++                      >
++                        <span aria-hidden="true">☐</span>
++                      </button>
++                      <div className="tr-item-copy">
++                        <p className="tr-item-text" dir="auto">
++                          {item.text}
++                        </p>
++                        <p className="tr-item-meta">
++                          {[
++                            item.kind === 'todo' ? 'To-do' : 'Reminder',
++                            dueLine(item),
++                            keepReminding(item),
++                          ]
++                            .filter(Boolean)
++                            .join(' · ')}
++                        </p>
++                        {item.note && (
++                          <p className="tr-item-note" dir="auto">
++                            {item.note}
++                          </p>
++                        )}
++                      </div>
++                      <div className="tr-item-actions">
++                        <Button
++                          type="button"
++                          variant="outline"
++                          size="sm"
++                          onClick={() => setEditing({ id: item.id, draft: draftFrom(item) })}
++                        >
++                          Edit
++                        </Button>
++                        <Button type="button" variant="outline" size="sm" onClick={() => setDeleting(item)}>
++                          Delete
++                        </Button>
++                      </div>
++                    </div>
++                    {deleting?.id === item.id && (
++                      <div className="tr-confirm" role="alertdialog" aria-label={`Delete ${item.text}`}>
++                        <p>
++                          Delete <span dir="auto">“{item.text}”</span>? This cannot be undone.
++                        </p>
++                        <div className="tr-confirm-actions">
++                          <Button
++                            type="button"
++                            variant="destructive"
++                            size="sm"
++                            disabled={busy === item.id}
++                            onClick={() => void removeTask(item)}
++                          >
++                            Delete
++                          </Button>
++                          <Button type="button" variant="outline" size="sm" onClick={() => setDeleting(null)}>
++                            Cancel
++                          </Button>
++                        </div>
++                      </div>
++                    )}
++                  </>
++                )}
++              </li>
++            ))}
++          </ul>
++        )}
++      </section>
++
++      <section className="tr-section" aria-labelledby="tr-done-heading">
++        <h2 id="tr-done-heading">Done</h2>
++        {tasks === null ? (
++          <p className="tr-empty">Loading…</p>
++        ) : doneTasks.length === 0 ? (
++          <p className="tr-empty">Finished items show here. You can reopen them.</p>
++        ) : (
++          <ul className="tr-list">
++            {doneTasks.map((item) => (
++              <li key={item.id} className="tr-item is-done">
++                <div className="tr-item-main">
++                  <span className="tr-check tr-check-done" aria-hidden="true">
++                    ☑
++                  </span>
++                  <div className="tr-item-copy">
++                    <p className="tr-item-text" dir="auto">
++                      {item.text}
++                    </p>
++                    <p className="tr-item-meta">
++                      {[item.kind === 'todo' ? 'To-do' : 'Reminder', item.doneAt ? `Done ${item.doneAt.slice(0, 10)}` : 'Done']
++                        .filter(Boolean)
++                        .join(' · ')}
++                    </p>
++                    {item.note && (
++                      <p className="tr-item-note" dir="auto">
++                        {item.note}
++                      </p>
++                    )}
++                  </div>
++                  <div className="tr-item-actions">
++                    <Button
++                      type="button"
++                      variant="outline"
++                      size="sm"
++                      disabled={busy === item.id}
++                      onClick={() => void reopenTask(item)}
++                    >
++                      Reopen
++                    </Button>
++                    <Button type="button" variant="outline" size="sm" onClick={() => setDeleting(item)}>
++                      Delete
++                    </Button>
++                  </div>
++                </div>
++                {deleting?.id === item.id && (
++                  <div className="tr-confirm" role="alertdialog" aria-label={`Delete ${item.text}`}>
++                    <p>
++                      Delete <span dir="auto">“{item.text}”</span>? This cannot be undone.
++                    </p>
++                    <div className="tr-confirm-actions">
++                      <Button
++                        type="button"
++                        variant="destructive"
++                        size="sm"
++                        disabled={busy === item.id}
++                        onClick={() => void removeTask(item)}
++                      >
++                        Delete
++                      </Button>
++                      <Button type="button" variant="outline" size="sm" onClick={() => setDeleting(null)}>
++                        Cancel
++                      </Button>
++                    </div>
++                  </div>
++                )}
++              </li>
++            ))}
++          </ul>
++        )}
++      </section>
++
++      <section className="tr-section" aria-labelledby="tr-jobs-heading">
++        <h2 id="tr-jobs-heading">Jobs</h2>
++        <p className="tr-section-note">
++          Pictures, videos and studio jobs. Stop a job, try again, or confirm a price before it starts.
++        </p>
++        {jobsError && <Notice kind="error">{jobsError}</Notice>}
++        {jobs === null ? (
++          <p className="tr-empty">Loading…</p>
++        ) : jobs.length === 0 ? (
++          <p className="tr-empty">No jobs yet.</p>
++        ) : (
++          <ul className="tr-list">
++            {jobs.map((job) => {
++              const percent = progressPercent(job);
++              const active = job.status === 'running' || job.status === 'queued' || job.status === 'waiting';
++              const awaitingYes = job.status === 'waiting' && job.canConfirm === true && job.waitReason !== 'connect';
++              const price =
++                job.priceText ||
++                (job.estimateKnown && typeof job.estimateUsd === 'number'
++                  ? `About ${job.estimateUsd} USD`
++                  : 'The price is not known yet.');
++              return (
++                <li key={job.id} className="tr-job">
++                  <div className="tr-job-head">
++                    <span className="tr-job-kind">{kindLabel(job.kind)}</span>
++                    <span className={`tr-job-status is-${job.status}`}>{jobStatusLabel(job)}</span>
++                    {job.model && <span className="tr-job-model">{job.model}</span>}
++                  </div>
++                  {job.prompt && (
++                    <p className="tr-job-prompt" dir="auto">
++                      {job.prompt.length > 220 ? `${job.prompt.slice(0, 219)}…` : job.prompt}
++                    </p>
++                  )}
++                  {percent !== null && active && (
++                    <div className="tr-job-progress">
++                      <progress max={100} value={percent} aria-label="Job progress" />
++                      <span>{percent}%</span>
++                    </div>
++                  )}
++                  {awaitingYes && <p className="tr-job-price">{price}</p>}
++                  {job.failure && (
++                    <p className="tr-job-failure" dir="auto">
++                      {job.failure}
++                    </p>
++                  )}
++                  {job.note && (
++                    <p className="tr-job-note" dir="auto">
++                      {job.note}
++                    </p>
++                  )}
++                  <div className="tr-job-actions">
++                    {awaitingYes && (
++                      <>
++                        <Button
++                          type="button"
++                          variant="outline"
++                          size="sm"
++                          disabled={busy !== null}
++                          onClick={() =>
++                            void runJobAction(
++                              job,
++                              'job-confirm',
++                              {
++                                id: job.id,
++                                estimate: job.estimateKnown && typeof job.estimateUsd === 'number' ? job.estimateUsd : null,
++                              },
++                              'The job could not be confirmed.',
++                            )
++                          }
++                        >
++                          {busy === `job-confirm:${job.id}` ? 'Confirming…' : 'Confirm'}
++                        </Button>
++                        <Button
++                          type="button"
++                          variant="outline"
++                          size="sm"
++                          disabled={busy !== null}
++                          onClick={() =>
++                            void runJobAction(job, 'job-cancel', { id: job.id }, 'The job could not be cancelled.')
++                          }
++                        >
++                          {busy === `job-cancel:${job.id}` ? 'Cancelling…' : 'Cancel'}
++                        </Button>
++                      </>
++                    )}
++                    {!awaitingYes && job.canStop === true && active && (
++                      <Button
++                        type="button"
++                        variant="outline"
++                        size="sm"
++                        disabled={busy !== null}
++                        onClick={() => void runJobAction(job, 'job-stop', { id: job.id }, 'The job could not be stopped.')}
++                      >
++                        {busy === `job-stop:${job.id}` ? 'Stopping…' : 'Stop'}
++                      </Button>
++                    )}
++                    {job.status === 'failed' && (
++                      <Button
++                        type="button"
++                        variant="outline"
++                        size="sm"
++                        disabled={busy !== null}
++                        onClick={() => void runJobAction(job, 'job-retry', { id: job.id }, 'The job could not be tried again.')}
++                      >
++                        {busy === `job-retry:${job.id}` ? 'Trying again…' : 'Try again'}
++                      </Button>
++                    )}
++                  </div>
++                </li>
++              );
++            })}
++          </ul>
++        )}
++      </section>
++    </section>
++  );
++}
++
++export default TasksReminders;
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 4559b08..61b1d2a 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -43,6 +43,9 @@ const Channels = lazy(() => import('./pages/channels').then((m) => ({ default: m
+ const Phones = lazy(() => import('./pages/phones').then((m) => ({ default: m.Phones })));
+ const Library = lazy(() => import('./pages/library').then((m) => ({ default: m.Library })));
+ const Scheduled = lazy(() => import('./pages/tasks').then((m) => ({ default: m.Scheduled })));
++const TasksReminders = lazy(() =>
++  import('./pages/tasks-reminders').then((m) => ({ default: m.TasksReminders })),
++);
+ const PreparedWork = lazy(() =>
+   import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+ );
+@@ -418,6 +421,7 @@ export default function WorkspaceView({
+                     <Apps key={ownerId} configuration={state?.configuration} onAsk={askInChat} />
+                   )}
+                   {path === '/phones' && <Phones />}
++                  {path === '/reminders' && <TasksReminders />}
+                   {['/library', '/artifacts', '/my-apps'].includes(path) && (
+                     <Library key={path} path={path} bots={bots} onAttach={attachInChat} />
+                   )}

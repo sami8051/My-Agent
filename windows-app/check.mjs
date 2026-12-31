@@ -518,6 +518,7 @@ const myagentParts = [
   'about.mjs',
   'media.mjs',
   'sync.mjs',
+  'todos.mjs',
   join('miniapps', 'server.mjs'),
 ];
 for (const part of myagentParts) {

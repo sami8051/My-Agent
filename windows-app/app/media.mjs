@@ -12,10 +12,16 @@ export const MEDIA_ACTIONS = [
   'key-put',
   'key-remove',
   'key-connect',
+  'jobs',
+  'job-stop',
+  'job-retry',
+  'job-confirm',
+  'job-cancel',
 ];
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._~/:@-]{0,119}$/;
 const CONNECT_URL = /^https:\/\//;
+const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function isPlain(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -39,6 +45,21 @@ function checkModelId(value, name) {
 function checkLimit(value, name, max) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) {
     return { ok: false, message: `${name} must be a number from 0 to ${max}.` };
+  }
+  return { ok: true, value };
+}
+
+function checkJobId(value) {
+  if (typeof value !== 'string' || !JOB_ID.test(value)) {
+    return { ok: false, message: 'The job id must be a UUID.' };
+  }
+  return { ok: true, value };
+}
+
+function checkEstimate(value) {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return { ok: false, message: 'The price must be the number you saw, or null for an unknown price.' };
   }
   return { ok: true, value };
 }
@@ -124,9 +145,40 @@ export function planMediaAction(action, payload = {}) {
     if (!checked.ok) return checked;
     return { ok: true, method: 'DELETE', path: '/api/media/key' };
   }
-  const checked = onlyFields(payload, []);
+  if (action === 'key-connect') {
+    const checked = onlyFields(payload, []);
+    if (!checked.ok) return checked;
+    return { ok: true, method: 'POST', path: '/api/media/key/connect', body: {} };
+  }
+  if (action === 'jobs') {
+    const checked = onlyFields(payload, []);
+    if (!checked.ok) return checked;
+    return { ok: true, method: 'GET', path: '/api/media/jobs' };
+  }
+  if (action === 'job-stop' || action === 'job-retry' || action === 'job-cancel') {
+    const checked = onlyFields(payload, ['id']);
+    if (!checked.ok) return checked;
+    const id = checkJobId(payload.id);
+    if (!id.ok) return id;
+    const verb = action === 'job-stop' ? 'stop' : action === 'job-retry' ? 'retry' : 'cancel';
+    return { ok: true, method: 'POST', path: `/api/media/jobs/${id.value}/${verb}`, body: {} };
+  }
+  // job-confirm: the owner says yes to the price shown, or to an unknown price.
+  const checked = onlyFields(payload, ['id', 'estimate']);
   if (!checked.ok) return checked;
-  return { ok: true, method: 'POST', path: '/api/media/key/connect', body: {} };
+  const id = checkJobId(payload.id);
+  if (!id.ok) return id;
+  if (payload.estimate === undefined) {
+    return { ok: false, message: 'The price you saw is needed to confirm.' };
+  }
+  const estimate = checkEstimate(payload.estimate);
+  if (!estimate.ok) return estimate;
+  return {
+    ok: true,
+    method: 'POST',
+    path: `/api/media/jobs/${id.value}/confirm`,
+    body: { estimate: estimate.value },
+  };
 }
 
 function plainMessage(message, fallback) {
@@ -165,7 +217,7 @@ export async function mediaRequest(call, action, payload = {}) {
   if (status >= 400) {
     const body = answer.json && typeof answer.json === 'object' ? answer.json : null;
     const message = plainMessage(body && body.error, 'The media settings could not be saved.');
-    return { ok: false, message };
+    return { ok: false, status, message };
   }
   return { ok: true, data: answer.json ?? null };
 }

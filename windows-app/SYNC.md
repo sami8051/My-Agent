@@ -25,11 +25,11 @@ one line.
 | Picture model, video model, daily and monthly limits | Server media service `/api/media/settings` (no second copy on Windows) | yes | yes | yes | |
 | OpenRouter key | File `openrouter.key` beside the service data file on the PC; state through `/api/media/key`, never sent to a page | yes | yes | yes | |
 | My apps places and order | Server `/api/layout` and the server's app list | yes | yes | yes | |
-| Reminders and To do with "keep reminding" | Server `/api/reminders` and `/api/todos` | yes | no | no | Windows shows My apps cards but has no To do and reminders screen yet (B2 open) |
-| Jobs in progress with stop and try again | Server media service `/api/media/jobs` | yes | no | no | Windows has no jobs screen with Stop and Try again yet (B2 open) |
+| Reminders and To do with "keep reminding" | Server `/api/reminders` and `/api/todos` | yes | yes | yes | |
+| Jobs in progress with stop and try again | Server media service `/api/media/jobs` | yes | yes | yes | |
 | Remembered approvals of app buttons | Phone SecureStore `myagent.myApps.rememberedButtons` | yes | no | no | Phone-only approval memory; Windows asks before each app button run |
-| Picture viewer and video player | Phone screens `image.tsx` and `video.tsx` | yes | no | no | Windows chat shows attachments but has no full picture viewer or video player yet (B2 open) |
-| Morning brief (schedule and card) | Server schedules; the card is drawn by the phone | yes | no | no | Morning brief comes only on the phone (`morning-brief` schedule is made there); Windows has no brief card yet (B2 open) |
+| Picture viewer and video player | Phone screens `image.tsx` and `video.tsx` | yes | yes | yes | |
+| Morning brief (schedule and card) | Server schedules; the card is drawn by the phone and on Windows; ticks in `/api/shared-settings` `morningBriefTicks` | yes | yes | yes | |
 | Light or dark theme | Per device (`nod.prefs` on Windows, phone theme storage) | yes | yes | no | Stays per device on purpose: each device keeps its own look |
 | Microphone and speaker | Per device (phone hardware; Windows system device) | yes | yes | no | Stays per device on purpose |
 | Notification permission | Per device (phone system permission; Windows system notifications) | yes | yes | no | Stays per device on purpose |
