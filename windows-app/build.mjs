@@ -51,7 +51,7 @@ const GO_IMAGE = 'golang:1.26.8-bookworm';
 const NSIS_IMAGE = 'myagent-build-nsis';
 const STATE_VERSION = 4;
 
-const steps = ['prepare', 'install', 'clay', 'web', 'runtime', 'package', 'check', 'dist'];
+const steps = ['prepare', 'extension', 'install', 'clay', 'web', 'runtime', 'package', 'check', 'dist'];
 
 function fail(message) {
   console.error(`build: ${message}`);
@@ -184,7 +184,6 @@ async function inputs() {
   const miniappsFiles = await hashMiniapps();
   const rebrandHash = await hashFiles(rebrandFiles);
   const brandHash = await hashFiles(brandFiles);
-  const extensionHash = await hashFiles(await listFiles(join(appRoot, 'extension')));
   const skillsHash = await hashFiles(await listFiles(join(appRoot, 'skills')));
   const tagCommit = output('git', ['-C', nodSource, 'rev-parse', `${NOD_TAG}^{commit}`]);
   if (!tagCommit) fail(`cannot find tag ${NOD_TAG} in ${nodSource}`);
@@ -192,7 +191,6 @@ async function inputs() {
     .update(tagCommit)
     .update(rebrandHash)
     .update(brandHash)
-    .update(extensionHash)
     .update(skillsHash)
     .update(await hashAbsolute(appFiles))
     .update(miniappsFiles)
@@ -286,10 +284,7 @@ async function prepare(state) {
   });
   // Git for Windows may write patched files with CRLF; keep the source LF like upstream.
   await normalizeLineEndings(nodDir);
-  // The extension and the studio skills of this folder replace the prepared copies,
-  // so a new install never ships the old extension.
-  await rm(join(nodDir, 'extension', 'chrome'), { recursive: true, force: true });
-  await cp(join(appRoot, 'extension'), join(nodDir, 'extension', 'chrome'), { recursive: true });
+  // The studio skills of this folder replace the prepared copies.
   for (const entry of await readdir(join(appRoot, 'skills'), { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const target = join(nodDir, 'src', 'runtime', 'skills', entry.name);
@@ -303,6 +298,23 @@ async function prepare(state) {
   state.patchHash = hashFiles(patches.map((patch) => join('rebrand', 'patches', patch)));
   await writeState(state);
   console.log('prepare: done');
+}
+
+// The extension/ folder of this repository is the source of truth for the Chrome
+// extension. This own step replaces the prepared extension/chrome after the patches,
+// so no earlier patch carries extension files and a new install never ships the old one.
+async function extensionStep(state) {
+  const extensionHash = await hashFiles(await listFiles(join(appRoot, 'extension')));
+  const extensionDir = join(nodDir, 'extension', 'chrome');
+  if (state.extension === extensionHash && (await exists(join(extensionDir, 'sidepanel.html')))) {
+    console.log('extension: up to date');
+    return;
+  }
+  await rm(extensionDir, { recursive: true, force: true });
+  await cp(join(appRoot, 'extension'), extensionDir, { recursive: true });
+  state.extension = extensionHash;
+  await writeState(state);
+  console.log('extension: done');
 }
 
 async function install(state) {
@@ -414,6 +426,7 @@ async function dockerImage(name) {
 async function packageStep(state) {
   const hash = createHash('sha256')
     .update(state.prepare)
+    .update(state.extension || '')
     .update(state.web || '')
     .update(state.runtime || '')
     .update(GO_IMAGE)
@@ -549,6 +562,7 @@ for (const step of steps) {
   if (!todo.includes(step)) continue;
   if (step !== 'prepare' && !state.prepare) fail('run the prepare step first');
   if (step === 'prepare') await prepare(state);
+  else if (step === 'extension') await extensionStep(state);
   else if (step === 'install') await install(state);
   else if (step === 'web') {
     if (!state.install) fail('run the install step first');

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "My Agent for Chrome",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsr/km9lySGE8laroOOPhAt97pFHwDwOu4FkoZ9ObIrl67EmvAnvTkZyE4zgVvyiNLulVNlh8MydkCDyB3TKMTHaecyp9WT+i+i2ArqPB51VJ4Pwsc00thZ69H9NbyYTE7mDiB3u9bwqMP70aXIlkfdBi1XKkktqI1PSuWhsMyc20GgYTb3vPxWe1g/ha3vocLfZTRC/m3xiEHCz/JMMTIOVHp19XUUG+vZA+bxGcDIS2S5g2J13w2upCNTR6WbCSfRZdAYlnnmCBpAiIBeUlpbA97UAinGu+Bc2dA2jlhu6j/KgNLjco4TTIkUhQqsw7FIkasMp5B2484vxKYFaq+wIDAQAB",
   "description": "Connect your Chrome browser to My Agent Desktop for signed-in web tasks.",
   "permissions": [
@@ -12,7 +12,10 @@
     "activeTab",
     "storage",
     "webNavigation",
-    "alarms"
+    "alarms",
+    "downloads",
+    "contextMenus",
+    "sidePanel"
   ],
   "host_permissions": [
     "https://*/*",
@@ -37,5 +40,9 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
-  }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "minimum_chrome_version": "116"
 }

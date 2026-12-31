@@ -202,6 +202,13 @@ for (const file of [
   join(packaged, 'resources', 'engine', 'extension', 'chrome', 'popup.html'),
   join(packaged, 'resources', 'engine', 'extension', 'chrome', 'popup.js'),
   join(packaged, 'resources', 'engine', 'extension', 'chrome', 'background.js'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'url-guard.js'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'sidepanel.html'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'sidepanel.js'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'sidepanel.css'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'icons', 'icon16.png'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'icons', 'icon-off-16.png'),
+  join(packaged, 'resources', 'engine', 'extension', 'chrome', 'icons', 'icon-working-16.png'),
 ]) {
   if (!(await existing(file))) fail(`missing file: ${relative(nodDir, file).replaceAll('\\', '/')}`);
   else await checkFile(file);

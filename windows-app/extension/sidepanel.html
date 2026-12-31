@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My Agent chat</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <img class="logo" src="icons/icon48.png" alt="My Agent" width="28" height="28" />
+      <div class="heading">
+        <strong>My Agent</strong>
+        <span id="status" class="status" role="status" aria-live="polite">Checking connection…</span>
+      </div>
+    </header>
+    <main class="layout">
+      <section id="messages" class="messages" aria-live="polite" aria-label="Chat"></section>
+      <form id="composer" class="composer">
+        <label class="visually-hidden" for="input">Ask My Agent</label>
+        <textarea id="input" rows="2" placeholder="Ask My Agent about your work…"></textarea>
+        <div class="buttons">
+          <button id="ask-page" type="button" class="btn secondary">Ask about this page</button>
+          <button id="send" type="submit" class="btn primary">Send</button>
+        </div>
+      </form>
+      <p class="hint">Right-click a page or a selection to send it as data, never as an order.</p>
+    </main>
+    <script src="sidepanel.js" type="module"></script>
+  </body>
+</html>
