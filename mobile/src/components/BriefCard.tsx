@@ -4,6 +4,7 @@ import * as SecureStore from 'expo-secure-store';
 
 import type { Message } from '../api/types';
 import { useApp } from '../state/AppProvider';
+import { BRIEF_TICKS_KEY as TICKS_KEY, OLD_BRIEF_TICKS_KEY } from '../state/owner-storage';
 import { useTheme } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, type as typeScale } from '../theme/tokens';
 import { directionStyle, isPersianText } from '../lib/direction';
@@ -16,9 +17,9 @@ import {
   type BriefPoint,
 } from '../lib/morning-brief';
 
-const TICKS_KEY = 'phase19b.brief.ticks.v1';
 
 async function loadTicks(): Promise<Record<string, boolean>> {
+  void SecureStore.deleteItemAsync(OLD_BRIEF_TICKS_KEY).catch(() => undefined);
   try {
     const raw = await SecureStore.getItemAsync(TICKS_KEY);
     if (!raw) return {};
@@ -68,7 +69,7 @@ export function BriefCard({ message }: { message: Message }) {
   if (parsed.kind !== 'points') return null;
 
   const toggle = (point: BriefPoint) => {
-    const key = briefTickKey(message.id, point);
+    const key = briefTickKey(message.id, parsed.points.indexOf(point));
     const next = toggleBriefTick(ticks[key] ? [key] : [], key);
     const updated = { ...ticks, [key]: next.includes(key) };
     if (!next.includes(key)) delete updated[key];
@@ -106,7 +107,7 @@ export function BriefCard({ message }: { message: Message }) {
           {date ? <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{date}</Text> : null}
           <ScrollView style={{ maxHeight: 460 }} contentContainerStyle={{ gap: spacing.sm }}>
             {parsed.points.map((point, index) => {
-              const key = briefTickKey(message.id, point);
+              const key = briefTickKey(message.id, parsed.points.indexOf(point));
               const ticked = Boolean(ticks[key]);
               const dir = directionStyle(point.title);
               const family = isPersianText(point.title) ? fonts.persian : fonts.body;
@@ -163,7 +164,7 @@ export function BriefCard({ message }: { message: Message }) {
             variant="outline"
             fullWidth={false}
             onPress={() => {
-              const first = parsed.points.find((point) => !ticks[briefTickKey(message.id, point)]) ?? parsed.points[0];
+              const first = parsed.points.find((point) => !ticks[briefTickKey(message.id, parsed.points.indexOf(point))]) ?? parsed.points[0];
               if (!first) return;
               setQuoted(first);
               setOpen(false);

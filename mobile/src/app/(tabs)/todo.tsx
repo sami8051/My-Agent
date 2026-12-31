@@ -70,7 +70,8 @@ import {
   subscribeSuggestions,
   unhideSuggestionId,
 } from '../../lib/suggestion-sync';
-import { BACKGROUND_PAUSED_LINE } from '../../lib/background-work';
+import { BACKGROUND_PAUSED_LINE, readPause, resumeBackgroundWork } from '../../lib/background-work';
+import { pauseStore } from '../../state/owner-storage';
 import {
   applyKindFilter,
   buildScheduledSection,
@@ -511,12 +512,8 @@ function TodoContent() {
         } catch {
           if (mounted.current) setSchedules([]);
         }
-        try {
-          const prefs = await api.getPreferences();
-          if (mounted.current) setBackgroundPaused(Boolean(prefs?.proactivePaused));
-        } catch {
-          // An older server has no preferences: keep the line hidden.
-        }
+        const pause = await readPause(pauseStore, serverUrl);
+        if (mounted.current) setBackgroundPaused(pause !== null);
         // Plan the rings again now that this screen has the fresh lists (item 2).
         void syncNotifications();
       } catch (caught) {
@@ -595,19 +592,14 @@ function TodoContent() {
   }, [appState?.messages, appState?.tasks, bots, ideas, hiddenSuggestions, todos, reminders, openedIds, filterChat, query, todayKey, kindFilter, schedules]);
 
   const resumeBackground = async () => {
+    if (!serverUrl) return;
     try {
-      await api.patchPreferences({ proactivePaused: false });
-      const list = await api.getSchedules();
-      for (const schedule of Array.isArray(list) ? list : []) {
-        if (!schedule.enabled) {
-          await api.updateSchedule(schedule.id, { enabled: true, expectedRevision: schedule.revision }).catch(() => undefined);
-        }
-      }
-      setBackgroundPaused(false);
-      await load(false);
-    } catch {
-      // Still paused: the line stays.
+      const { failed } = await resumeBackgroundWork(api, pauseStore, serverUrl);
+      if (failed.length) setError(`Still off: ${failed.join(', ')}.`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Try again.');
     }
+    await load(false);
   };
 
   const toggleSchedule = async (row: ScheduledRow) => {

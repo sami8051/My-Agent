@@ -15,8 +15,10 @@ sys.path.insert(0, str(BRAND))
 make_icon = __import__("make-icon")
 
 GROUND = (22, 23, 19, 255)  # the app's own dark ground, #161713
-clay = make_icon.warm_ball(Image.open(BRAND / "clay-source.png").convert("RGBA"))
-figure = clay.crop(clay.getchannel("A").getbbox())
+source = Image.open(BRAND / "clay-source.png").convert("RGBA")
+box = source.getchannel("A").getbbox()
+figure = make_icon.warm_ball(source).crop(box)
+opening = source.crop(box)  # the opening picture turns into the logo in the app, with its green ball
 
 
 def place(size, share, ground=(0, 0, 0, 0), picture=figure):
@@ -61,7 +63,7 @@ place(1024, 0.80, GROUND).save(ROOT / "assets/icon.png", optimize=True)
 place(1024, FRONT).save(ROOT / "assets/adaptive-icon.png", optimize=True)
 place(1024, FRONT - 0.04, picture=mono).save(ROOT / "assets/monochrome-icon.png", optimize=True)
 for name in ("splash-icon", "splash-icon-dark"):
-    place(1024, 0.62).save(ROOT / f"assets/{name}.png", optimize=True)
+    place(1024, 0.66, picture=opening).save(ROOT / f"assets/{name}.png", optimize=True)
 
 for name, times in {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 4}.items():
     folder = RES / f"mipmap-{name}"
@@ -77,4 +79,4 @@ for name, times in {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 
     for night in ("", "night-"):
         file = RES / f"drawable-{night}{name}" / "splashscreen_logo.png"
         size = Image.open(file).width
-        place(size, 0.42).save(file, optimize=True)
+        place(size, 0.28, picture=opening).save(file, optimize=True)

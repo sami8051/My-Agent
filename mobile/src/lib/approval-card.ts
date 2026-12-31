@@ -3,7 +3,7 @@
 
 import type { MessageApproval } from '../api/types.ts';
 
-export type ApprovalKind = 'email' | 'event' | 'file' | 'delete' | 'pay' | 'general';
+export type ApprovalKind = 'email' | 'event' | 'delete' | 'pay' | 'general';
 
 export const APPROVAL_FOLD_LINES = 8;
 
@@ -13,59 +13,41 @@ export interface ApprovalAction {
   warning: boolean;
 }
 
-function fieldValue(approval: MessageApproval, ...labels: string[]): string {
-  for (const field of approval.fields ?? []) {
-    const label = field.label.trim().toLowerCase();
-    if (labels.some((wanted) => label === wanted || label.includes(wanted))) return field.value;
-  }
-  return '';
+function hasField(approval: MessageApproval, wanted: RegExp): boolean {
+  return (approval.fields ?? []).some((field) => wanted.test(field.label.trim()));
 }
 
-function haystack(approval: MessageApproval): string {
-  return `${approval.slug} ${approval.app} ${approval.title}`.toLowerCase();
+/** Whole words in any script: \b only knows Latin letters. */
+function hasWord(text: string, words: string): boolean {
+  return new RegExp(`(?<![\\p{L}\\p{N}])(?:${words})(?![\\p{L}\\p{N}])`, 'iu').test(text);
 }
 
-/** What kind of thing the card shows. */
+/**
+ * The engine sends no type of action. So the kind comes only from the word the
+ * title begins with, which the owner reads right above the button, and never
+ * from a guess. Words that warn count anywhere: too many warnings do no harm.
+ */
 export function approvalKind(approval: MessageApproval): ApprovalKind {
-  const text = haystack(approval);
-  const to = fieldValue(approval, 'to', 'recipient', 'گیرنده');
-  const subject = fieldValue(approval, 'subject', 'موضوع');
-  if (/\b(delete|remove|trash|erase|حذف)\b/.test(text)) return 'delete';
-  if (/\b(pay|payment|buy|purchase|transfer|send money|پرداخت|خرید)\b/.test(text)) return 'pay';
-  if (to && (subject || /gmail|mail|outlook|email|ایمیل/.test(text))) return 'email';
-  if (
-    fieldValue(approval, 'date', 'start', 'when', 'time', 'تاریخ', 'زمان') ||
-    /calendar|event|meeting|تقویم|رویداد/.test(text)
-  ) {
-    return 'event';
-  }
-  if (fieldValue(approval, 'name', 'file') || fieldValue(approval, 'size') || /drive|file|upload|document|فایل/.test(text)) {
-    return 'file';
-  }
+  const title = approval.title.trim();
+  if (hasWord(title, 'pay|payment|buy|purchase|transfer|send money|پرداخت|خرید')) return 'pay';
+  if (hasWord(title, 'delete|remove|trash|erase|حذف')) return 'delete';
+  if (/^send\b/i.test(title) && hasField(approval, /^to$/i)) return 'email';
+  if (/^add\b/i.test(title) && /calendar/i.test(`${approval.slug} ${approval.app}`)) return 'event';
   return 'general';
 }
 
-/** The named action button, or "Approve" when the action is not certain. */
+/** The named action button, or "Approve" when the title does not begin with that very word. */
 export function approvalAction(approval: MessageApproval): ApprovalAction {
   const kind = approvalKind(approval);
-  switch (kind) {
-    case 'email':
-      return { kind, label: 'Send', warning: false };
-    case 'event':
-      return { kind, label: 'Add event', warning: false };
-    case 'delete':
-      return { kind, label: 'Delete', warning: true };
-    case 'pay':
-      return { kind, label: 'Approve', warning: true };
-    default:
-      return { kind, label: 'Approve', warning: false };
-  }
+  if (kind === 'email') return { kind, label: 'Send', warning: false };
+  if (kind === 'event') return { kind, label: 'Add event', warning: false };
+  if (kind === 'delete' && /^delete\b/i.test(approval.title.trim())) return { kind, label: 'Delete', warning: true };
+  return { kind, label: 'Approve', warning: kind === 'delete' || kind === 'pay' };
 }
 
 /** Quiet line under the item: what has not happened yet. */
 export function approvalQuietLine(approval: MessageApproval): string {
-  const kind = approvalKind(approval);
-  return kind === 'email' || kind === 'general' ? 'Not sent yet.' : 'Nothing has happened yet.';
+  return approvalKind(approval) === 'email' ? 'Not sent yet.' : 'Nothing has happened yet.';
 }
 
 /** Text quoted into the message field by "Change…". It approves nothing. */
@@ -82,7 +64,7 @@ export function foldText(text: string, maxLines = APPROVAL_FOLD_LINES): { text: 
 
 export interface ApprovalPreview {
   kind: ApprovalKind;
-  /** Short rows that are never folded (recipients, amounts, dates, file name and size). */
+  /** Every field the engine sent (Cc, Bcc, account, amount…): never folded, never mixed with the text. */
   head: Array<{ label: string; value: string }>;
   /** Long text, folded after 8 lines. */
   body: string | null;
@@ -90,23 +72,7 @@ export interface ApprovalPreview {
 
 /** What the card shows: the item itself, not only the title. */
 export function approvalPreview(approval: MessageApproval): ApprovalPreview {
-  const kind = approvalKind(approval);
-  const fields = approval.fields ?? [];
-  if (kind === 'email') {
-    const head: Array<{ label: string; value: string }> = [];
-    const to = fields.find((field) => /^to$/i.test(field.label.trim()));
-    const subject = fields.find((field) => /^subject$/i.test(field.label.trim()));
-    if (to) head.push({ label: 'To', value: to.value });
-    if (subject) head.push({ label: 'Subject', value: subject.value });
-    const rest = fields.filter((field) => field !== to && field !== subject);
-    const body = [approval.body ?? '', ...rest.map((field) => `${field.label}: ${field.value}`)].filter(Boolean).join('\n');
-    return { kind, head, body: body || null };
-  }
-  const neverFold = /^(to|amount|total|price|cost|date|time|when|start|end|name|size|مبلغ|تاریخ|زمان|نام|اندازه)$/i;
-  const head = fields.filter((field) => neverFold.test(field.label.trim()));
-  const other = fields.filter((field) => !neverFold.test(field.label.trim()));
-  const body = [approval.body ?? '', ...other.map((field) => `${field.label}: ${field.value}`)].filter(Boolean).join('\n');
-  return { kind, head, body: body || null };
+  return { kind: approvalKind(approval), head: [...(approval.fields ?? [])], body: approval.body || null };
 }
 
 /** One-line result after a decision: "Sent, 11:05", "Declined, 11:05". */
@@ -117,8 +83,8 @@ export function approvalOutcomeLine(
 ): string {
   const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
   if (!approved) return `Declined, ${time}`;
-  const kind = approvalKind(approval);
-  const done = kind === 'email' ? 'Sent' : kind === 'event' ? 'Added' : kind === 'delete' ? 'Deleted' : 'Approved';
+  const { label } = approvalAction(approval);
+  const done = label === 'Send' ? 'Sent' : label === 'Add event' ? 'Added' : label === 'Delete' ? 'Deleted' : 'Approved';
   return `${done}, ${time}`;
 }
 

@@ -55,9 +55,11 @@ import {
 import {
   BACKGROUND_KEEPS_TEXT,
   BACKGROUND_STOPS_TEXT,
-  pausePatch,
-  pausedScheduleIds,
+  pauseBackgroundWork,
+  readPause,
+  resumeBackgroundWork,
 } from '../lib/background-work';
+import { pauseStore } from '../state/owner-storage';
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 
@@ -71,7 +73,6 @@ function SettingsContent() {
   const [paused, setPaused] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [pauseNote, setPauseNote] = useState<string | null>(null);
-  const [pausedIds, setPausedIds] = useState<string[]>([]);
   const [permission, setPermission] = useState<NotificationPermissionInfo>({
     granted: false,
     canAskAgain: true,
@@ -102,16 +103,13 @@ function SettingsContent() {
         if (mounted) setSchedules(Array.isArray(list) ? list : []);
       })
       .catch(() => undefined);
-    void api
-      .getPreferences()
-      .then((prefs) => {
-        if (mounted) setPaused(Boolean(prefs?.proactivePaused));
-      })
-      .catch(() => undefined);
+    void readPause(pauseStore, serverUrl).then((record) => {
+      if (mounted) setPaused(record !== null);
+    });
     return () => {
       mounted = false;
     };
-  }, [api, refreshTick]);
+  }, [api, refreshTick, serverUrl]);
 
   const brief = findMorningBriefSchedule(schedules);
   const briefValues = parseBriefCron(brief?.cron ?? MORNING_BRIEF_CRON);
@@ -157,41 +155,19 @@ function SettingsContent() {
   };
 
   const changePaused = async (nextPaused: boolean) => {
-    if (pauseBusy) return;
+    if (pauseBusy || !serverUrl) return;
     setPauseBusy(true);
     setPauseNote(null);
-    const failed: string[] = [];
     try {
-      await api.patchPreferences(pausePatch(nextPaused));
-      if (nextPaused) {
-        const ids = pausedScheduleIds(schedules);
-        for (const schedule of schedules) {
-          if (!schedule.enabled) continue;
-          try {
-            await api.updateSchedule(schedule.id, { enabled: false, expectedRevision: schedule.revision });
-          } catch {
-            failed.push(schedule.title);
-          }
-        }
-        setPausedIds(ids.filter((id) => !schedules.some((schedule) => schedule.id === id && failed.includes(schedule.title))));
-      } else {
-        for (const schedule of schedules) {
-          if (!pausedIds.includes(schedule.id)) continue;
-          try {
-            await api.updateSchedule(schedule.id, { enabled: true, expectedRevision: schedule.revision });
-          } catch {
-            failed.push(schedule.title);
-          }
-        }
-        setPausedIds([]);
-      }
-      setPaused(nextPaused);
-      if (failed.length) setPauseNote(`Still on: ${failed.join(', ')}.`);
-      const list = await api.getSchedules().catch(() => null);
-      if (Array.isArray(list)) setSchedules(list);
+      const change = nextPaused ? pauseBackgroundWork : resumeBackgroundWork;
+      const { failed } = await change(api, pauseStore, serverUrl);
+      if (failed.length) setPauseNote(`${nextPaused ? 'Still on' : 'Still off'}: ${failed.join(', ')}.`);
     } catch (caught) {
       setPauseNote(caught instanceof Error ? caught.message : 'Try again.');
     } finally {
+      setPaused((await readPause(pauseStore, serverUrl)) !== null);
+      const list = await api.getSchedules().catch(() => null);
+      if (Array.isArray(list)) setSchedules(list);
       setPauseBusy(false);
     }
   };

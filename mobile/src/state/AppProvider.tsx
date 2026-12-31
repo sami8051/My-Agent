@@ -129,6 +129,7 @@ import { cacheWithLayout, cacheWithList } from '../lib/my-apps-cache';
 import { chatSeenTarget } from '../lib/messages-announce';
 import { KEY_REFUSED_MESSAGE } from '../lib/session-refusal';
 import { deleteMyAppsCache, updateMyAppsCache } from './my-apps-cache';
+import { clearOwnerStorage } from './owner-storage';
 import {
   clearAllNotificationState,
   clearChatNotifications,
@@ -556,6 +557,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Best effort.
     }
+    await clearOwnerStorage();
     await cacheWrite.current.catch(() => undefined);
     await deleteCachedState();
     await deleteMyAppsCache();

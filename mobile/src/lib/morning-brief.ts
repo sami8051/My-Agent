@@ -211,8 +211,9 @@ export function isMorningBriefMessage(message: Message, schedules: readonly Sche
 }
 
 /** Stable tick storage key of one brief point. */
-export function briefTickKey(messageId: string, point: BriefPoint): string {
-  return `${messageId}:${point.title}`;
+/** Holds the place of the point, never its words: this is kept on the phone. */
+export function briefTickKey(messageId: string, index: number): string {
+  return `${messageId}:${index}`;
 }
 
 export function toggleBriefTick(ticks: readonly string[], key: string): string[] {

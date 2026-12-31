@@ -11,6 +11,7 @@ import {
   MORNING_BRIEF_CRON,
   briefDateLabel,
   briefDayGroupId,
+  briefTickKey,
   buildBriefCron,
   createMorningBriefBody,
   findMorningBriefSchedule,
@@ -34,10 +35,11 @@ import {
   BACKGROUND_KEEPS_TEXT,
   BACKGROUND_PAUSED_LINE,
   BACKGROUND_STOPS_TEXT,
-  isBackgroundPaused,
-  pausePatch,
-  pauseScheduleTargets,
-  resumeScheduleIds,
+  pauseBackgroundWork,
+  readPause,
+  resumeBackgroundWork,
+  type PauseApi,
+  type PauseStore,
 } from '../src/lib/background-work.ts';
 import {
   SUGGESTION_HELLO,
@@ -266,7 +268,7 @@ test('approval card names, quiet line and quote', () => {
   assert.equal(approvalQuietLine(event), 'Nothing has happened yet.');
 
   const file = approval({ title: 'Upload the file', app: 'Drive', slug: 'drive', fields: [{ label: 'Name', value: 'a.pdf' }, { label: 'Size', value: '1 MB' }], body: undefined });
-  assert.equal(approvalKind(file), 'file');
+  assert.equal(approvalKind(file), 'general');
   assert.equal(approvalAction(file).label, 'Approve');
 
   const del = approval({ title: 'Delete the old note', app: 'Notes', slug: 'notes', fields: [], body: undefined });
@@ -275,6 +277,16 @@ test('approval card names, quiet line and quote', () => {
 
   const pay = approval({ title: 'Pay the invoice', app: 'Bank', slug: 'bank', fields: [{ label: 'Amount', value: '12 USD' }], body: undefined });
   assert.equal(approvalAction(pay).warning, true);
+
+  // The button never says something that the title does not begin with.
+  const when = [{ label: 'Time', value: '10:00' }, { label: 'To', value: 'x@example.com' }, { label: 'Subject', value: 's' }];
+  for (const title of ['Share the folder', 'Forward the event mail', 'Cancel the meeting', 'Publish the page']) {
+    assert.equal(approvalAction(approval({ title, app: 'Google Calendar', slug: 'google-calendar', fields: when })).label, 'Approve', title);
+  }
+  const late = approvalAction(approval({ title: 'Share, then delete the folder', fields: [] }));
+  assert.deepEqual([late.label, late.warning], ['Approve', true]);
+  assert.equal(approvalAction(approval({ title: 'Send money to Dana' })).label, 'Approve');
+  assert.equal(approvalAction(approval({ title: 'فایل قدیمی را حذف کن', fields: [] })).warning, true);
 });
 
 test('approval card shows the item itself, folds long text after 8 lines, never folds recipients or amounts', () => {
@@ -296,6 +308,10 @@ test('approval card shows the item itself, folds long text after 8 lines, never 
   const payPreview = approvalPreview(pay);
   assert.deepEqual(payPreview.head, [{ label: 'Amount', value: '12 USD' }]);
   for (const line of preview.head) assert.ok(!preview.body!.includes(line.value));
+  // Every field stays visible, whatever its name: a hidden copy must not slip past the owner.
+  const fields = ['To', 'Subject', 'Cc', 'Bcc', 'From', 'Account', 'Something new'].map((label) => ({ label, value: `${label} value` }));
+  assert.deepEqual(approvalPreview(approval({ body, fields })).head, fields);
+  assert.equal(approvalPreview(approval({ body, fields })).body, body);
 });
 
 test('approval result line folds to a result with time; failure and uncertain stay open', () => {
@@ -309,6 +325,7 @@ test('approval result line folds to a result with time; failure and uncertain st
   const approvalSource = read('src/components/MessageView.tsx');
   assert.ok(!approvalSource.includes('Both buttons are locked'));
   assert.ok(approvalSource.includes('Show all'));
+  assert.ok(approvalSource.includes('approval.bodyCut ?'));
   assert.ok(approvalSource.includes("label=\"Don't\""));
   assert.ok(approvalSource.includes('Change…'));
   assert.ok(approvalSource.includes('Retry'));
@@ -381,14 +398,43 @@ test('tasks that need the owner stand first and have an amber edge in the Tasks 
 
 // --- 5. Pause background work ----------------------------------------------
 
-test('pause background work uses proactivePaused and the schedules state, reminders keep ringing', () => {
-  assert.equal(isBackgroundPaused({ proactivePaused: true }), true);
-  assert.equal(isBackgroundPaused({ proactivePaused: false }), false);
-  assert.equal(isBackgroundPaused(null), false);
-  assert.deepEqual(pausePatch(true), { proactivePaused: true });
+test('pause background work brings back only what it switched off, reminders keep ringing', async () => {
   const list = [schedule({ id: 'on', enabled: true }), schedule({ id: 'off', enabled: false })];
-  assert.deepEqual(pauseScheduleTargets(list).map((s) => s.id), ['on']);
-  assert.deepEqual(resumeScheduleIds(['on', 'missing'], list), ['on']);
+  const calls: string[] = [];
+  let saved: string | null = null;
+  let proactivePaused = true; // the engine's own start value
+  const store: PauseStore = { read: async () => saved, write: async (value) => { saved = value; }, remove: async () => { saved = null; } };
+  const engine: PauseApi = {
+    getPreferences: async () => ({ proactivePaused }),
+    patchPreferences: async (patch) => { proactivePaused = patch.proactivePaused; calls.push(`proactive ${!patch.proactivePaused}`); },
+    getSchedules: async () => list.map((item) => ({ ...item })),
+    updateSchedule: async (id, body) => { list.find((item) => item.id === id)!.enabled = body.enabled; calls.push(`${id} ${body.enabled}`); },
+  };
+  const states = () => list.map((item) => `${item.id} ${item.enabled}`).join(', ');
+  // Never paused by the owner: Resume touches nothing, though the engine says "paused".
+  assert.equal(await readPause(store, 'http://pc'), null);
+  await resumeBackgroundWork(engine, store, 'http://pc');
+  assert.deepEqual(calls, []);
+  // Pause and resume bring back exactly what ran; what was off stays off.
+  await pauseBackgroundWork(engine, store, 'http://pc');
+  assert.equal(states(), 'on false, off false');
+  assert.equal(await readPause(store, 'http://other'), null);
+  await resumeBackgroundWork(engine, store, 'http://pc');
+  assert.equal(states(), 'on true, off false');
+  assert.equal(proactivePaused, true);
+  assert.equal(saved, null);
+  // Proactive work that was on comes back; a schedule that fails can be tried again.
+  proactivePaused = false;
+  await pauseBackgroundWork(engine, store, 'http://pc');
+  assert.equal(proactivePaused, true);
+  const broken = { ...engine, updateSchedule: async () => { throw new Error('offline'); } };
+  assert.deepEqual((await resumeBackgroundWork(broken, store, 'http://pc')).failed, [list[0].title]);
+  assert.equal(proactivePaused, false);
+  await resumeBackgroundWork(engine, store, 'http://pc');
+  assert.equal(states(), 'on true, off false');
+  // The marks of the brief hold no words and go at sign-out, with the pause.
+  assert.equal(briefTickKey('m1', 2), 'm1:2');
+  assert.ok(read('src/state/AppProvider.tsx').includes('await clearOwnerStorage();'));
   assert.match(BACKGROUND_STOPS_TEXT, /stop/i);
   assert.match(BACKGROUND_KEEPS_TEXT, /Reminders you made keep ringing/);
   assert.equal(BACKGROUND_PAUSED_LINE, 'Background work is paused');
@@ -396,8 +442,6 @@ test('pause background work uses proactivePaused and the schedules state, remind
   assert.ok(settings.includes('It comes to you'));
   assert.ok(settings.includes('Pause background work'));
   assert.ok(settings.includes('Morning brief'));
-  const prefs: Preferences = { proactivePaused: false };
-  assert.equal(isBackgroundPaused(prefs), false);
   // Notifications: one per matter (chat), tap opens the exact message.
   const notifications = read('src/notifications/index.ts');
   assert.ok(notifications.includes('messageNotificationIdentifier'));

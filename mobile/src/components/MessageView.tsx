@@ -409,6 +409,11 @@ function ApprovalCard({ message }: { message: Message }) {
               <Text style={{ ...typeScale.secondaryMedium, color: colors.accent }}>Show all</Text>
             </Pressable>
           ) : null}
+          {approval.bodyCut ? (
+            <Text style={{ ...typeScale.secondary, color: colors.attention }}>
+              Only the beginning is shown. Ask My Agent for the full text before you decide.
+            </Text>
+          ) : null}
         </View>
       ) : null}
       {approval.reason ? (
