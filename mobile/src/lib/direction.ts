@@ -77,6 +77,15 @@ export function listLayout(items: readonly string[], gap = 8): ListLayout {
   };
 }
 
+/**
+ * Layout of one list point (TASK-19W 6): each point is placed by its own
+ * text, bullet included. A Persian point sits at the right with its bullet,
+ * even when the point above it is English.
+ */
+export function listItemLayout(item: string, gap = 8): ListLayout {
+  return listLayout([item], gap);
+}
+
 /** Layout of a quote: the line sits at the right for Persian and at the left for English. */
 export interface QuoteLayout {
   rtl: boolean;

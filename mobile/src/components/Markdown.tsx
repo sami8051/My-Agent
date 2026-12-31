@@ -346,13 +346,14 @@ function BlockView({
         </View>
       );
     case 'list': {
-      // RTL lists put the bullet/number at the right next to the first word and indent from the right.
-      const layout = listLayout(block.items.map((item) => inlineText(item)));
+      // Each point is placed by its own text, bullet/number included (TASK-19W 6):
+      // a Persian point in an English list sits at the right with its bullet.
       return (
         <View style={{ gap: 4 }}>
           {block.items.map((item, index) => {
             const task = taskItem(item);
             const shown = task ? task.inlines : item;
+            const layout = listLayout([inlineText(item)]);
             return (
               <View
                 key={index}
@@ -372,6 +373,8 @@ function BlockView({
                       fontFamily: fonts.body,
                       color: task.checked ? colors.accent : colors.inkMuted,
                       minWidth: 18,
+                      writingDirection: layout.direction,
+                      textAlign: layout.textAlign,
                     }}
                   >
                     {task.checked ? '☑' : '☐'}
@@ -384,6 +387,7 @@ function BlockView({
                       fontFamily: fonts.body,
                       color: colors.inkMuted,
                       minWidth: block.ordered ? 22 : 12,
+                      writingDirection: layout.direction,
                       textAlign: layout.textAlign,
                     }}
                   >

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Pressable, ScrollView, Switch, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -16,7 +16,30 @@ import {
 } from '../components/ui';
 import { RequireSession } from '../components/TabScreen';
 import { alert } from '../lib/alert';
+import { ApiError } from '../api/client';
 import { useApp } from '../state/AppProvider';
+import {
+  refreshSharedSettings,
+  useSharedSettingsValues,
+  writeSharedSetting,
+} from '../state/shared-settings';
+import { SPOKEN_REPLY_OPTIONS } from '../lib/shared-settings';
+import {
+  ABOUT_OLDER_SERVER_MESSAGE,
+  ABOUT_READ_ERROR,
+  aboutFinishLine,
+  aboutLastCheckLine,
+  aboutProgressLines,
+  aboutRestartQuestion,
+  aboutUpdateButtonLabel,
+  aboutUpdateDisabled,
+  aboutUpdateFailed,
+  myAgentVersionLine,
+  n8nVersionLine,
+  nodVersionLine,
+  parseMyAgentAbout,
+  type MyAgentAbout,
+} from '../lib/myagent-about';
 import { useTheme } from '../theme/ThemeProvider';
 import { hairline, spacing, type as typeScale } from '../theme/tokens';
 import {
@@ -66,6 +89,7 @@ const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 function SettingsContent() {
   const { colors, preference, setPreference } = useTheme();
   const { serverUrl, online, refreshNow, signOut, sessionReady, api, refreshTick } = useApp();
+  const sharedSettings = useSharedSettingsValues();
   const [signingOut, setSigningOut] = useState(false);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [briefBusy, setBriefBusy] = useState(false);
@@ -84,16 +108,144 @@ function SettingsContent() {
   });
   const [savingNotifications, setSavingNotifications] = useState(false);
   const [speechLanguage, setSpeechLanguage] = useState<SpeechLanguageChoice>('auto');
+  const [about, setAbout] = useState<MyAgentAbout | null>(null);
+  const [aboutError, setAboutError] = useState<string | null>(null);
+  const [aboutLoading, setAboutLoading] = useState(true);
+  const [watchingUpdate, setWatchingUpdate] = useState<{ startedAt: number; sawRunning: boolean } | null>(null);
+  const watchingRef = useRef<{ startedAt: number; sawRunning: boolean } | null>(null);
+  watchingRef.current = watchingUpdate;
+  const [updateNote, setUpdateNote] = useState<string | null>(null);
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [restartNote, setRestartNote] = useState<string | null>(null);
+
+  const loadAbout = useCallback(async () => {
+    try {
+      const raw = await api.getMyAgentAbout();
+      const parsed = parseMyAgentAbout(raw);
+      if (!parsed) {
+        setAboutError(ABOUT_READ_ERROR);
+        return;
+      }
+      setAbout(parsed);
+      setAboutError(null);
+      const watching = watchingRef.current;
+      if (watching) {
+        if (parsed.updateRunning) {
+          if (!watching.sawRunning) {
+            const next = { ...watching, sawRunning: true };
+            watchingRef.current = next;
+            setWatchingUpdate(next);
+          }
+        } else {
+          const looked = parsed.lastLook ? Date.parse(parsed.lastLook) : NaN;
+          const finished =
+            watching.sawRunning ||
+            (Number.isFinite(looked) && looked >= watching.startedAt - 5000) ||
+            Date.now() - watching.startedAt > 20000;
+          if (finished) {
+            watchingRef.current = null;
+            setWatchingUpdate(null);
+          }
+        }
+      }
+    } catch (caught) {
+      setAbout(null);
+      if (caught instanceof ApiError && (caught.status === 404 || caught.status === 405)) {
+        setAboutError(ABOUT_OLDER_SERVER_MESSAGE);
+      } else {
+        setAboutError(caught instanceof Error && caught.message ? caught.message : ABOUT_READ_ERROR);
+      }
+    } finally {
+      setAboutLoading(false);
+    }
+  }, [api]);
 
   useEffect(() => {
     let mounted = true;
     void ensureSpeechLanguageLoaded().then((value) => {
       if (mounted) setSpeechLanguage(value);
     });
+    // At once when the screen opens: read the PC copy of About and of the shared settings.
+    void loadAbout();
+    void refreshSharedSettings(api);
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [api, loadAbout]);
+
+  useEffect(() => {
+    setSpeechLanguage(sharedSettings.voiceLanguage);
+  }, [sharedSettings.voiceLanguage]);
+
+  useEffect(() => {
+    setNotificationSettings(sharedSettings.notificationSettings);
+  }, [sharedSettings.notificationSettings]);
+
+  const updateActive = Boolean(about?.updateRunning || watchingUpdate !== null);
+  useEffect(() => {
+    if (!updateActive) return undefined;
+    // While an update runs, read the progress lines from the PC every 1.5 seconds.
+    const timer = setInterval(() => {
+      void loadAbout();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [loadAbout, updateActive]);
+
+  const startUpdate = async () => {
+    if (aboutUpdateDisabled(about, watchingUpdate !== null)) return;
+    setUpdateNote(null);
+    setRestartNote(null);
+    const watching = { startedAt: Date.now(), sawRunning: false };
+    watchingRef.current = watching;
+    setWatchingUpdate(watching);
+    try {
+      const raw = await api.startMyAgentUpdate();
+      const answer = raw && typeof raw === 'object' ? (raw as { ok?: unknown; message?: unknown }) : null;
+      if (answer && answer.ok === false) {
+        watchingRef.current = null;
+        setWatchingUpdate(null);
+        setUpdateNote(
+          typeof answer.message === 'string' && answer.message.trim()
+            ? answer.message.trim()
+            : 'The update could not be started.',
+        );
+        return;
+      }
+      await loadAbout();
+    } catch (caught) {
+      watchingRef.current = null;
+      setWatchingUpdate(null);
+      if (caught instanceof ApiError && (caught.status === 404 || caught.status === 405)) {
+        setUpdateNote(ABOUT_OLDER_SERVER_MESSAGE);
+      } else {
+        setUpdateNote(caught instanceof Error && caught.message ? caught.message : 'The update could not be started.');
+      }
+    }
+  };
+
+  const answerRestart = async (choice: 'now' | 'tonight') => {
+    if (restartBusy) return;
+    setRestartBusy(true);
+    setRestartNote(null);
+    try {
+      const raw = await api.answerMyAgentRestart(choice);
+      const answer = raw && typeof raw === 'object' ? (raw as { ok?: unknown; message?: unknown }) : null;
+      if (answer && answer.ok === false) {
+        setRestartNote(
+          typeof answer.message === 'string' && answer.message.trim()
+            ? answer.message.trim()
+            : 'The update could not be answered.',
+        );
+        return;
+      }
+      setRestartNote(choice === 'now' ? 'My Agent will restart now.' : 'My Agent will restart tonight.');
+      await loadAbout();
+    } catch (caught) {
+      setRestartNote(caught instanceof Error && caught.message ? caught.message : 'The update could not be answered.');
+    } finally {
+      setRestartBusy(false);
+    }
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -176,6 +328,8 @@ function SettingsContent() {
     setSpeechLanguage(next);
     setSpeechLanguage(await saveSpeechLanguageChoice(next));
   };
+
+  const restartQuestion = aboutRestartQuestion(about);
 
   useEffect(() => {
     let mounted = true;
@@ -426,6 +580,18 @@ function SettingsContent() {
             ))}
           </View>
           <Secondary>{SPEECH_PRIVACY_LINE}</Secondary>
+          <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>Spoken replies</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            {SPOKEN_REPLY_OPTIONS.map((option) => (
+              <ChoiceChip
+                key={option.id}
+                label={option.label}
+                selected={sharedSettings.spokenReply === option.id}
+                onPress={() => writeSharedSetting('spokenReply', option.id)}
+                accessibilityHint="Keeps the spoken-reply choice in step with My Agent on your PC"
+              />
+            ))}
+          </View>
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
@@ -469,13 +635,103 @@ function SettingsContent() {
           ) : null}
         </View>
 
-        <View style={{ gap: spacing.xs, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>About</Heading>
           <Secondary>My Agent for Android, version {APP_VERSION}.</Secondary>
           <Secondary>
             Your access key is kept in the phone's secure storage and is never shown on screen.
           </Secondary>
-          <Secondary>Built on Nod v0.11.4, used under the Apache 2.0 licence.</Secondary>
+          <View style={{ gap: 2 }}>
+            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Nod on your PC</Text>
+            <Text selectable style={{ ...typeScale.message, color: colors.ink }}>
+              {aboutLoading ? 'Loading…' : nodVersionLine(about)}
+            </Text>
+          </View>
+          <View style={{ gap: 2 }}>
+            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>n8n on your PC</Text>
+            <Text selectable style={{ ...typeScale.message, color: colors.ink }}>
+              {aboutLoading ? 'Loading…' : n8nVersionLine(about)}
+            </Text>
+          </View>
+          <View style={{ gap: 2 }}>
+            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>My Agent on your PC</Text>
+            <Text selectable style={{ ...typeScale.message, color: colors.ink }}>
+              {aboutLoading ? 'Loading…' : myAgentVersionLine(about)}
+            </Text>
+          </View>
+          {aboutError ? <Secondary>{aboutError}</Secondary> : null}
+          <View style={{ gap: spacing.xs }}>
+            <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>Last update check</Text>
+            <Text style={{ ...typeScale.message, color: colors.ink }}>
+              {aboutLoading ? 'Loading…' : aboutLastCheckLine(about)}
+            </Text>
+            <View style={{ flexDirection: 'row' }}>
+              <Button
+                label={aboutUpdateButtonLabel(about, watchingUpdate !== null)}
+                variant="outline"
+                fullWidth={false}
+                disabled={aboutUpdateDisabled(about, watchingUpdate !== null)}
+                onPress={() => void startUpdate()}
+                accessibilityHint="Update now starts the update task on your PC"
+              />
+            </View>
+          </View>
+          {updateActive ? (
+            <View accessibilityLiveRegion="polite" style={{ gap: 2 }}>
+              {aboutProgressLines(about).length > 0 ? (
+                aboutProgressLines(about).map((line, index) => (
+                  <Text key={`${index}:${line}`} style={{ ...typeScale.secondary, color: colors.ink }}>
+                    {line}
+                  </Text>
+                ))
+              ) : (
+                <Text style={{ ...typeScale.secondary, color: colors.ink }}>Checking…</Text>
+              )}
+            </View>
+          ) : null}
+          {updateNote ? <Text style={{ ...typeScale.caption, color: colors.attention }}>{updateNote}</Text> : null}
+          {!aboutLoading && !updateActive && about && about.lastResult ? (
+            aboutUpdateFailed(about) ? (
+              <Text accessibilityRole="alert" style={{ ...typeScale.secondaryMedium, color: colors.attention }}>
+                An update failed. {about.lastResult}
+              </Text>
+            ) : (
+              <Secondary>{aboutFinishLine(about)}</Secondary>
+            )
+          ) : null}
+          {restartQuestion ? (
+            <View
+              style={{
+                gap: spacing.sm,
+                borderWidth: hairline,
+                borderColor: colors.line,
+                borderRadius: 12,
+                padding: spacing.md,
+              }}
+            >
+              <Text style={{ ...typeScale.message, color: colors.ink }}>{restartQuestion}</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                <Button
+                  label="Now"
+                  fullWidth={false}
+                  loading={restartBusy}
+                  disabled={restartBusy}
+                  onPress={() => void answerRestart('now')}
+                  accessibilityHint="Restarts My Agent now"
+                />
+                <Button
+                  label="Tonight"
+                  variant="outline"
+                  fullWidth={false}
+                  disabled={restartBusy}
+                  onPress={() => void answerRestart('tonight')}
+                  accessibilityHint="Waits and restarts My Agent tonight"
+                />
+              </View>
+            </View>
+          ) : null}
+          {restartNote ? <Secondary>{restartNote}</Secondary> : null}
+          <Secondary>Built on Nod, used under the Apache 2.0 licence.</Secondary>
           <Secondary>{TINYASR_NOTICE}</Secondary>
           <Secondary>Silero VAD is used under the MIT License.</Secondary>
           <View style={{ flexDirection: 'row' }}>

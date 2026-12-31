@@ -55,7 +55,7 @@ function isUnavailable(caught: unknown): boolean {
 
 function MediaSettingsContent() {
   const { colors } = useTheme();
-  const { api, online, refreshNow } = useApp();
+  const { api, online, refreshNow, myAppsRevision } = useApp();
   const params = useLocalSearchParams<{ openrouter?: string; connect?: string }>();
   const openrouterParam = typeof params.openrouter === 'string' ? params.openrouter : '';
   const [loading, setLoading] = useState(true);
@@ -95,21 +95,25 @@ function MediaSettingsContent() {
     setMonthlyText(String(next.monthlyLimitUsd));
   };
 
+  const fetchMedia = async () => {
+    const [status, loadedSettings, pictures, videos] = await Promise.all([
+      api.getMediaKeyStatus(),
+      api.getMediaSettings(),
+      api.getMediaModels('picture'),
+      api.getMediaModels('video'),
+    ]);
+    setKeyStatus(status);
+    applySettings(loadedSettings);
+    setPictureModels(pictures.models ?? []);
+    setVideoModels(videos.models ?? []);
+    setModelError(null);
+  };
+
   const load = async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const [status, loadedSettings, pictures, videos] = await Promise.all([
-        api.getMediaKeyStatus(),
-        api.getMediaSettings(),
-        api.getMediaModels('picture'),
-        api.getMediaModels('video'),
-      ]);
-      setKeyStatus(status);
-      applySettings(loadedSettings);
-      setPictureModels(pictures.models ?? []);
-      setVideoModels(videos.models ?? []);
-      setModelError(null);
+      await fetchMedia();
     } catch (caught) {
       if (isUnavailable(caught)) setLoadError(OLDER_SERVER_MESSAGE);
       else setLoadError(caught instanceof Error ? caught.message : 'Could not load the settings.');
@@ -123,6 +127,16 @@ function MediaSettingsContent() {
     // Load once when the screen opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A model, picture or video setting changed on the PC arrives through the
+  // provider's /my-apps/api/changes long poll and shows within 5 seconds (TASK-19W 3).
+  const seenRevision = useRef(myAppsRevision);
+  useEffect(() => {
+    if (seenRevision.current === myAppsRevision) return;
+    seenRevision.current = myAppsRevision;
+    void fetchMedia().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myAppsRevision]);
 
   const refreshStatus = async () => {
     try {

@@ -131,6 +131,13 @@ import { KEY_REFUSED_MESSAGE } from '../lib/session-refusal';
 import { deleteMyAppsCache, updateMyAppsCache } from './my-apps-cache';
 import { clearOwnerStorage } from './owner-storage';
 import {
+  clearSharedSettingsLocal,
+  configureSharedSettings,
+  refreshSharedSettings,
+  useSharedSettingsValues,
+  writeSharedSetting,
+} from './shared-settings';
+import {
   clearAllNotificationState,
   clearChatNotifications,
   configureNotifications,
@@ -433,6 +440,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [catalogLogos, setCatalogLogos] = useState<Record<string, string>>({});
   const catalogLoaded = useRef(false);
   const catalogInFlight = useRef(false);
+  const sharedSettings = useSharedSettingsValues();
+  const lastChatAppliedRef = useRef<string | null>(null);
   const [chat, dispatchChat] = useReducer(chatReducer, initialChatState);
   const [seenReplies, setSeenReplies] = useState<Record<string, string>>({});
   const chatRef = useRef(chat);
@@ -558,6 +567,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // Best effort.
     }
     await clearOwnerStorage();
+    // Sign-out removes every local copy of the shared settings (TASK-19W 2).
+    lastChatAppliedRef.current = null;
+    await clearSharedSettingsLocal();
     await cacheWrite.current.catch(() => undefined);
     await deleteCachedState();
     await deleteMyAppsCache();
@@ -746,7 +758,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!draftsLoaded.current) return;
     if (draftsTimer.current) clearTimeout(draftsTimer.current);
     draftsTimer.current = setTimeout(() => {
-      void SecureStore.setItemAsync(DRAFTS_KEY, JSON.stringify(draftsRef.current)).catch(() => undefined);
+      writeSharedSetting('messageDrafts', draftsRef.current);
     }, 300);
   }, []);
 
@@ -758,6 +770,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [persistDrafts],
   );
+
+  // A draft changed on the PC (or adopted from the server) shows here at once (TASK-19W 1, 3).
+  useEffect(() => {
+    if (!draftsLoaded.current) return;
+    const remote = sharedSettings.messageDrafts;
+    if (remote === draftsRef.current) return;
+    if (JSON.stringify(remote) === JSON.stringify(draftsRef.current)) return;
+    draftsRef.current = remote;
+    if (composingRef.current) return;
+    const key = draftKey(chatRef.current.threadId, chatRef.current.activeBotId);
+    const saved = remote[key];
+    const text = saved?.text ?? '';
+    const replyId = saved?.replyToId ?? null;
+    if (chatRef.current.draft !== text) dispatchChat({ type: 'draft', text });
+    if (chatRef.current.replyToId !== replyId) dispatchChat({ type: 'replyTo', messageId: replyId });
+  }, [sharedSettings.messageDrafts]);
 
   const applyDraftForChat = useCallback((threadId: string, botId: string | null) => {
     if (!threadId) return;
@@ -1001,6 +1029,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     configureNotifications();
   }, []);
+
+  // Shared settings: read the server copy when the session starts, when the app
+  // comes back to the front and whenever /my-apps/api/changes says something changed.
+  useEffect(() => {
+    if (!sessionReady) return;
+    configureSharedSettings(api);
+    void refreshSharedSettings(api);
+  }, [api, sessionReady]);
+
+  useEffect(() => {
+    if (!sessionReady || !appActive) return;
+    void refreshSharedSettings(api);
+  }, [api, sessionReady, appActive]);
+
+  useEffect(() => {
+    if (!sessionReady || myAppsRevision <= 0) return;
+    void refreshSharedSettings(api);
+  }, [api, sessionReady, myAppsRevision]);
 
   useEffect(() => {
     if (!sessionReady) return;
@@ -1585,7 +1631,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setComposingModel(null);
         dispatchChat({ type: 'switchChat', botId: bot.id, draft: '', replyToId: input.replyToId ?? null });
         dispatchChat({ type: 'draft', text: '' });
-        void SecureStore.setItemAsync(LAST_CHAT_KEY, bot.id).catch(() => undefined);
+        writeSharedSetting('lastOpenedChat', bot.id);
         const epoch = sessionEpoch.current;
         const controller = ensureAbort();
         void loadBotPage(bot.id, epoch, controller.signal);
@@ -1998,7 +2044,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         draft: saved?.text ?? '',
         replyToId: saved?.replyToId ?? null,
       });
-      void SecureStore.setItemAsync(LAST_CHAT_KEY, botId ?? 'main').catch(() => undefined);
+      writeSharedSetting('lastOpenedChat', botId ?? 'main');
       if (botId) {
         const epoch = sessionEpoch.current;
         const controller = ensureAbort();
@@ -2009,6 +2055,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [commitDrafts, ensureAbort, loadBotPage, refreshState, runNewChatFlow, setComposingOutgoingItem],
   );
+
+  // The last opened chat changed on the PC shows here at once (TASK-19W 1, 3).
+  useEffect(() => {
+    if (!sessionReady) return;
+    const wanted = sharedSettings.lastOpenedChat;
+    if (!wanted) return;
+    const currentChat = chatRef.current.activeBotId ?? 'main';
+    if (wanted === currentChat) {
+      lastChatAppliedRef.current = wanted;
+      return;
+    }
+    if (composingRef.current || lastChatAppliedRef.current === wanted) return;
+    if (wanted !== 'main') {
+      const known = (lastStateRef.current?.bots ?? chatRef.current.bots ?? []).some((bot) => bot.id === wanted);
+      if (!known) return;
+    }
+    lastChatAppliedRef.current = wanted;
+    void openChat(wanted === 'main' ? null : wanted);
+  }, [appState, openChat, sessionReady, sharedSettings.lastOpenedChat]);
 
   const startNewChat = useCallback(() => {
     const flow = newChatRef.current;

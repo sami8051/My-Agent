@@ -51,6 +51,7 @@ import {
   type ScheduledReminderEntry,
 } from '../lib/reminder-sync.ts';
 import { jobsNeedingNotification } from '../lib/make.ts';
+import { writeSharedSetting } from '../state/shared-settings';
 import {
   acceptReminderPress,
   clearReminderQueue,
@@ -161,6 +162,8 @@ export async function saveNotificationSettings(patch: Partial<NotificationSettin
   const current = await loadNotificationSettings();
   const next = { ...current, ...patch };
   await safeSet(SETTINGS_KEY, JSON.stringify(next));
+  // The server keeps the truth (TASK-19W 1); the saved key is the offline copy.
+  writeSharedSetting('notificationSettings', next);
   return next;
 }
 

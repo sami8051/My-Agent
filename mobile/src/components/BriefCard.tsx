@@ -4,7 +4,12 @@ import * as SecureStore from 'expo-secure-store';
 
 import type { Message } from '../api/types';
 import { useApp } from '../state/AppProvider';
-import { BRIEF_TICKS_KEY as TICKS_KEY, OLD_BRIEF_TICKS_KEY } from '../state/owner-storage';
+import { OLD_BRIEF_TICKS_KEY } from '../state/owner-storage';
+import {
+  refreshSharedSettings,
+  useSharedSettingsValues,
+  writeSharedSetting,
+} from '../state/shared-settings';
 import { useTheme } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, type as typeScale } from '../theme/tokens';
 import { directionStyle, isPersianText } from '../lib/direction';
@@ -17,47 +22,24 @@ import {
   type BriefPoint,
 } from '../lib/morning-brief';
 
-
-async function loadTicks(): Promise<Record<string, boolean>> {
-  void SecureStore.deleteItemAsync(OLD_BRIEF_TICKS_KEY).catch(() => undefined);
-  try {
-    const raw = await SecureStore.getItemAsync(TICKS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
-  } catch {
-    return {};
-  }
-}
-
-async function saveTicks(ticks: Record<string, boolean>): Promise<void> {
-  try {
-    await SecureStore.setItemAsync(TICKS_KEY, JSON.stringify(ticks));
-  } catch {
-    // Ticks stay in memory when storage fails.
-  }
-}
-
 /** Card of a morning brief answer: short text + this card; points open in a sheet (TASK-19B 1). */
 export function BriefCard({ message }: { message: Message }) {
   const { colors } = useTheme();
-  const { fillComposer } = useApp();
+  const { api, fillComposer } = useApp();
+  const shared = useSharedSettingsValues();
+  const ticks = shared.morningBriefTicks;
   const parsed = useMemo(() => parseBriefPoints(message.text), [message.text]);
   const [open, setOpen] = useState(false);
-  const [ticks, setTicks] = useState<Record<string, boolean>>({});
   const [quoted, setQuoted] = useState<BriefPoint | null>(null);
   const date = briefDateLabel(message.createdAt);
 
   useEffect(() => {
     if (!open) return undefined;
-    let mounted = true;
-    void loadTicks().then((stored) => {
-      if (mounted) setTicks(stored);
-    });
-    return () => {
-      mounted = false;
-    };
-  }, [open]);
+    void SecureStore.deleteItemAsync(OLD_BRIEF_TICKS_KEY).catch(() => undefined);
+    // At once when the card opens: ticks changed on the PC show now (TASK-19W 3).
+    void refreshSharedSettings(api);
+    return undefined;
+  }, [open, api]);
 
   useEffect(() => {
     if (open || !quoted) return undefined;
@@ -73,8 +55,7 @@ export function BriefCard({ message }: { message: Message }) {
     const next = toggleBriefTick(ticks[key] ? [key] : [], key);
     const updated = { ...ticks, [key]: next.includes(key) };
     if (!next.includes(key)) delete updated[key];
-    setTicks(updated);
-    void saveTicks(updated);
+    writeSharedSetting('morningBriefTicks', updated);
   };
 
   return (

@@ -1,64 +1,68 @@
-// Pinned and opened Library entries, kept on the phone (TASK-18A 3).
+// Pinned and opened Library entries (TASK-18A 3). The server /api/shared-settings
+// keeps the truth (TASK-19W 1); the phone keeps library-prefs.json only as an
+// offline copy.
 
 import { useSyncExternalStore } from 'react';
-import { File, Paths } from 'expo-file-system';
 
 import { markOpened, togglePin, type LibraryPrefs } from '../lib/library.ts';
-
-const FILE = 'library-prefs.json';
+import {
+  ensureSharedLocalLoaded,
+  getSharedSettingsValues,
+  subscribeSharedSettings,
+  writeSharedSetting,
+} from './shared-settings';
 
 let prefs: LibraryPrefs = { pinned: [], opened: [] };
 let loaded = false;
 let loading: Promise<void> | null = null;
+let subscribed = false;
 const listeners = new Set<() => void>();
 
 function emit(): void {
   for (const listener of listeners) listener();
 }
 
-function file(): File {
-  return new File(Paths.document, FILE);
-}
-
-function cleanIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const result: string[] = [];
-  for (const value of raw) {
-    if (typeof value === 'string' && value && !result.includes(value)) result.push(value);
-  }
-  return result;
+function ensureSubscribed(): void {
+  if (subscribed) return;
+  subscribed = true;
+  subscribeSharedSettings(() => {
+    const next = getSharedSettingsValues().libraryPrefs;
+    if (
+      next === prefs ||
+      (next.pinned.length === prefs.pinned.length &&
+        next.opened.length === prefs.opened.length &&
+        next.pinned.every((value, index) => value === prefs.pinned[index]) &&
+        next.opened.every((value, index) => value === prefs.opened[index]))
+    ) {
+      return;
+    }
+    prefs = next;
+    loaded = true;
+    emit();
+  });
 }
 
 export function ensureLibraryPrefsLoaded(): Promise<void> {
+  ensureSubscribed();
   if (loaded) return Promise.resolve();
   if (loading) return loading;
-  loading = (async () => {
-    try {
-      const target = file();
-      if (target.exists) {
-        const parsed = JSON.parse(await target.text()) as { pinned?: unknown; opened?: unknown };
-        prefs = { pinned: cleanIds(parsed?.pinned), opened: cleanIds(parsed?.opened) };
-      }
-    } catch {
+  loading = ensureSharedLocalLoaded()
+    .then(() => {
+      prefs = getSharedSettingsValues().libraryPrefs;
+    })
+    .catch(() => {
       prefs = { pinned: [], opened: [] };
-    } finally {
+    })
+    .then(() => {
       loaded = true;
       loading = null;
       emit();
-    }
-  })();
+    });
   return loading;
 }
 
-async function persist(next: LibraryPrefs): Promise<void> {
-  try {
-    await file().write(JSON.stringify(next));
-  } catch {
-    // Best effort: the in-memory list still works for this session.
-  }
-}
-
 export function getLibraryPrefs(): LibraryPrefs {
+  ensureSubscribed();
   void ensureLibraryPrefsLoaded();
   return prefs;
 }
@@ -75,7 +79,7 @@ export function subscribeLibraryPrefs(listener: () => void): () => void {
 export function pinLibraryEntry(id: string): void {
   prefs = { ...prefs, pinned: togglePin(prefs.pinned, id) };
   emit();
-  void persist(prefs);
+  writeSharedSetting('libraryPrefs', prefs);
 }
 
 export function markLibraryOpened(id: string): void {
@@ -83,7 +87,7 @@ export function markLibraryOpened(id: string): void {
   if (next.length === prefs.opened.length && next.every((value, index) => value === prefs.opened[index])) return;
   prefs = { ...prefs, opened: next };
   emit();
-  void persist(prefs);
+  writeSharedSetting('libraryPrefs', prefs);
 }
 
 export function useLibraryPrefs(): LibraryPrefs {

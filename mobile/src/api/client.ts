@@ -3,6 +3,12 @@
 // Never sends cookies or Origin, and never puts the token in a URL.
 
 import type { FullReminder } from '../lib/reminders-plan.ts';
+import {
+  parseSharedSettings,
+  sharedPatchBody,
+  type SharedSettingsSnapshot,
+  type SharedSettingsValues,
+} from '../lib/shared-settings.ts';
 import type {
   MediaJob,
   MediaKeyStatus,
@@ -1012,6 +1018,54 @@ export class ApiClient {
     const revision = parseMyAppsChanges(raw);
     if (revision === null) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
     return revision;
+  }
+
+  // --- Shared small settings (TASK-19W; server route TASK-2P B4) -------------
+
+  /** GET /my-apps/api/shared-settings: revision and every named setting. */
+  async getSharedSettings(signal?: AbortSignal): Promise<SharedSettingsSnapshot> {
+    const raw = await this.myAppsTimed<unknown>('/shared-settings', { signal });
+    const parsed = parseSharedSettings(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  /** PATCH /my-apps/api/shared-settings with the revision we read. A stale revision answers 409. */
+  async patchSharedSettings(
+    revision: number,
+    patch: Partial<SharedSettingsValues>,
+  ): Promise<SharedSettingsSnapshot> {
+    const raw = await this.myAppsTimed<unknown>('/shared-settings', {
+      method: 'PATCH',
+      body: sharedPatchBody(revision, patch),
+    });
+    const parsed = parseSharedSettings(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  // --- About on the PC through the phone gateway (TASK-19W 5; TASK-2P C) -----
+
+  getMyAgentAbout(signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/myagent/about', { signal });
+  }
+
+  /** Starts the fixed update task on the PC. The phone sends no version and no command. */
+  startMyAgentUpdate(signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/myagent/about/update', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** Answers the restart question with Now or Tonight only. */
+  answerMyAgentRestart(choice: 'now' | 'tonight', signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/myagent/about/restart', {
+      method: 'POST',
+      body: { choice },
+      signal,
+    });
   }
 
   async getMyAppReminders(signal?: AbortSignal): Promise<MyAppRemindersAnswer> {

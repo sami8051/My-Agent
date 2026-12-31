@@ -3,7 +3,7 @@
 // places share the same rows, search, prices, abilities, "New" mark and
 // one-tap OpenRouter connect.
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { Check, ChevronRight } from 'lucide-react-native';
 
@@ -48,7 +48,7 @@ function isUnavailable(caught: unknown): boolean {
 
 /** Loads the key, settings and both model lists once, with shared actions. */
 export function useMediaModels(): MediaModelsState {
-  const { api } = useApp();
+  const { api, myAppsRevision } = useApp();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [keyStatus, setKeyStatus] = useState<MediaKeyStatus | null>(null);
@@ -58,32 +58,48 @@ export function useMediaModels(): MediaModelsState {
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [chooseError, setChooseError] = useState<string | null>(null);
+  const fetchMedia = useCallback(async () => {
+    const [status, loadedSettings, pictures, videos] = await Promise.all([
+      api.getMediaKeyStatus(),
+      api.getMediaSettings(),
+      api.getMediaModels('picture'),
+      api.getMediaModels('video'),
+    ]);
+    setKeyStatus(status);
+    setSettings(loadedSettings as MediaSettings);
+    setPictureModels(pictures.models ?? []);
+    setVideoModels(videos.models ?? []);
+    setError(null);
+  }, [api]);
 
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [status, loadedSettings, pictures, videos] = await Promise.all([
-        api.getMediaKeyStatus(),
-        api.getMediaSettings(),
-        api.getMediaModels('picture'),
-        api.getMediaModels('video'),
-      ]);
-      setKeyStatus(status);
-      setSettings(loadedSettings as MediaSettings);
-      setPictureModels(pictures.models ?? []);
-      setVideoModels(videos.models ?? []);
+      await fetchMedia();
     } catch (caught) {
       if (isUnavailable(caught)) setError(OLDER_SERVER_MESSAGE);
       else setError(caught instanceof Error ? caught.message : 'Could not load the models.');
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [fetchMedia]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  // A model or limit changed on the PC arrives through /my-apps/api/changes
+  // (the provider's long poll) and refreshes this screen within 5 seconds (TASK-19W 3).
+  const seenRevision = useRef(myAppsRevision);
+  useEffect(() => {
+    if (seenRevision.current === myAppsRevision) return;
+    seenRevision.current = myAppsRevision;
+    void fetchMedia().catch((caught: unknown) => {
+      if (isUnavailable(caught)) return;
+      // Keep the shown values; the next change tries again.
+    });
+  }, [fetchMedia, myAppsRevision]);
 
   const connect = useCallback(async (): Promise<boolean> => {
     if (connecting) return false;
