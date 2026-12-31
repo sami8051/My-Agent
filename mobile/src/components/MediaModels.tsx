@@ -169,7 +169,7 @@ export function MediaModelRow({
     <View>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={connected ? `${title}. ${model?.name ?? chosenId}. ${model ? modelPriceText(kind, model) : ''}` : `${title}. Connect OpenRouter to make pictures and videos`}
+        accessibilityLabel={connected ? `${title}. ${model?.name ?? chosenId}. ${model ? modelPriceText(kind, model) : ''}` : `${title}. Not connected`}
         onPress={onPress}
         style={({ pressed }) => ({
           flexDirection: 'row',
@@ -187,36 +187,11 @@ export function MediaModelRow({
               {model ? `${model.name} · ${modelPriceText(kind, model)}` : state.loading ? 'Loading…' : chosenId || 'Choose a model'}
             </Text>
           ) : (
-            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
-              Connect OpenRouter to make pictures and videos
-            </Text>
+            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Not connected</Text>
           )}
         </View>
         <ChevronRight size={20} color={colors.inkMuted} strokeWidth={1.75} />
       </Pressable>
-      {!connected ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Connect OpenRouter"
-          disabled={state.connecting}
-          onPress={() => void state.connect()}
-          style={({ pressed }) => ({
-            minHeight: 48,
-            alignSelf: 'flex-start',
-            paddingHorizontal: spacing.lg,
-            borderRadius: radii.card,
-            backgroundColor: colors.primary,
-            alignItems: 'center',
-            justifyContent: 'center',
-            opacity: state.connecting ? 0.6 : pressed ? 0.8 : 1,
-          })}
-        >
-          <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>
-            {state.connecting ? 'Connecting…' : 'Connect OpenRouter'}
-          </Text>
-        </Pressable>
-      ) : null}
-      {state.connectError ? <Text style={{ ...typeScale.caption, color: colors.error }}>{state.connectError}</Text> : null}
     </View>
   );
 }

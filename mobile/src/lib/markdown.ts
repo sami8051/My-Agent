@@ -245,6 +245,19 @@ export function inlineText(inlines: Inline[]): string {
   return inlines.map((token) => token.text).join('');
 }
 
+/** Reads a task list item like "[ ] Call Sam" or "[x] Sent". Others return null. */
+export function taskItem(inlines: Inline[]): { checked: boolean; inlines: Inline[] } | null {
+  const first = inlines[0];
+  if (!first || first.type !== 'text') return null;
+  const match = /^\[([ xX])\]\s+/.exec(first.text);
+  if (!match) return null;
+  const rest = first.text.slice(match[0].length);
+  const remaining: Inline[] = [];
+  if (rest) remaining.push({ type: 'text', text: rest });
+  remaining.push(...inlines.slice(1));
+  return { checked: match[1]!.toLowerCase() === 'x', inlines: remaining };
+}
+
 /** Plain text of a whole Markdown message for TalkBack, with the alt text of pictures. */
 export function markdownPlainText(source: string): string {
   const lines: string[] = [];

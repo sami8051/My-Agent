@@ -19,6 +19,9 @@ import { RequireSession, TabScreen } from '../../components/TabScreen';
 import { Composer } from '../../components/Composer';
 import { BottomFade } from '../../components/BottomFade';
 import { MessageItem } from '../../components/MessageView';
+import { SuggestionCard } from '../../components/SuggestionCard';
+import { SUGGESTION_HELLO } from '../../lib/suggestion-sync';
+import type { ScheduleIdea } from '../../api/types';
 import { JobCard } from '../../components/JobCard';
 import { BackgroundJobCard } from '../../components/BackgroundJobCard';
 import { planJobCards } from '../../lib/make';
@@ -278,6 +281,7 @@ function AgentDetailsSheet({
 
 function NewChatEmpty({ bottomPad = 0, markState = 'done' }: { bottomPad?: number; markState?: MarkState }) {
   const { colors } = useTheme();
+  const { sendText } = useApp();
   return (
     <View
       style={{
@@ -294,13 +298,20 @@ function NewChatEmpty({ bottomPad = 0, markState = 'done' }: { bottomPad?: numbe
       <Text style={{ ...typeScale.greeting, color: colors.ink, fontFamily: fonts.title, textAlign: 'center' }}>
         {NEW_CHAT_EMPTY_LINE}
       </Text>
+      <Button
+        label={SUGGESTION_HELLO}
+        variant="ghost"
+        fullWidth={false}
+        onPress={() => void sendText({ text: SUGGESTION_HELLO })}
+        accessibilityHint="Sends this exact message to My Agent"
+      />
     </View>
   );
 }
 
 function EmptyGreeting({ title, bottomPad = 0 }: { title?: string; bottomPad?: number }) {
   const { colors, reduceMotion } = useTheme();
-  const { api, refreshTick } = useApp();
+  const { api, refreshTick, sendText } = useApp();
   const { fontScale, width: windowWidth } = useWindowDimensions();
   const keyboardOpen = useKeyboardVisible();
   const [boxHeight, setBoxHeight] = useState(0);
@@ -381,6 +392,15 @@ function EmptyGreeting({ title, bottomPad = 0 }: { title?: string; bottomPad?: n
       >
         {greeting}
       </Text>
+      <View style={{ alignItems: 'center', paddingHorizontal: spacing.lg, marginTop: spacing.md }}>
+        <Button
+          label={SUGGESTION_HELLO}
+          variant="ghost"
+          fullWidth={false}
+          onPress={() => void sendText({ text: SUGGESTION_HELLO })}
+          accessibilityHint="Sends this exact message to My Agent"
+        />
+      </View>
     </ScrollView>
   );
 }
@@ -413,6 +433,7 @@ function ChatContent() {
     hiddenGreetingBots,
   } = useApp();
   const [models, setModels] = useState<ModelsResponse | null>(null);
+  const [ideas, setIdeas] = useState<ScheduleIdea[]>([]);
   const [modelSignal, setModelSignal] = useState(0);
   const listRef = useRef<FlatList<ChatRow>>(null);
   const scrollState = useRef(initialChatScroll);
@@ -448,6 +469,12 @@ function ChatContent() {
       .getModels()
       .then((answer) => {
         if (!cancelled) setModels(answer);
+      })
+      .catch(() => undefined);
+    void api
+      .getScheduleIdeas()
+      .then((answer) => {
+        if (!cancelled) setIdeas(Array.isArray(answer?.ideas) ? answer.ideas : []);
       })
       .catch(() => undefined);
     return () => {
@@ -1019,6 +1046,7 @@ function ChatContent() {
               }}
               ListHeaderComponent={
                 <View onLayout={onAnswerLayout}>
+                  {!composingChat ? <SuggestionCard ideas={ideas} /> : null}
                   <AnswerArea
                     working={workingHere}
                     waitingForOwner={pendingDecision}

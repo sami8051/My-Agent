@@ -45,6 +45,7 @@ import { replyAttachment } from '../lib/side-menu';
 import { formatTimer, truncate } from '../lib/format';
 import { directionStyle, isPersianText } from '../lib/direction';
 import { composerPlaceholder } from '../lib/chat-avatar';
+import { speechActionRowLabels, speechRowLayout } from '../lib/speech-row';
 import { EMPTY_CHAT_NOTE, composerChatName } from '../lib/chat-view';
 import { micLevelBars, micEventAt } from '../lib/mic-gesture';
 import {
@@ -96,7 +97,6 @@ type PendingAttachment = Artifact;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_RECORDING_MS = 5 * 60_000;
 // The recognised words stand in the row live, up to four lines, the newest visible (TASK-19T).
-const SPEECH_ROW_LINES = 4;
 // The server stores files up to 90 MB (../nod/src/shared/files.ts).
 const MAX_FILE_BYTES = 90 * 1024 * 1024;
 const MAX_PHOTOS = 20;
@@ -928,6 +928,11 @@ export function Composer() {
 
   // Live words of on-phone speech: direction follows the words, the timer and bars follow the source.
   const speechDir = useMemo(() => directionStyle(speechShown.full), [speechShown.full]);
+  const speechLayout = speechRowLayout({ text: speechShown.full, phase: mic.phase === 'idle' ? 'handsfree' : mic.phase });
+  const speechActions = speechActionRowLabels({
+    phase: mic.phase === 'idle' ? 'handsfree' : mic.phase,
+    localSpeechMode,
+  });
   const localDurationMs = localSpeechMode ? durationRef.current : recorderState.durationMillis;
   const rowDurationMs =
     mic.phase === 'paused' ? (localSpeechMode ? localDurationMs || mic.pausedAtMs : mic.pausedAtMs) : localDurationMs;
@@ -1122,7 +1127,7 @@ export function Composer() {
           opacity: ready ? 1 : 0.6,
         }}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+        <View style={{ flexDirection: 'row', alignItems: micRowShown ? 'flex-end' : 'center', gap: 2 }}>
           {/* Left part changes with the state; the microphone view below stays mounted
               in the same place from press to release (TASK-19C 1). */}
           <View style={{ flex: 1, flexDirection: 'row', alignItems: 'flex-end', gap: 2, minWidth: 0 }}>
@@ -1136,31 +1141,23 @@ export function Composer() {
               }
               style={{
                 flex: 1,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: spacing.sm,
-                minHeight: touchTarget,
+                minWidth: 0,
                 paddingLeft: spacing.md,
+                paddingRight: spacing.xs,
+                paddingVertical: spacing.xs,
+                gap: 4,
               }}
             >
+              {/* Words on top, full width, with the field's normal padding (TASK-19B 7). */}
               <View
+                accessible={false}
                 style={{
-                  width: 10,
-                  height: 10,
-                  borderRadius: 5,
-                  backgroundColor: mic.phase === 'paused' ? colors.attention : colors.error,
+                  height: speechLayout.height,
+                  justifyContent: 'flex-end',
+                  overflow: 'hidden',
                 }}
-              />
-              {localSpeechMode && speechShown.full ? (
-                <View
-                  accessible={false}
-                  style={{
-                    flex: 1,
-                    height: typeScale.message.lineHeight * SPEECH_ROW_LINES,
-                    justifyContent: 'flex-end',
-                    overflow: 'hidden',
-                  }}
-                >
+              >
+                {localSpeechMode && speechShown.full ? (
                   <Text
                     accessibilityLiveRegion="polite"
                     style={{
@@ -1179,50 +1176,48 @@ export function Composer() {
                       </Text>
                     ) : null}
                   </Text>
-                </View>
-              ) : mic.phase === 'paused' ? (
-                <Text
-                  numberOfLines={1}
-                  style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium, flexShrink: 1 }}
-                >
-                  Paused · {formatTimer(mic.pausedAtMs)}
-                </Text>
-              ) : (
-                <>
-                  <View
-                    accessibilityElementsHidden
-                    importantForAccessibility="no-hide-descendants"
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'flex-end',
-                      gap: 2,
-                      height: 22,
-                      width: 34,
-                    }}
-                  >
-                    {micLevelBars(localSpeechMode ? nativeLevelRef.current : recorderState.metering, levelTick).map(
-                      (value, index) => (
-                        <View
-                          key={index}
-                          style={{
-                            width: 4,
-                            height: Math.max(3, Math.round(value * 20)),
-                            borderRadius: 2,
-                            backgroundColor: colors.accent,
-                          }}
-                        />
-                      ),
-                    )}
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    accessibilityLiveRegion="polite"
-                    style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium, flexShrink: 1 }}
-                  >
-                    {formatTimer(localDurationMs)}
+                ) : (
+                  <Text numberOfLines={1} style={{ ...typeScale.message, color: colors.inkMuted }}>
+                    {mic.phase === 'paused' ? `Paused · ${formatTimer(mic.pausedAtMs)}` : 'Recording…'}
                   </Text>
-                </>
-              )}
+                )}
+              </View>
+              {/* One line below: red dot and level at the left, Cancel/Done/Send at the right. */}
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 28 }}>
+                <View
+                  style={{
+                    width: 10,
+                    height: 10,
+                    borderRadius: 5,
+                    backgroundColor: mic.phase === 'paused' ? colors.attention : colors.error,
+                  }}
+                />
+                {speechLayout.holdingOnly ? (
+                  <Text numberOfLines={1} style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }}>
+                    {speechActions.hint}
+                  </Text>
+                ) : (
+                  <>
+                    <View
+                      accessibilityElementsHidden
+                      importantForAccessibility="no-hide-descendants"
+                      style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 2, height: 22, width: 34 }}
+                    >
+                      {micLevelBars(localSpeechMode ? nativeLevelRef.current : recorderState.metering, levelTick).map(
+                        (value, index) => (
+                          <View
+                            key={index}
+                            style={{ width: 4, height: Math.max(3, Math.round(value * 20)), borderRadius: 2, backgroundColor: colors.accent }}
+                          />
+                        ),
+                      )}
+                    </View>
+                    <Text numberOfLines={1} accessibilityLiveRegion="polite" style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                      {formatTimer(rowDurationMs)}
+                    </Text>
+                  </>
+                )}
+              </View>
             </View>
           ) : (
             <>

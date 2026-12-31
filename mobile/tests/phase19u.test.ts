@@ -311,8 +311,8 @@ test('the Models page and media settings share one model row and chooser', () =>
   assert.match(shared, /Default/);
   assert.match(shared, /New/);
   assert.match(shared, /SearchField/);
-  assert.match(shared, /Connect OpenRouter to make pictures and videos/);
-  assert.match(shared, /connectOpenRouterNow/);
+  assert.match(shared, /Not connected/);
+  assert.match(shared, /export function ConnectOpenRouterButton/);
   const model = read('src/app/model.tsx');
   assert.match(model, /title="Models"/);
   assert.match(model, /MediaModelRow/);

@@ -328,8 +328,14 @@ export interface ScheduleRun {
   delivery?: ScheduleRunDelivery | null;
 }
 
+export interface Preferences {
+  proactivePaused?: boolean;
+  [key: string]: unknown;
+}
+
 export interface Schedule {
   id: string;
+  defaultKey?: string | null;
   title: string;
   prompt: string;
   kind: 'once' | 'recurring';

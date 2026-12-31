@@ -12,6 +12,8 @@ export interface StreamState {
   active: Record<string, ActiveStream>;
   completed: string[];
   clearedAt?: string | null;
+  /** Deltas that arrived before their thread was known: kept in order (TASK-19B 8). */
+  pending?: StreamDelta[];
 }
 
 export type StreamDelta = {
@@ -104,7 +106,23 @@ function applyDelta(state: StreamState, action: StreamDelta): StreamState {
   if (action.done) return closeStreams(state, [id]);
   if (!action.text || state.completed.includes(id)) return state;
   const current = state.active[id];
-  if (current && current.turnId !== action.turnId) return state;
+  // A delta that arrives before the POST answer or a fresh state still carries the
+  // real turnId. If another turn holds the same id, keep both in arrival order.
+  if (current && current.turnId !== action.turnId) {
+    const nextId = `${id}#${action.turnId}`;
+    const other = state.active[nextId];
+    return {
+      ...state,
+      active: {
+        ...state.active,
+        [nextId]: {
+          turnId: action.turnId,
+          botId: action.botId !== undefined ? (action.botId ?? null) : (other?.botId ?? current.botId ?? null),
+          text: (other?.text ?? '') + action.text,
+        },
+      },
+    };
+  }
   return {
     ...state,
     active: {
@@ -116,6 +134,22 @@ function applyDelta(state: StreamState, action: StreamDelta): StreamState {
       },
     },
   };
+}
+
+/**
+ * Keeps a delta that arrives before the thread is known and applies the kept
+ * deltas in arrival order once the thread is set.
+ */
+export function bufferEarlyDelta(state: StreamState, delta: StreamDelta): StreamState {
+  return { ...state, pending: [...(state.pending ?? []), delta] };
+}
+
+export function flushEarlyDeltas(state: StreamState): StreamState {
+  const pending = state.pending ?? [];
+  if (!pending.length) return state;
+  let next: StreamState = { ...state, pending: [] };
+  for (const delta of pending) next = applyDelta(next, delta);
+  return next;
 }
 
 export function streamReducer(state: StreamState, action: StreamAction): StreamState {

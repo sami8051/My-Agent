@@ -33,6 +33,7 @@ import type {
   ScheduleIdea,
   Schedule,
   ScheduleHistory,
+  Preferences,
   ChannelsAnswer,
   CurrentBrowser,
   SubmitMessageRequest,
@@ -501,8 +502,8 @@ export class ApiClient {
     return this.request<{ ok?: boolean }>(`/api/bots/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
-  postMessage(payload: SubmitMessageRequest): Promise<SubmitMessageResponse> {
-    return this.request<SubmitMessageResponse>('/api/messages', { method: 'POST', body: payload });
+  postMessage(payload: SubmitMessageRequest, signal?: AbortSignal): Promise<SubmitMessageResponse> {
+    return this.request<SubmitMessageResponse>('/api/messages', { method: 'POST', body: payload, signal });
   }
 
   // Search and jump to a message (TASK-17A items 2 and 3)
@@ -622,11 +623,15 @@ export class ApiClient {
     return makeFilePart(source, { name: file.name, type: file.type });
   }
 
-  async postAudio(messageJson: SubmitMessageRequest, file: UploadFile): Promise<SubmitMessageResponse> {
+  async postAudio(
+    messageJson: SubmitMessageRequest,
+    file: UploadFile,
+    signal?: AbortSignal,
+  ): Promise<SubmitMessageResponse> {
     // Exactly two parts, in this order: message, then file.
     const part = await this.filePart(file);
     const form = buildAudioForm(messageJson, part);
-    return this.request<SubmitMessageResponse>('/api/messages/audio', { method: 'POST', form });
+    return this.request<SubmitMessageResponse>('/api/messages/audio', { method: 'POST', form, signal });
   }
 
   stopThread(body: { botId?: string; all?: boolean } = {}): Promise<unknown> {
@@ -684,8 +689,24 @@ export class ApiClient {
     return this.request<{ ideas: ScheduleIdea[] }>('/api/schedules/ideas');
   }
 
-  updateSchedule(id: string, body: { enabled: boolean; expectedRevision: number }): Promise<Schedule | unknown> {
+  createSchedule(body: Record<string, unknown>): Promise<Schedule> {
+    return this.request<Schedule>('/api/schedules', { method: 'POST', body });
+  }
+
+  updateSchedule(
+    id: string,
+    body: { enabled?: boolean; expectedRevision?: number } & Record<string, unknown>,
+  ): Promise<Schedule | unknown> {
     return this.request(`/api/schedules/${encodeURIComponent(id)}`, { method: 'PATCH', body });
+  }
+
+  // Preferences (proactivePaused)
+  getPreferences(): Promise<Preferences> {
+    return this.request<Preferences>('/api/preferences');
+  }
+
+  patchPreferences(patch: Record<string, unknown>): Promise<Preferences> {
+    return this.request<Preferences>('/api/preferences', { method: 'PATCH', body: patch });
   }
 
   runSchedule(id: string): Promise<unknown> {

@@ -2,12 +2,13 @@ import React from 'react';
 import { Platform, ScrollView, Text, View, type TextStyle } from 'react-native';
 import { useTheme } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing } from '../theme/tokens';
-import { directionStyle, isPersianText } from '../lib/direction';
+import { directionStyle, isPersianText, listLayout, quoteLayout } from '../lib/direction';
 import { noteSidewaysTouch } from '../lib/sideways-scroll';
 import { splitMentions } from '../lib/text-extras';
 import {
   inlineText,
   parseMarkdown,
+  taskItem,
   type Block,
   type Inline,
   type TableAlign,
@@ -344,40 +345,87 @@ function BlockView({
           </ScrollView>
         </View>
       );
-    case 'list':
+    case 'list': {
+      // RTL lists put the bullet/number at the right next to the first word and indent from the right.
+      const layout = listLayout(block.items.map((item) => inlineText(item)));
       return (
         <View style={{ gap: 4 }}>
-          {block.items.map((item, index) => (
-            <View key={index} style={{ flexDirection: 'row', gap: spacing.sm, alignItems: 'flex-start' }}>
-              <Text style={{ fontSize: 16, lineHeight: 25, fontFamily: fonts.body, color: colors.inkMuted, minWidth: block.ordered ? 22 : 12 }}>
-                {block.ordered ? `${index + 1}.` : '•'}
-              </Text>
-              <View style={{ flex: 1 }}>
-                <InlineWithPictures
-                  tokens={item}
-                  pictureContext={pictureContext}
-                  onPicturePress={onPicturePress}
-                />
+          {block.items.map((item, index) => {
+            const task = taskItem(item);
+            const shown = task ? task.inlines : item;
+            return (
+              <View
+                key={index}
+                style={{
+                  flexDirection: layout.flexDirection,
+                  gap: layout.gap,
+                  alignItems: 'flex-start',
+                  paddingLeft: layout.paddingLeft,
+                  paddingRight: layout.paddingRight,
+                }}
+              >
+                {task ? (
+                  <Text
+                    style={{
+                      fontSize: 16,
+                      lineHeight: 25,
+                      fontFamily: fonts.body,
+                      color: task.checked ? colors.accent : colors.inkMuted,
+                      minWidth: 18,
+                    }}
+                  >
+                    {task.checked ? '☑' : '☐'}
+                  </Text>
+                ) : (
+                  <Text
+                    style={{
+                      fontSize: 16,
+                      lineHeight: 25,
+                      fontFamily: fonts.body,
+                      color: colors.inkMuted,
+                      minWidth: block.ordered ? 22 : 12,
+                      textAlign: layout.textAlign,
+                    }}
+                  >
+                    {block.ordered ? `${index + 1}.` : '•'}
+                  </Text>
+                )}
+                <View style={{ flex: 1 }}>
+                  <InlineWithPictures
+                    tokens={shown}
+                    pictureContext={pictureContext}
+                    onPicturePress={onPicturePress}
+                  />
+                </View>
               </View>
-            </View>
-          ))}
+            );
+          })}
         </View>
       );
+    }
     case 'table':
       return <TableBlock block={block} />;
-    case 'quote':
+    case 'quote': {
+      // RTL quotes put the line at the right.
+      const quote = quoteLayout(inlineText(block.inlines));
       return (
         <View
           style={{
             backgroundColor: colors.surfaceSage,
             borderRadius: radii.card,
-            paddingHorizontal: spacing.md,
+            borderLeftWidth: quote.borderLeftWidth,
+            borderRightWidth: quote.borderRightWidth,
+            borderColor: colors.line,
+            paddingLeft: spacing.md + quote.paddingLeft,
+            paddingRight: spacing.md + quote.paddingRight,
             paddingVertical: spacing.sm,
+            alignItems: quote.rtl ? 'flex-end' : 'stretch',
           }}
         >
           <InlineText tokens={block.inlines} color={colors.inkMuted} />
         </View>
       );
+    }
     case 'hr':
       return <View style={{ height: hairline, backgroundColor: colors.line, marginVertical: spacing.sm }} />;
     default:

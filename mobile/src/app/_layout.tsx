@@ -90,7 +90,14 @@ function NotificationTaps() {
       }
       if (data.kind === 'message') {
         const botId = typeof data.botId === 'string' && data.botId ? data.botId : null;
-        void openChat(botId).then(() => router.navigate('/'));
+        const messageId = typeof data.messageId === 'string' && data.messageId ? data.messageId : null;
+        void openChat(botId).then(() => {
+          if (messageId) {
+            router.navigate({ pathname: '/(tabs)', params: { messageId, botId: botId ?? '' } });
+          } else {
+            router.navigate('/');
+          }
+        });
         return;
       }
       if (data.kind === 'reminder') {

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
-import { EllipsisVertical, Copy } from 'lucide-react-native';
+import { EllipsisVertical, Copy, Sparkles } from 'lucide-react-native';
 
 import { useTheme } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, type as typeScale } from '../theme/tokens';
@@ -258,28 +258,32 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
           gap: spacing.sm,
         }}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-          <Text style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }} numberOfLines={1}>
-            {job.kind === 'video' ? 'Video' : 'Picture'} · {modelNames[job.model] || job.model}
-          </Text>
-          <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{jobStatusLine(job)}</Text>
-          <IconButton
-            label="Picture actions"
-            onPress={() => setMenuOpen(true)}
-            icon={<EllipsisVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
-          />
-        </View>
-        <Text
-          style={{
-            ...typeScale.message,
-            color: colors.ink,
-            fontFamily: isPersianText(job.prompt) ? fonts.persian : fonts.medium,
-            writingDirection: promptDir.writingDirection,
-            textAlign: promptDir.textAlign,
-          }}
-        >
-          {truncate(job.prompt, 220)}
-        </Text>
+        {job.status !== 'done' ? (
+          <>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }} numberOfLines={1}>
+                {job.kind === 'video' ? 'Video' : 'Picture'} · {modelNames[job.model] || job.model}
+              </Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{jobStatusLine(job)}</Text>
+              <IconButton
+                label="Picture actions"
+                onPress={() => setMenuOpen(true)}
+                icon={<EllipsisVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
+              />
+            </View>
+            <Text
+              style={{
+                ...typeScale.message,
+                color: colors.ink,
+                fontFamily: isPersianText(job.prompt) ? fonts.persian : fonts.medium,
+                writingDirection: promptDir.writingDirection,
+                textAlign: promptDir.textAlign,
+              }}
+            >
+              {truncate(job.prompt, 220)}
+            </Text>
+          </>
+        ) : null}
 
         {job.status === 'waiting' ? (
           <View style={{ gap: spacing.sm }}>
@@ -403,9 +407,18 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
               );
             })}
             {pictures.length === 0 && videoFiles.length === 0 ? (
-              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Done, but no file came back.</Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>No file came back.</Text>
             ) : null}
-            {jobCostText(job) ? <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{jobCostText(job)}</Text> : null}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }} numberOfLines={1}>
+                {[modelNames[job.model] || job.model, jobCostText(job)].filter(Boolean).join(' · ')}
+              </Text>
+              <IconButton
+                label="Picture actions"
+                onPress={() => setMenuOpen(true)}
+                icon={<EllipsisVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
+              />
+            </View>
           </View>
         ) : null}
 
@@ -422,7 +435,7 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
           {
             key: 'change-model',
             label: 'Change model',
-            Icon: EllipsisVertical,
+            Icon: Sparkles,
             onPress: () => setModelOpen(true),
           },
           {

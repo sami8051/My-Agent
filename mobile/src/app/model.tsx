@@ -34,7 +34,7 @@ import { alert } from '../lib/alert';
 import { formatModelPrice } from '../lib/format';
 import { titleCase } from '../lib/format';
 import { ModelPicker } from '../components/ModelPicker';
-import { MediaModelChooserSheet, MediaModelRow, useMediaModels } from '../components/MediaModels';
+import { ConnectOpenRouterButton, MediaModelChooserSheet, MediaModelRow, useMediaModels } from '../components/MediaModels';
 import { ChevronRight } from 'lucide-react-native';
 import type { MediaKind } from '../lib/make';
 import { bulkModelReport, bulkModelSentence, chatsNeedingModel, sameModelSelection } from '../lib/chat-avatar';
@@ -79,6 +79,17 @@ function ModelScreen() {
   const [chatPicker, setChatPicker] = useState(false);
   const [mediaKind, setMediaKind] = useState<MediaKind | null>(null);
   const media = useMediaModels();
+  const modelListRef = useRef<any>(null);
+  const chosenCardY = useRef(0);
+  const scrollToChosenModel = () => {
+    const chosen = modelListRef.current;
+    const responder = chosen?.getScrollResponder?.() as { scrollTo?: (options: { y: number; animated: boolean }) => void } | undefined;
+    if (responder?.scrollTo) {
+      responder.scrollTo({ y: Math.max(0, chosenCardY.current - 16), animated: true });
+      return;
+    }
+    chosen?.scrollToLocation?.({ sectionIndex: 0, itemIndex: 0, animated: true });
+  };
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const attemptRef = useRef<string | null>(null);
   const mounted = useRef(true);
@@ -318,7 +329,12 @@ function ModelScreen() {
 
       <View style={{ paddingHorizontal: spacing.lg, gap: spacing.sm }}>
         {models.selection && selected.model ? (
-          <View style={{ borderWidth: hairline, borderColor: colors.line, borderRadius: radii.card, backgroundColor: colors.surface, padding: spacing.lg, gap: spacing.xs }}>
+          <View
+            onLayout={(event) => {
+              chosenCardY.current = event.nativeEvent.layout.y;
+            }}
+            style={{ borderWidth: hairline, borderColor: colors.line, borderRadius: radii.card, backgroundColor: colors.surface, padding: spacing.lg, gap: spacing.xs }}
+          >
             <Caption>Chosen model</Caption>
             <Text style={{ ...typeScale.heading, color: colors.ink, fontFamily: fonts.semibold }}>{selected.model.name}</Text>
             <Secondary>
@@ -419,6 +435,7 @@ function ModelScreen() {
       {!online ? <OfflineBar onRetry={() => void refreshNow()} /> : null}
       <KeyboardAvoider>
         <ModelPicker
+          listRef={modelListRef}
           models={models}
           selected={models.selection}
           savingKey={savingKey}
@@ -430,7 +447,8 @@ function ModelScreen() {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Chat. ${selected.model?.name ?? 'No model chosen'}${selected.model ? `. ${selected.model.ownerPricing === 'free' ? 'Free' : formatModelPrice(selected.model)}` : ''}`}
-                  onPress={() => setChatPicker(true)}
+                  accessibilityHint="Scrolls to the chosen model card"
+                  onPress={scrollToChosenModel}
                   style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: spacing.md, minHeight: 56, paddingVertical: spacing.sm, opacity: pressed ? 0.7 : 1 })}
                 >
                   <View style={{ flex: 1, gap: 2 }}>
@@ -448,6 +466,11 @@ function ModelScreen() {
                 <View style={{ height: hairline, backgroundColor: colors.line }} />
                 <MediaModelRow kind="video" state={media} onPress={() => setMediaKind('video')} />
               </View>
+              {!media.connected ? (
+                <View style={{ marginHorizontal: spacing.lg }}>
+                  <ConnectOpenRouterButton state={media} />
+                </View>
+              ) : null}
               {listHeader}
             </View>
           }

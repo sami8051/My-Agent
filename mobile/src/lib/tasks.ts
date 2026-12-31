@@ -2,7 +2,7 @@
 // section, their order, the count of the bar badge, the chat filter and search.
 // No React Native imports, so Node tests can check them.
 
-import type { Bot, Message, ScheduleIdea, Task } from '../api/types.ts';
+import type { Bot, Message, Schedule, ScheduleIdea, Task } from '../api/types.ts';
 import { joinReminderLists, localDateKey, type FullReminder } from './reminders-plan.ts';
 
 export type ImportantState = 'needs' | 'ready';
@@ -55,9 +55,21 @@ export interface DoneRow {
   at: string | null;
 }
 
-export type TaskRow = ImportantRow | WorkingRow | SuggestedRow | TodoRow | DoneRow;
+export interface ScheduledRow {
+  kind: 'scheduled';
+  id: string;
+  scheduleId: string;
+  title: string;
+  nextRun: string | null;
+  lastResult: string;
+  enabled: boolean;
+  revision: number;
+  at: string | null;
+}
 
-export type TaskSectionKey = 'important' | 'working' | 'suggested' | 'todo' | 'done';
+export type TaskRow = ImportantRow | WorkingRow | SuggestedRow | TodoRow | DoneRow | ScheduledRow;
+
+export type TaskSectionKey = 'important' | 'working' | 'suggested' | 'todo' | 'done' | 'scheduled';
 
 export interface TaskSection {
   key: TaskSectionKey;
@@ -71,6 +83,7 @@ export const TASK_SECTION_TITLES: Record<TaskSectionKey, string> = {
   suggested: 'Suggested',
   todo: 'To do',
   done: 'Done today',
+  scheduled: 'Scheduled',
 };
 
 /** Fixed order of the sections. */
@@ -398,6 +411,7 @@ export function buildTaskSections(input: TaskSources): TaskSection[] {
     suggested,
     todo,
     done,
+    scheduled: [],
   };
   const sections: TaskSection[] = [];
   for (const key of TASK_SECTION_ORDER) {
@@ -412,6 +426,44 @@ export interface TaskFilter {
   /** 'all', 'main' for the main chat, or a chat id. */
   chat: string;
   query: string;
+  /** The three filters under the Tasks title (TASK-19B 4). */
+  kind?: TaskKindFilter;
+}
+
+export type TaskKindFilter = 'all' | 'suggested' | 'scheduled';
+
+export const TASK_KIND_FILTERS: ReadonlyArray<{ id: TaskKindFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'suggested', label: 'Suggested' },
+  { id: 'scheduled', label: 'Scheduled' },
+];
+
+/** Rows of the Scheduled filter: what, next run and last result of each engine schedule. */
+export function scheduledTaskRows(schedules: readonly Schedule[] | null | undefined): ScheduledRow[] {
+  return (schedules ?? []).map((schedule) => {
+    const last = schedule.lastRun;
+    const lastResult = last
+      ? `${last.status === 'succeeded' ? 'Done' : last.status === 'failed' ? 'Failed' : last.status === 'cancelled' ? 'Stopped' : 'Running'}${last.error ? `: ${last.error}` : ''}`
+      : 'Never ran';
+    return {
+      kind: 'scheduled',
+      id: `scheduled:${schedule.id}`,
+      scheduleId: schedule.id,
+      title: schedule.title,
+      nextRun: schedule.nextRun,
+      lastResult,
+      enabled: schedule.enabled,
+      revision: schedule.revision,
+      at: schedule.nextRun ?? last?.createdAt ?? null,
+    };
+  });
+}
+
+/** Section for the Scheduled filter (empty when the engine has no schedules). */
+export function buildScheduledSection(schedules: readonly Schedule[] | null | undefined): TaskSection[] {
+  const items = scheduledTaskRows(schedules);
+  if (!items.length) return [];
+  return [{ key: 'scheduled', title: 'Scheduled', items }];
 }
 
 export const ALL_CHATS_FILTER = 'all';
@@ -450,11 +502,34 @@ export function applyTaskFilter(sections: readonly TaskSection[], filter: TaskFi
       if (item.kind === 'todo' || item.kind === 'done') {
         return matchesQuery(`${item.reminder.text} ${item.reminder.note ?? ''}`, query);
       }
+      if (item.kind === 'scheduled') {
+        return matchesQuery(`${item.title} ${item.lastResult}`, query);
+      }
       return true;
     });
     if (items.length) result.push({ ...section, items });
   }
   return result;
+}
+
+/** Applies the All / Suggested / Scheduled filter under the Tasks title. */
+export function applyKindFilter(sections: readonly TaskSection[], kind: TaskKindFilter): TaskSection[] {
+  if (kind === 'all') return [...sections];
+  if (kind === 'suggested') {
+    return sections.filter((section) => section.key === 'suggested').map((section) => ({ ...section, items: section.items.slice() }));
+  }
+  return sections.filter((section) => section.key === 'scheduled').map((section) => ({ ...section, items: section.items.slice() }));
+}
+
+/** Removes suggestions hidden on the phone, from all sections. */
+export function withoutHiddenSuggestions(sections: readonly TaskSection[], hidden: readonly string[]): TaskSection[] {
+  if (!hidden.length) return [...sections];
+  return sections
+    .map((section) => ({
+      ...section,
+      items: section.items.filter((item) => item.kind !== 'suggested' || !hidden.includes(item.id)),
+    }))
+    .filter((section) => section.items.length > 0);
 }
 
 /** Options of the "All chats" filter menu. */

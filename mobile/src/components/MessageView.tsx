@@ -68,6 +68,16 @@ import { SWIPE_REPLY_DP, isSwipeToReply, swipeStartsReply, swipeTranslate } from
 import { isSidewaysTouch, noteSidewaysTouch } from '../lib/sideways-scroll';
 import { parseSignInLink, type SignInLink } from '../lib/signin';
 import { askReasonText, trustCheckText } from '../lib/trust';
+import {
+  approvalAction,
+  approvalChangeQuote,
+  approvalOutcomeLine,
+  approvalPreview,
+  approvalQuietLine,
+  foldText,
+} from '../lib/approval-card';
+import { isMorningBriefMessage } from '../lib/morning-brief';
+import { BriefCard } from './BriefCard';
 import { isBrowserHandoffMessage } from '../lib/browser.ts';
 import { taskRingState, taskStatusLabel, turnRingState, type RingState } from '../lib/status';
 import { ringLabels } from '../lib/status';
@@ -281,33 +291,63 @@ function AttachmentView({ artifact }: { artifact: Artifact }) {
 
 function ApprovalCard({ message }: { message: Message }) {
   const { colors } = useTheme();
-  const { chat, approve, retryMessage, removeOutgoing } = useApp();
+  const { chat, approve, retryMessage, removeOutgoing, fillComposer, refreshNow } = useApp();
   const approval = message.approval!;
   const decision = chat.decisions[message.id];
   const legacyLocked = chat.lockedDecisions[message.id];
   const answerable = canAnswerApproval(message) && !decision && !legacyLocked;
-  const stateLabel = decision
-    ? decision.status === 'sending'
-      ? decision.decision === 'approved'
-        ? 'Sending approval…'
-        : 'Sending decline…'
-      : decision.status === 'accepted'
-        ? decision.decision === 'approved'
-          ? 'Approved'
-          : 'Declined'
-        : null
-    : legacyLocked === 'approved' || approval.state === 'done'
-      ? 'Approved'
-      : legacyLocked === 'declined' || approval.state === 'declined'
-        ? 'Declined'
-        : approval.state === 'working'
-          ? 'Approved. Working on it.'
-          : approval.state === 'expired'
-            ? 'Expired'
-            : approval.state === 'uncertain'
-              ? 'Not sure it worked'
-              : null;
   const failed = decision?.status === 'failed' ? decision : null;
+  const action = approvalAction(approval);
+  const preview = approvalPreview(approval);
+  const body = preview.body ? foldText(preview.body) : null;
+  const [showAll, setShowAll] = useState(false);
+  const [reopened, setReopened] = useState(false);
+  const decidedApproved =
+    legacyLocked === 'approved' ||
+    (decision?.status === 'accepted' && decision.decision === 'approved') ||
+    approval.state === 'done' ||
+    approval.state === 'working';
+  const decidedDeclined =
+    legacyLocked === 'declined' || (decision?.status === 'accepted' && decision.decision === 'declined') || approval.state === 'declined';
+  const decisionAt = (decision as { at?: string } | undefined)?.at;
+  const resultDate = decisionAt && !Number.isNaN(Date.parse(decisionAt)) ? new Date(decisionAt) : new Date(message.createdAt || Date.now());
+  const resultLine = decidedApproved
+    ? approvalOutcomeLine(approval, true, resultDate)
+    : decidedDeclined
+      ? approvalOutcomeLine(approval, false, resultDate)
+      : null;
+  const staysOpen = Boolean(failed) || approval.state === 'uncertain' || approval.state === 'expired';
+  const collapsed = Boolean(resultLine) && !reopened && !staysOpen && approval.state !== 'working';
+  const sending =
+    decision?.status === 'sending' ? (decision.decision === 'approved' ? 'Sending approval…' : 'Sending decline…') : null;
+
+  if (collapsed && resultLine) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${resultLine}. Opens the approval again.`}
+        onPress={() => setReopened(true)}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: spacing.sm,
+          minHeight: 48,
+          backgroundColor: colors.attentionSurface,
+          borderWidth: hairline,
+          borderColor: colors.line,
+          borderRadius: radii.card,
+          paddingHorizontal: spacing.md,
+        }}
+      >
+        <AppLogo name={approval.app} slug={approval.slug} size={20} />
+        <Text style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }}>
+          {resultLine}
+          {approval.app ? ` · ${approval.app}` : ''}
+        </Text>
+      </Pressable>
+    );
+  }
+
   return (
     <View
       style={{
@@ -323,16 +363,16 @@ function ApprovalCard({ message }: { message: Message }) {
         <AppLogo name={approval.app} slug={approval.slug} size={26} />
         <Ring state={answerable ? 'needs_you' : approval.state === 'done' ? 'done' : approval.state === 'declined' ? 'failed' : 'waiting'} size={20} decorative />
         <Text style={{ ...typeScale.caption, color: colors.attention, flex: 1 }}>
-          {answerable ? 'Needs you' : stateLabel ?? 'Approval'}
+          {answerable ? 'Needs you' : approval.state === 'expired' ? 'Expired' : approval.state === 'uncertain' ? 'Not sure it worked' : sending ?? 'Approval'}
           {approval.app ? ` · ${approval.app}` : ''}
         </Text>
       </View>
       <Text style={{ ...typeScale.heading, color: colors.attention, fontFamily: fonts.semibold }}>
         {approval.title}
       </Text>
-      {approval.fields?.length ? (
+      {preview.head.length ? (
         <View>
-          {approval.fields.map((field, index) => (
+          {preview.head.map((field, index) => (
             <View
               key={index}
               style={{
@@ -354,39 +394,65 @@ function ApprovalCard({ message }: { message: Message }) {
       {approval.cardQuestion ? (
         <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{approval.cardQuestion}</Text>
       ) : null}
-      {approval.body ? (
-        <View style={{ backgroundColor: colors.surface, borderRadius: radii.card, padding: spacing.md }}>
-          <Markdown text={approval.body} />
+      {body ? (
+        <View style={{ backgroundColor: colors.surface, borderRadius: radii.card, padding: spacing.md, gap: spacing.xs }}>
+          <Text selectable style={{ ...typeScale.secondary, color: colors.ink }}>
+            {showAll || !body.canFold ? preview.body : body.text}
+          </Text>
+          {body.canFold && !showAll ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Show all, ${body.hidden} more lines`}
+              onPress={() => setShowAll(true)}
+              style={{ minHeight: 40, justifyContent: 'center', alignSelf: 'flex-start' }}
+            >
+              <Text style={{ ...typeScale.secondaryMedium, color: colors.accent }}>Show all</Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
-      <Text style={{ ...typeScale.secondary, color: colors.attention }}>
-        {askReasonText(approval.reason)}
-        {approval.trustCheck ? ` ${trustCheckText(approval.trustCheck)}.` : ''}
-      </Text>
+      {approval.reason ? (
+        <Text style={{ ...typeScale.secondary, color: colors.attention }}>
+          {askReasonText(approval.reason)}
+          {approval.trustCheck ? ` ${trustCheckText(approval.trustCheck)}.` : ''}
+        </Text>
+      ) : null}
       {approval.failure ? (
         <Text style={{ ...typeScale.caption, color: colors.error }}>{approval.failure}</Text>
       ) : null}
-      <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-        <Button
-          label="Approve"
-          onPress={() => {
-            feelHaptic('start');
-            approve(message, true);
-          }}
-          disabled={!answerable}
-          style={{ flex: 1, minWidth: 130 }}
-        />
-        <Button
-          label="Decline"
-          variant="outline"
-          onPress={() => {
-            feelHaptic('decline');
-            approve(message, false);
-          }}
-          disabled={!answerable}
-          style={{ flex: 1, minWidth: 130, borderColor: colors.attention }}
-        />
-      </View>
+      {!failed && approval.state !== 'uncertain' && approval.state !== 'working' ? (
+        <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{approvalQuietLine(approval)}</Text>
+      ) : null}
+      {answerable ? (
+        <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+          <Button
+            label={action.label}
+            onPress={() => {
+              feelHaptic('start');
+              approve(message, true);
+            }}
+            disabled={!answerable}
+            style={{ flex: 1, minWidth: 110, ...(action.warning ? { backgroundColor: colors.error, borderColor: colors.error } : {}) }}
+          />
+          <Button
+            label="Don't"
+            variant="outline"
+            onPress={() => {
+              feelHaptic('decline');
+              approve(message, false);
+            }}
+            disabled={!answerable}
+            style={{ flex: 1, minWidth: 110, borderColor: colors.attention }}
+          />
+          <Button
+            label="Change…"
+            variant="ghost"
+            fullWidth={false}
+            onPress={() => fillComposer(approvalChangeQuote(approval))}
+            accessibilityHint="Quotes this card in the message field. It approves nothing."
+          />
+        </View>
+      ) : null}
       {failed ? (
         <View accessibilityRole="alert" style={{ gap: spacing.sm }}>
           <Text style={{ ...typeScale.caption, color: colors.error }}>
@@ -408,9 +474,13 @@ function ApprovalCard({ message }: { message: Message }) {
             />
           </View>
         </View>
-      ) : stateLabel ? (
+      ) : approval.state === 'uncertain' ? (
+        <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+          <Button label="Retry" variant="outline" fullWidth={false} onPress={() => void refreshNow()} />
+        </View>
+      ) : sending || approval.state === 'working' ? (
         <Text style={{ ...typeScale.caption, color: colors.attention }} accessibilityLiveRegion="polite">
-          {stateLabel}. Both buttons are locked.
+          {sending ?? 'Approved. Working on it.'}
         </Text>
       ) : null}
     </View>
@@ -887,7 +957,7 @@ export const MessageItem = React.memo(function MessageItem({
     }).start();
     return undefined;
   }, [entrance, reduceMotion, riseIn]);
-  const { chat, serverUrl, bots, api, refreshNow, shareArtifact, appState } = useApp();
+  const { chat, serverUrl, bots, api, refreshNow, shareArtifact, appState, schedules } = useApp();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const keyboardHeight = useKeyboardHeight();
@@ -1224,6 +1294,7 @@ export const MessageItem = React.memo(function MessageItem({
         );
       })()}
       {message.presentation ? <PresentationCard presentation={message.presentation} messageContext={pictureContext} /> : null}
+      {message.role === 'assistant' && isMorningBriefMessage(message, schedules) ? <BriefCard message={message} /> : null}
       {message.approval ? <ApprovalCard message={message} /> : null}
       {message.answerChoices && message.answerChoices.options.length ? <QuestionCard message={message} /> : null}
       {message.work ? <WorkCard message={message} /> : null}

@@ -41,6 +41,7 @@ export function ModelPicker({
   onSelect,
   savingKey = null,
   disabled = false,
+  listRef,
   listHeader,
   listFooter,
   listEmpty,
@@ -53,6 +54,7 @@ export function ModelPicker({
   onSelect: (selection: ModelSelection) => void;
   savingKey?: string | null;
   disabled?: boolean;
+  listRef?: React.Ref<any>;
   listHeader?: React.ReactElement | null;
   listFooter?: React.ReactElement | null;
   listEmpty?: React.ReactElement;
@@ -118,6 +120,7 @@ export function ModelPicker({
 
   return (
     <SectionList
+      ref={listRef}
       sections={sections}
       keyExtractor={(model, index) => `${index}:${model.id}`}
       stickySectionHeadersEnabled={false}

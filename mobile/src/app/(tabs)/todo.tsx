@@ -60,7 +60,24 @@ import {
   pad2,
   type FullReminder,
 } from '../../lib/reminders-plan';
-import type { ScheduleIdea } from '../../api/types';
+import { Alert } from 'react-native';
+import type { Schedule, ScheduleIdea } from '../../api/types';
+import { useSyncExternalStore } from 'react';
+import {
+  getHiddenSuggestionIds,
+  getSuggestionVersion,
+  hideSuggestionId,
+  subscribeSuggestions,
+  unhideSuggestionId,
+} from '../../lib/suggestion-sync';
+import { BACKGROUND_PAUSED_LINE } from '../../lib/background-work';
+import {
+  applyKindFilter,
+  buildScheduledSection,
+  TASK_KIND_FILTERS,
+  type ScheduledRow,
+  type TaskKindFilter,
+} from '../../lib/tasks';
 import {
   ALL_CHATS_FILTER,
   SUGGESTED_START_HEIGHT,
@@ -390,6 +407,7 @@ function TodoContent() {
     suggested: false,
     todo: false,
     done: true,
+    scheduled: false,
   });
   const [filterChat, setFilterChat] = useState<string>(ALL_CHATS_FILTER);
   const [filterMenu, setFilterMenu] = useState(false);
@@ -405,7 +423,11 @@ function TodoContent() {
   >(null);
   const pendingTodoScroll = useRef<string | null>(null);
   const keyboardHeight = useKeyboardHeight();
-  const [hiddenSuggestions, setHiddenSuggestions] = useState<string[]>([]);
+  useSyncExternalStore(subscribeSuggestions, getSuggestionVersion);
+  const hiddenSuggestions = getHiddenSuggestionIds();
+  const [kindFilter, setKindFilter] = useState<TaskKindFilter>('all');
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [backgroundPaused, setBackgroundPaused] = useState(false);
   const [undoSuggestion, setUndoSuggestion] = useState<string | null>(null);
   const suggestionUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [suggestionMenu, setSuggestionMenu] = useState<SuggestedRow | null>(null);
@@ -483,6 +505,18 @@ function TodoContent() {
         } catch {
           if (mounted.current) setIdeas([]);
         }
+        try {
+          const list = await api.getSchedules();
+          if (mounted.current) setSchedules(Array.isArray(list) ? list : []);
+        } catch {
+          if (mounted.current) setSchedules([]);
+        }
+        try {
+          const prefs = await api.getPreferences();
+          if (mounted.current) setBackgroundPaused(Boolean(prefs?.proactivePaused));
+        } catch {
+          // An older server has no preferences: keep the line hidden.
+        }
         // Plan the rings again now that this screen has the fresh lists (item 2).
         void syncNotifications();
       } catch (caught) {
@@ -534,6 +568,9 @@ function TodoContent() {
 
   // All task sections from the real sources (TASK-18A 2).
   const allSections = useMemo<TaskSection[]>(() => {
+    if (kindFilter === 'scheduled') {
+      return applyKindFilter(buildScheduledSection(schedules), 'scheduled');
+    }
     const built = buildTaskSections({
       messages: appState?.messages ?? [],
       bots,
@@ -554,8 +591,58 @@ function TodoContent() {
           : section,
       )
       .filter((section) => section.items.length > 0);
-    return applyTaskFilter(visible, { chat: filterChat, query });
-  }, [appState?.messages, appState?.tasks, bots, ideas, hiddenSuggestions, todos, reminders, openedIds, filterChat, query, todayKey]);
+    return applyKindFilter(applyTaskFilter(visible, { chat: filterChat, query }), kindFilter);
+  }, [appState?.messages, appState?.tasks, bots, ideas, hiddenSuggestions, todos, reminders, openedIds, filterChat, query, todayKey, kindFilter, schedules]);
+
+  const resumeBackground = async () => {
+    try {
+      await api.patchPreferences({ proactivePaused: false });
+      const list = await api.getSchedules();
+      for (const schedule of Array.isArray(list) ? list : []) {
+        if (!schedule.enabled) {
+          await api.updateSchedule(schedule.id, { enabled: true, expectedRevision: schedule.revision }).catch(() => undefined);
+        }
+      }
+      setBackgroundPaused(false);
+      await load(false);
+    } catch {
+      // Still paused: the line stays.
+    }
+  };
+
+  const toggleSchedule = async (row: ScheduledRow) => {
+    try {
+      await api.updateSchedule(row.scheduleId, { enabled: !row.enabled, expectedRevision: row.revision });
+      await load(false);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Try again.');
+    }
+  };
+
+  const runScheduleNow = async (row: ScheduledRow) => {
+    try {
+      await api.runSchedule(row.scheduleId);
+      await load(false);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Try again.');
+    }
+  };
+
+  const deleteScheduleRow = (row: ScheduledRow) => {
+    Alert.alert('Delete this schedule?', `“${row.title}” will not run again.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          void api
+            .deleteSchedule(row.scheduleId)
+            .then(() => load(false))
+            .catch((caught: unknown) => setError(caught instanceof Error ? caught.message : 'Try again.'));
+        },
+      },
+    ]);
+  };
 
   // Bring the just-added owner task into view: To do unfolded, scrolled to it (TASK-18B 2).
   // The new row can sit outside the first rendered batch, so the scroll tries a few times
@@ -1001,7 +1088,7 @@ function TodoContent() {
 
   const hideSuggested = (row: SuggestedRow) => {
     feelHaptic('longPress');
-    setHiddenSuggestions((current) => hideSuggestion(current, row.id));
+    hideSuggestionId(row.id);
     setUndoSuggestion(row.id);
     if (suggestionUndoTimer.current) clearTimeout(suggestionUndoTimer.current);
     suggestionUndoTimer.current = setTimeout(() => {
@@ -1011,7 +1098,7 @@ function TodoContent() {
 
   const undoHideSuggested = () => {
     if (!undoSuggestion) return;
-    setHiddenSuggestions((current) => unhideSuggestion(current, undoSuggestion));
+    unhideSuggestionId(undoSuggestion);
     setUndoSuggestion(null);
     if (suggestionUndoTimer.current) clearTimeout(suggestionUndoTimer.current);
   };
@@ -1127,6 +1214,42 @@ function TodoContent() {
         )}
       </View>
 
+      <View style={{ flexDirection: 'row', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingTop: spacing.sm, flexWrap: 'wrap' }}>
+        {TASK_KIND_FILTERS.map((filter) => (
+          <Pressable
+            key={filter.id}
+            accessibilityRole="button"
+            accessibilityLabel={filter.label}
+            accessibilityState={{ selected: kindFilter === filter.id }}
+            onPress={() => setKindFilter(filter.id)}
+            style={({ pressed }) => ({
+              minHeight: 48,
+              paddingHorizontal: spacing.md,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: radii.pill,
+              borderWidth: hairline,
+              borderColor: kindFilter === filter.id ? colors.primary : colors.line,
+              backgroundColor: kindFilter === filter.id ? colors.surfaceSage : colors.surface,
+              opacity: pressed ? 0.75 : 1,
+            })}
+          >
+            <Text style={{ ...typeScale.secondary, color: colors.ink, fontFamily: kindFilter === filter.id ? fonts.semibold : fonts.medium }}>
+              {filter.label}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+
+      {backgroundPaused ? (
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingTop: spacing.xs }}>
+          <Text style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }}>{BACKGROUND_PAUSED_LINE}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Resume background work" onPress={() => void resumeBackground()} style={{ minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.sm }}>
+            <Text style={{ ...typeScale.secondaryMedium, color: colors.accent, fontFamily: fonts.semibold }}>Resume</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {askKeepList.map((reminder) => (
         <View
           key={`keep:${reminder.id}`}
@@ -1238,7 +1361,23 @@ function TodoContent() {
   ];
 
   const renderRow = (row: TaskRow) => {
-    if (row.kind === 'important') return <ImportantRowView row={row} onOpen={() => void openTaskTarget(row.target.chatId, row.target.messageId, row.state === 'ready')} />;
+    if (row.kind === 'scheduled') {
+      return (
+        <ScheduledRowView
+          row={row}
+          onToggle={() => void toggleSchedule(row)}
+          onRun={() => void runScheduleNow(row)}
+          onDelete={() => deleteScheduleRow(row)}
+        />
+      );
+    }
+    if (row.kind === 'important') {
+      return (
+        <View style={row.state === 'needs' ? { borderLeftWidth: 3, borderLeftColor: colors.attention } : undefined}>
+          <ImportantRowView row={row} onOpen={() => void openTaskTarget(row.target.chatId, row.target.messageId, row.state === 'ready')} />
+        </View>
+      );
+    }
     if (row.kind === 'working') return <WorkingRowView row={row} onOpen={() => void openTaskTarget(row.chatId, null)} />;
     if (row.kind === 'suggested') {
       return (
@@ -2005,6 +2144,40 @@ function SuggestedRowView({
         onPress={onMenu}
         icon={<MoreVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
       />
+    </View>
+  );
+}
+
+function ScheduledRowView({
+  row,
+  onToggle,
+  onRun,
+  onDelete,
+}: {
+  row: ScheduledRow;
+  onToggle: () => void;
+  onRun: () => void;
+  onDelete: () => void;
+}) {
+  const { colors } = useTheme();
+  const next = row.nextRun ? new Date(row.nextRun) : null;
+  const nextText = next && !Number.isNaN(next.getTime()) ? next.toLocaleString() : 'Not scheduled';
+  return (
+    <View style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, gap: spacing.xs, borderTopWidth: hairline, borderColor: colors.line }}>
+      <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold }} numberOfLines={1}>
+        {row.title}
+      </Text>
+      <Text style={{ ...typeScale.caption, color: colors.inkMuted }} numberOfLines={1}>
+        Next: {nextText}
+      </Text>
+      <Text style={{ ...typeScale.caption, color: colors.inkMuted }} numberOfLines={1}>
+        Last: {row.lastResult}
+      </Text>
+      <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+        <Button label={row.enabled ? 'Pause' : 'Resume'} variant="outline" fullWidth={false} onPress={onToggle} />
+        <Button label="Run now" variant="outline" fullWidth={false} onPress={onRun} />
+        <Button label="Delete" variant="ghost" fullWidth={false} onPress={onDelete} />
+      </View>
     </View>
   );
 }

@@ -46,6 +46,62 @@ export function directionStyle(text: string): DirectionStyle {
   return { writingDirection: direction, textAlign: rtl ? 'right' : 'left', rtl };
 }
 
+/**
+ * Layout of a list (TASK-19B 6): decided by the list's own text (the first
+ * item). RTL puts the bullet/number at the right next to the first word and
+ * indents from the right.
+ */
+export interface ListLayout {
+  rtl: boolean;
+  direction: Direction;
+  flexDirection: 'row' | 'row-reverse';
+  textAlign: 'left' | 'right';
+  bulletSide: 'left' | 'right';
+  paddingLeft: number;
+  paddingRight: number;
+  gap: number;
+}
+
+export function listLayout(items: readonly string[], gap = 8): ListLayout {
+  const direction = paragraphDirection(items[0] ?? '');
+  const rtl = direction === 'rtl';
+  return {
+    rtl,
+    direction,
+    flexDirection: rtl ? 'row-reverse' : 'row',
+    textAlign: rtl ? 'right' : 'left',
+    bulletSide: rtl ? 'right' : 'left',
+    paddingLeft: rtl ? 0 : 16,
+    paddingRight: rtl ? 16 : 0,
+    gap,
+  };
+}
+
+/** Layout of a quote: the line sits at the right for Persian and at the left for English. */
+export interface QuoteLayout {
+  rtl: boolean;
+  direction: Direction;
+  textAlign: 'left' | 'right';
+  borderLeftWidth: number;
+  borderRightWidth: number;
+  paddingLeft: number;
+  paddingRight: number;
+}
+
+export function quoteLayout(text: string, barWidth = 3, pad = 12): QuoteLayout {
+  const direction = paragraphDirection(text);
+  const rtl = direction === 'rtl';
+  return {
+    rtl,
+    direction,
+    textAlign: rtl ? 'right' : 'left',
+    borderLeftWidth: rtl ? 0 : barWidth,
+    borderRightWidth: rtl ? barWidth : 0,
+    paddingLeft: rtl ? 0 : pad,
+    paddingRight: rtl ? pad : 0,
+  };
+}
+
 /** Direction for a whole block of text, decided by its first strong character. */
 export function blockDirection(text: string): Direction {
   const paragraphs = splitParagraphs(text);

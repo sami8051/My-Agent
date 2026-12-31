@@ -31,7 +31,63 @@ export interface SavedOutgoing {
   replyToId?: string;
   replyToPreview?: string;
   attachments?: OutgoingText['attachments'];
+  /** Server address this message belongs to. Older entries have no address. */
+  serverUrl?: string;
   createdAt: number;
+}
+
+/** Session identity a message was put in under: the session counter and the server address. */
+export interface SessionStamp {
+  epoch: number;
+  serverUrl: string;
+}
+
+/** The stamp of the connected session, or null when there is no session. */
+export function currentSessionStamp(
+  session: { baseUrl: string } | null | undefined,
+  epoch: number,
+): SessionStamp | null {
+  if (!session) return null;
+  return { epoch, serverUrl: session.baseUrl };
+}
+
+/** True only when the same session counter and the same PC are still connected. */
+export function sessionIsCurrent(
+  stamp: SessionStamp | null | undefined,
+  current: SessionStamp | null | undefined,
+): boolean {
+  return Boolean(stamp && current && stamp.epoch === current.epoch && stamp.serverUrl === current.serverUrl);
+}
+
+export interface SavedOutboxSplit {
+  /** Entries of the connected PC that may be sent. */
+  keep: SavedOutgoing[];
+  /** Entries of another PC, or old entries after a new connection; deleted. */
+  drop: SavedOutgoing[];
+}
+
+/**
+ * At start only entries of the connected address are sent, others are deleted.
+ * Old entries without an address are sent only when the app starts on the same
+ * saved session it loaded at boot, never after a new connection.
+ */
+export function splitSavedOutbox(
+  entries: SavedOutgoing[],
+  connectedUrl: string | null,
+  startedUrl: string | null,
+): SavedOutboxSplit {
+  const keep: SavedOutgoing[] = [];
+  const drop: SavedOutgoing[] = [];
+  for (const entry of entries) {
+    let allowed = false;
+    if (connectedUrl) {
+      if (entry.serverUrl) allowed = entry.serverUrl === connectedUrl;
+      else allowed = startedUrl !== null && connectedUrl === startedUrl;
+    }
+    if (allowed) keep.push(entry);
+    else drop.push(entry);
+  }
+  return { keep, drop };
 }
 
 /** Key of the saved outgoing list this version writes. */
@@ -56,6 +112,7 @@ function asSavedOutgoing(value: unknown): SavedOutgoing | null {
     ...(typeof raw.replyToId === 'string' ? { replyToId: raw.replyToId } : {}),
     ...(typeof raw.replyToPreview === 'string' ? { replyToPreview: raw.replyToPreview } : {}),
     ...(Array.isArray(raw.attachments) ? { attachments: raw.attachments as OutgoingText['attachments'] } : {}),
+    ...(typeof raw.serverUrl === 'string' && raw.serverUrl ? { serverUrl: raw.serverUrl } : {}),
     createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
   };
 }
@@ -107,7 +164,7 @@ export function withoutSavedOutgoing(saved: SavedOutgoing[], clientMessageId: st
   return saved.filter((item) => item.clientMessageId !== clientMessageId);
 }
 
-export function savedOutgoing(value: OutgoingText): SavedOutgoing {
+export function savedOutgoing(value: OutgoingText, serverUrl?: string): SavedOutgoing {
   return {
     clientMessageId: value.clientMessageId,
     ...(value.chat ? { chat: value.chat } : {}),
@@ -116,6 +173,7 @@ export function savedOutgoing(value: OutgoingText): SavedOutgoing {
     ...(value.replyToId ? { replyToId: value.replyToId } : {}),
     ...(value.replyToPreview ? { replyToPreview: value.replyToPreview } : {}),
     ...(value.attachments?.length ? { attachments: value.attachments } : {}),
+    ...(serverUrl ? { serverUrl } : {}),
     createdAt: value.createdAt,
   };
 }
@@ -323,13 +381,22 @@ export function restoreSavedOutgoing(saved: SavedOutgoing, chat?: string): Outgo
 /**
  * One post at a time for each chat. Messages typed quickly go one after
  * another in typed order; a failed post never blocks the next one.
+ * `clear()` raises the generation: work of an older generation never starts
+ * (TASK-19V 1), so a signed-out session cannot post to a new PC.
  */
 export function createOrderedOutbox() {
   const chains = new Map<string, Promise<void>>();
+  let generation = 0;
+  const guarded = (gen: number, work: () => Promise<void>) => () =>
+    gen === generation ? work() : undefined;
   return {
+    get generation(): number {
+      return generation;
+    },
     enqueue(chat: string, work: () => Promise<void>): Promise<void> {
+      const gen = generation;
       const previous = chains.get(chat) ?? Promise.resolve();
-      const run = previous.then(work, work).catch(() => undefined);
+      const run = previous.then(guarded(gen, work), guarded(gen, work)).catch(() => undefined);
       chains.set(chat, run);
       void run.finally(() => {
         if (chains.get(chat) === run) chains.delete(chat);
@@ -337,9 +404,55 @@ export function createOrderedOutbox() {
       return run;
     },
     clear(): void {
+      generation += 1;
       chains.clear();
     },
   };
+}
+
+export interface OutboxWriterOptions {
+  /** Current session counter. */
+  currentEpoch: () => number;
+  /** False after sign-out: no write may recreate the saved list. */
+  hasSession: () => boolean;
+  write: (snapshot: string) => Promise<void>;
+  remove: () => Promise<void>;
+}
+
+export interface OutboxWriter {
+  /** Queues a write of the list. Checks the epoch directly before the store call. */
+  save(items: SavedOutgoing[]): Promise<void>;
+  /** Waits for the running write. */
+  settled(): Promise<void>;
+  /** Waits for the running write, then deletes the saved list. */
+  clear(): Promise<void>;
+}
+
+/**
+ * One write at a time. A write checks the session counter directly before it
+ * calls the store, so an old session never puts a list back. `clear()` waits
+ * for the running write and deletes after it (TASK-19V 2).
+ */
+export function createOutboxWriter(options: OutboxWriterOptions): OutboxWriter {
+  let tail: Promise<void> = Promise.resolve();
+  const save = (items: SavedOutgoing[]): Promise<void> => {
+    const epoch = options.currentEpoch();
+    const snapshot = JSON.stringify(items);
+    const run = tail
+      .catch(() => undefined)
+      .then(async () => {
+        if (epoch !== options.currentEpoch() || !options.hasSession()) return;
+        await options.write(snapshot).catch(() => undefined);
+      });
+    tail = run;
+    return run;
+  };
+  const settled = () => tail.catch(() => undefined);
+  const clear = async (): Promise<void> => {
+    await settled();
+    await options.remove().catch(() => undefined);
+  };
+  return { save, settled, clear };
 }
 
 export function isPermanentFailure(item: Outgoing): boolean {

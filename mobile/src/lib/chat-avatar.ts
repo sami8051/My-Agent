@@ -55,9 +55,12 @@ export function shortModelName(name: string): string {
 }
 
 /** The name of the open chat for the message field, or the main chat name. */
+/** Placeholder name width: short enough that the phone never cuts the name mid-letter. */
+export const PLACEHOLDER_NAME_MAX = 32;
+
 export function composerPlaceholder(chatName: string | null | undefined): string {
   const name = (chatName ?? '').trim();
-  return `Message ${name ? ownerName(name, 60) : 'My Agent'}`;
+  return `Message ${name ? ownerName(name, PLACEHOLDER_NAME_MAX) : 'My Agent'}`;
 }
 
 /** The short name shown under a chat's name in the header. */

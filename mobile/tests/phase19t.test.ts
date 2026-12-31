@@ -300,8 +300,8 @@ test('Composer uses on-phone speech: live words up to 4 lines, paler open words,
   assert.ok(composer.includes('setDraft(plan.text ?? \'\')'), 'Done puts the words into the field');
   assert.ok(composer.includes('await sendText({ text: plan.text ?? \'\', replyToId: replyTo })'), 'Send uses the normal text message path');
   // Live words: up to four lines, the newest visible, RTL by text, open words paler.
-  assert.ok(composer.includes('const SPEECH_ROW_LINES = 4;'));
-  assert.ok(composer.includes('height: typeScale.message.lineHeight * SPEECH_ROW_LINES'));
+  assert.ok(composer.includes('speechRowLayout'));
+  assert.ok(composer.includes('height: speechLayout.height'));
   assert.ok(composer.includes("justifyContent: 'flex-end'"));
   assert.ok(composer.includes('overflow: \'hidden\''));
   assert.ok(composer.includes('opacity: 0.55'));
@@ -346,11 +346,11 @@ test('Settings has a Voice section with Automatic, Persian, English and the priv
   const appJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'app.json'), 'utf8')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.7.1');
-  assert.equal(appJson.expo.android.versionCode, 24);
+  assert.equal(appJson.expo.version, '1.7.2');
+  assert.equal(appJson.expo.android.versionCode, 25);
   const gradle = fs.readFileSync(path.join(process.cwd(), 'android', 'app', 'build.gradle'), 'utf8');
-  assert.ok(gradle.includes('versionCode 24'));
-  assert.ok(gradle.includes('versionName "1.7.1"'));
+  assert.ok(gradle.includes('versionCode 25'));
+  assert.ok(gradle.includes('versionName "1.7.2"'));
 });
 
 // ---------------------------------------------------------------------------

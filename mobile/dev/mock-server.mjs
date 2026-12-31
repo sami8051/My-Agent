@@ -80,6 +80,7 @@ const state = {
   browserInputs: [], // inputs received from the owner during the handoff
   browserAcked: 0, // frame-ack calls from the app
   speechReady: true, // false imitates a PC without speech to text (POST /mock/speech)
+  preferences: { proactivePaused: false },
 };
 
 // Same rule as botName in ../nod/src/shared/bot-profile.ts.
@@ -4254,6 +4255,106 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, speechReady: state.speechReady });
     }
 
+    // Seeds one morning brief schedule (OFF) and its answer with points for TASK-19B tests.
+    if (method === 'POST' && path === '/mock/morning-brief') {
+      let schedule = state.schedules.find((row) => row.title === 'Morning brief');
+      if (!schedule) {
+        schedule = {
+          id: 'morning-brief-schedule',
+          title: 'Morning brief',
+          prompt: 'Give me a short morning brief from my connected apps.',
+          kind: 'recurring',
+          cron: '0 8 * * *',
+          runAt: null,
+          timeZone: 'UTC',
+          enabled: false,
+          revision: 1,
+          nextRun: null,
+          lastRun: null,
+          activeRun: null,
+          baselineObservation: null,
+          watch: null,
+          model: null,
+          monthlyUsd: 0.02,
+          runUsd: 0.02,
+        };
+        state.schedules.push(schedule);
+      }
+      const text =
+        'Here is your morning brief.\n\n' +
+        '- Dana asked about Friday. Reply by **11:00**.\n' +
+        '- Your passport renewal is due. This is not urgent and can wait.\n' +
+        '- پیام پشتیبانی رسید و پاسخ\u200cها را بررسی کنید.\n\n' +
+        'Everything else is quiet.';
+      const message = addChatMessage(null, 'assistant', text, { turnId: 'morning-brief-turn', scheduleId: schedule.id });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { scheduleId: schedule.id, messageId: message.id });
+    }
+
+    // Seeds email, event, file and delete approval cards for TASK-19B tests.
+    if (method === 'POST' && path === '/mock/approvals') {
+      const emailBody = Array.from({ length: 12 }, (_, index) => `Line ${index + 1} of the email.`).join('\n');
+      const email = addChatMessage(null, 'assistant', 'I prepared a reply to Dana.', {
+        turnId: 'approval-email-turn',
+        approval: {
+          id: randomUUID(),
+          state: 'pending',
+          title: 'Send the reply to Dana',
+          app: 'Gmail',
+          slug: 'gmail',
+          reason: 'unrequested',
+          fields: [
+            { label: 'To', value: 'dana@example.com' },
+            { label: 'Subject', value: 'Re: Thursday meeting' },
+          ],
+          body: emailBody,
+          decline: 'No, do not send it',
+        },
+      });
+      const event = addChatMessage(null, 'assistant', 'I can add this event.', {
+        turnId: 'approval-event-turn',
+        approval: {
+          id: randomUUID(),
+          state: 'pending',
+          title: 'Add the dentist visit to your calendar',
+          app: 'Google Calendar',
+          slug: 'google-calendar',
+          fields: [
+            { label: 'Date', value: '2026-01-08' },
+            { label: 'Time', value: '10:00' },
+            { label: 'Location', value: 'Clinic' },
+          ],
+        },
+      });
+      const file = addChatMessage(null, 'assistant', 'I can upload the file.', {
+        turnId: 'approval-file-turn',
+        approval: {
+          id: randomUUID(),
+          state: 'pending',
+          title: 'Upload the contract',
+          app: 'Drive',
+          slug: 'drive',
+          fields: [
+            { label: 'Name', value: 'contract.pdf' },
+            { label: 'Size', value: '1.2 MB' },
+          ],
+        },
+      });
+      const remove = addChatMessage(null, 'assistant', 'I can delete the old note.', {
+        turnId: 'approval-delete-turn',
+        approval: {
+          id: randomUUID(),
+          state: 'pending',
+          title: 'Delete the old note',
+          app: 'Notes',
+          slug: 'notes',
+          fields: [{ label: 'Name', value: 'Old note' }],
+        },
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { email: email.id, event: event.id, file: file.id, delete: remove.id });
+    }
+
     if (
       path === '/api/browser' ||
       path.startsWith('/api/browser/') ||
@@ -4854,9 +4955,52 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'GET' && path === '/api/preferences') {
+      return sendJson(res, 200, state.preferences);
+    }
+
+    if (method === 'PATCH' && path === '/api/preferences') {
+      const body = await readJson(req);
+      const allowed = ['proactivePaused'];
+      for (const key of allowed) {
+        if (body && typeof body[key] === 'boolean') state.preferences[key] = body[key];
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, state.preferences);
+    }
+
     if (method === 'GET' && path === '/api/schedules') {
       promoteConnections();
       return sendJson(res, 200, state.schedules);
+    }
+
+    if (method === 'POST' && path === '/api/schedules') {
+      const body = await readJson(req);
+      if (!body || typeof body.title !== 'string' || !body.title.trim() || typeof body.prompt !== 'string' || !body.prompt.trim()) {
+        return sendError(res, 400, 'A schedule needs a title and a prompt.');
+      }
+      const schedule = {
+        id: randomUUID(),
+        title: body.title.trim(),
+        prompt: body.prompt.trim(),
+        kind: body.kind === 'once' ? 'once' : 'recurring',
+        cron: typeof body.cron === 'string' ? body.cron : null,
+        runAt: typeof body.runAt === 'string' ? body.runAt : null,
+        timeZone: typeof body.timeZone === 'string' ? body.timeZone : 'UTC',
+        enabled: body.enabled !== false,
+        revision: 1,
+        nextRun: body.kind === 'once' ? body.runAt ?? null : nowIso(24 * 3600_000),
+        lastRun: null,
+        activeRun: null,
+        baselineObservation: null,
+        watch: null,
+        model: null,
+        monthlyUsd: 0.02,
+        runUsd: 0.02,
+      };
+      state.schedules.push(schedule);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, schedule);
     }
 
     if (method === 'GET' && path === '/api/schedules/ideas') {
@@ -4874,16 +5018,26 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const schedule = scheduleDetail(decodeURIComponent(scheduleMatch[1]));
       if (!schedule) return sendError(res, 404, 'This schedule was not found.');
-      if (typeof body.enabled !== 'boolean' || typeof body.expectedRevision !== 'number') {
-        return sendError(res, 400, 'Send enabled and expectedRevision.');
+      const hasChange =
+        typeof body.enabled === 'boolean' ||
+        typeof body.cron === 'string' ||
+        typeof body.timeZone === 'string' ||
+        typeof body.title === 'string' ||
+        typeof body.prompt === 'string';
+      if (!hasChange || (body.enabled !== undefined && typeof body.enabled !== 'boolean')) {
+        return sendError(res, 400, 'Send enabled, cron or other schedule fields with expectedRevision.');
       }
-      if (body.expectedRevision !== schedule.revision) {
+      if (body.expectedRevision !== undefined && body.expectedRevision !== schedule.revision) {
         return sendError(res, 409, 'This schedule changed somewhere else. Reload and try again.');
       }
       if (schedule.failsPause && body.enabled === false) {
         return sendError(res, 503, 'This schedule could not be paused. Try again.');
       }
-      schedule.enabled = body.enabled;
+      if (typeof body.enabled === 'boolean') schedule.enabled = body.enabled;
+      if (typeof body.cron === 'string') schedule.cron = body.cron;
+      if (typeof body.timeZone === 'string') schedule.timeZone = body.timeZone;
+      if (typeof body.title === 'string' && body.title.trim()) schedule.title = body.title.trim();
+      if (typeof body.prompt === 'string' && body.prompt.trim()) schedule.prompt = body.prompt.trim();
       schedule.revision += 1;
       schedule.nextRun = schedule.enabled ? schedule.nextRun || nowIso(24 * 3600_000) : null;
       broadcast({ type: 'refresh' });

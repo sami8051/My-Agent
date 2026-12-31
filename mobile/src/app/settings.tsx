@@ -40,13 +40,38 @@ import {
   saveSpeechLanguageChoice,
 } from '../lib/speech-prefs';
 import { TINYASR_NOTICE } from '../lib/licences';
+import type { Schedule } from '../api/types';
+import {
+  BRIEF_DAY_GROUPS,
+  BRIEF_TIME_OPTIONS,
+  MORNING_BRIEF_COST_LINE,
+  MORNING_BRIEF_CRON,
+  briefDayGroupId,
+  createMorningBriefBody,
+  findMorningBriefSchedule,
+  parseBriefCron,
+  updateMorningBriefBody,
+} from '../lib/morning-brief';
+import {
+  BACKGROUND_KEEPS_TEXT,
+  BACKGROUND_STOPS_TEXT,
+  pausePatch,
+  pausedScheduleIds,
+} from '../lib/background-work';
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 
 function SettingsContent() {
   const { colors, preference, setPreference } = useTheme();
-  const { serverUrl, online, refreshNow, signOut, sessionReady } = useApp();
+  const { serverUrl, online, refreshNow, signOut, sessionReady, api, refreshTick } = useApp();
   const [signingOut, setSigningOut] = useState(false);
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [briefBusy, setBriefBusy] = useState(false);
+  const [briefError, setBriefError] = useState<string | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [pauseNote, setPauseNote] = useState<string | null>(null);
+  const [pausedIds, setPausedIds] = useState<string[]>([]);
   const [permission, setPermission] = useState<NotificationPermissionInfo>({
     granted: false,
     canAskAgain: true,
@@ -68,6 +93,108 @@ function SettingsContent() {
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    void api
+      .getSchedules()
+      .then((list) => {
+        if (mounted) setSchedules(Array.isArray(list) ? list : []);
+      })
+      .catch(() => undefined);
+    void api
+      .getPreferences()
+      .then((prefs) => {
+        if (mounted) setPaused(Boolean(prefs?.proactivePaused));
+      })
+      .catch(() => undefined);
+    return () => {
+      mounted = false;
+    };
+  }, [api, refreshTick]);
+
+  const brief = findMorningBriefSchedule(schedules);
+  const briefValues = parseBriefCron(brief?.cron ?? MORNING_BRIEF_CRON);
+  const briefOn = Boolean(brief?.enabled);
+
+  const changeBrief = async (next: { enabled?: boolean; time?: string; days?: number[] }) => {
+    if (briefBusy) return;
+    setBriefBusy(true);
+    setBriefError(null);
+    try {
+      if (!brief) {
+        if (next.enabled === false) return;
+        const created = await api.createSchedule(
+          createMorningBriefBody({ time: next.time ?? briefValues.time, days: next.days ?? briefValues.days }),
+        );
+        if (created && created.id) {
+          setSchedules((current) => [...current.filter((item) => item.id !== created.id), { ...created, enabled: next.enabled ?? created.enabled }]);
+        } else {
+          await refreshNow();
+        }
+        return;
+      }
+      const body = updateMorningBriefBody(brief, next);
+      if (next.enabled !== undefined) body.enabled = next.enabled;
+      const updated = await api.updateSchedule(brief.id, body);
+      setSchedules((current) =>
+        current.map((item) => {
+          if (item.id !== brief.id) return item;
+          if (updated && typeof updated === 'object' && 'id' in updated) return updated as Schedule;
+          return {
+            ...item,
+            enabled: next.enabled ?? item.enabled,
+            cron: typeof body.cron === 'string' ? body.cron : item.cron,
+            revision: item.revision + 1,
+          };
+        }),
+      );
+    } catch (caught) {
+      setBriefError(caught instanceof Error ? caught.message : 'Try again.');
+    } finally {
+      setBriefBusy(false);
+    }
+  };
+
+  const changePaused = async (nextPaused: boolean) => {
+    if (pauseBusy) return;
+    setPauseBusy(true);
+    setPauseNote(null);
+    const failed: string[] = [];
+    try {
+      await api.patchPreferences(pausePatch(nextPaused));
+      if (nextPaused) {
+        const ids = pausedScheduleIds(schedules);
+        for (const schedule of schedules) {
+          if (!schedule.enabled) continue;
+          try {
+            await api.updateSchedule(schedule.id, { enabled: false, expectedRevision: schedule.revision });
+          } catch {
+            failed.push(schedule.title);
+          }
+        }
+        setPausedIds(ids.filter((id) => !schedules.some((schedule) => schedule.id === id && failed.includes(schedule.title))));
+      } else {
+        for (const schedule of schedules) {
+          if (!pausedIds.includes(schedule.id)) continue;
+          try {
+            await api.updateSchedule(schedule.id, { enabled: true, expectedRevision: schedule.revision });
+          } catch {
+            failed.push(schedule.title);
+          }
+        }
+        setPausedIds([]);
+      }
+      setPaused(nextPaused);
+      if (failed.length) setPauseNote(`Still on: ${failed.join(', ')}.`);
+      const list = await api.getSchedules().catch(() => null);
+      if (Array.isArray(list)) setSchedules(list);
+    } catch (caught) {
+      setPauseNote(caught instanceof Error ? caught.message : 'Try again.');
+    } finally {
+      setPauseBusy(false);
+    }
+  };
 
   const changeSpeechLanguage = async (next: SpeechLanguageChoice) => {
     setSpeechLanguage(next);
@@ -240,6 +367,68 @@ function SettingsContent() {
               thumbColor={notificationSettings.messages ? colors.accent : colors.inkMuted}
             />
           </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>It comes to you</Heading>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md, minHeight: 48 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ ...typeScale.message, color: colors.ink }}>Morning brief</Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{MORNING_BRIEF_COST_LINE}</Text>
+            </View>
+            <Switch
+              accessibilityLabel="Morning brief"
+              value={briefOn}
+              disabled={briefBusy}
+              onValueChange={(value) => void changeBrief({ enabled: value })}
+              trackColor={{ false: colors.line, true: colors.surfaceSage }}
+              thumbColor={briefOn ? colors.accent : colors.inkMuted}
+            />
+          </View>
+          {briefOn ? (
+            <>
+              <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>Time</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                {BRIEF_TIME_OPTIONS.map((time) => (
+                  <ChoiceChip
+                    key={time}
+                    label={time}
+                    selected={briefValues.time === time}
+                    onPress={() => void changeBrief({ time })}
+                  />
+                ))}
+              </View>
+              <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>Days</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                {BRIEF_DAY_GROUPS.map((group) => (
+                  <ChoiceChip
+                    key={group.id}
+                    label={group.label}
+                    selected={briefDayGroupId(briefValues.days) === group.id}
+                    onPress={() => void changeBrief({ days: group.days })}
+                  />
+                ))}
+              </View>
+            </>
+          ) : null}
+          {briefError ? <Text style={{ ...typeScale.caption, color: colors.error }}>{briefError}</Text> : null}
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md, minHeight: 48 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ ...typeScale.message, color: colors.ink }}>Pause background work</Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                {BACKGROUND_STOPS_TEXT} {BACKGROUND_KEEPS_TEXT}
+              </Text>
+            </View>
+            <Switch
+              accessibilityLabel="Pause background work"
+              value={paused}
+              disabled={pauseBusy}
+              onValueChange={(value) => void changePaused(value)}
+              trackColor={{ false: colors.line, true: colors.surfaceSage }}
+              thumbColor={paused ? colors.accent : colors.inkMuted}
+            />
+          </View>
+          {pauseNote ? <Text style={{ ...typeScale.caption, color: colors.attention }}>{pauseNote}</Text> : null}
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>

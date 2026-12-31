@@ -759,8 +759,11 @@ async function syncMessages(
         // Signed out while this sync was running: nothing is shown and no key is written back.
         if (!stillCurrent()) return;
         try {
+          // One notification per matter (chat): a new one replaces the old one (TASK-19B 5).
+          const identifier = messageNotificationIdentifier(announcement.chat);
+          await Notifications.cancelScheduledNotificationAsync(identifier).catch(() => undefined);
           await Notifications.scheduleNotificationAsync({
-            identifier: `${MESSAGE_IDENTIFIER_PREFIX}${announcement.chat}:${announcement.messageId}`,
+            identifier,
             content: {
               title: announcement.title,
               body: announcement.body,
@@ -769,6 +772,7 @@ async function syncMessages(
                 kind: 'message',
                 chat: announcement.chat,
                 botId: announcement.botId,
+                messageId: announcement.messageId,
               },
             },
             trigger: { channelId: CHANNEL_MESSAGES },
@@ -786,6 +790,11 @@ async function syncMessages(
 
 export interface SyncOptions {
   fromBackground?: boolean;
+}
+
+/** One identifier per matter (chat): a new reply about the same chat replaces the old notification. */
+export function messageNotificationIdentifier(chat: string): string {
+  return `${MESSAGE_IDENTIFIER_PREFIX}${chat}`;
 }
 
 async function runLegacyReminderSync(input: {
@@ -1007,7 +1016,7 @@ export async function clearChatNotifications(botId: string): Promise<void> {
       const data = (request.content?.data ?? {}) as Record<string, unknown>;
       const isMessage =
         (data.kind === 'message' && (data.botId === botId || data.chat === chat)) ||
-        request.identifier.startsWith(`${MESSAGE_IDENTIFIER_PREFIX}${chat}:`);
+        request.identifier === messageNotificationIdentifier(chat);
       if (!isMessage) continue;
       await Notifications.cancelScheduledNotificationAsync(request.identifier).catch(() => undefined);
       await Notifications.dismissNotificationAsync(request.identifier).catch(() => undefined);
