@@ -5,7 +5,7 @@
 // files only: the real scheduler and real containers are never touched.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -117,40 +117,55 @@ test('Check now starts only the fixed task "My Agent nightly update", or says in
   const { startUpdateCheck, UPDATE_TASK_NAME, UPDATE_CHECK_MISSING } = await loadAbout();
   assert.equal(UPDATE_TASK_NAME, 'My Agent nightly update');
   assert.equal(UPDATE_CHECK_MISSING, 'The update check task is not set up on this PC.');
-  const calls = [];
-  const fake = (answer) => async (command, args) => {
-    calls.push({ command, args });
-    return { status: answer, stdout: '', stderr: '' };
-  };
-  const env = { MY_AGENT_TEST_SCHTASKS: join('C:', 'fake', 'schtasks.exe') };
-  const ok = await startUpdateCheck({ testInstall: true, env, run: fake(0) });
-  assert.deepEqual(ok, { ok: true });
-  assert.equal(calls.length, 2);
-  assert.match(calls[0].command, /schtasks\.exe$/i);
-  assert.deepEqual(calls[0].args, ['/Query', '/TN', 'My Agent nightly update']);
-  assert.deepEqual(calls[1].args, ['/Run', '/TN', 'My Agent nightly update']);
-  calls.length = 0;
-  const missing = await startUpdateCheck({ testInstall: true, env, run: fake(1) });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.message, UPDATE_CHECK_MISSING);
-  assert.deepEqual(
-    calls.map((call) => call.args),
-    [['/Query', '/TN', 'My Agent nightly update']],
-  );
-  calls.length = 0;
-  const guarded = await startUpdateCheck({ testInstall: true, env: {}, run: fake(0) });
-  assert.equal(guarded.ok, false);
-  assert.equal(guarded.message, UPDATE_CHECK_MISSING);
-  assert.equal(calls.length, 0, 'a test install must never call the real scheduler');
+  const dir = mkdtempSync(join(tmpdir(), 'myagent-about-now-'));
+  const appData = join(dir, 'appdata');
+  const cwdMarker = join(process.cwd(), 'MyAgent');
+  const hadCwdMarker = existsSync(cwdMarker);
+  try {
+    mkdirSync(join(appData, 'MyAgent'), { recursive: true });
+    const calls = [];
+    const fake = (answer) => async (command, args) => {
+      calls.push({ command, args });
+      return { status: answer, stdout: '', stderr: '' };
+    };
+    const env = { MY_AGENT_TEST_SCHTASKS: join('C:', 'fake', 'schtasks.exe') };
+    const ok = await startUpdateCheck({ appData, testInstall: true, env, run: fake(0) });
+    assert.deepEqual(ok, { ok: true });
+    assert.equal(calls.length, 2);
+    assert.match(calls[0].command, /schtasks\.exe$/i);
+    assert.deepEqual(calls[0].args, ['/Query', '/TN', 'My Agent nightly update']);
+    assert.deepEqual(calls[1].args, ['/Run', '/TN', 'My Agent nightly update']);
+    assert.equal(existsSync(join(appData, 'MyAgent', 'update-manual.flag')), true);
+    assert.equal(existsSync(cwdMarker), hadCwdMarker, 'no MyAgent folder is made in the current folder');
+    calls.length = 0;
+    const missing = await startUpdateCheck({ appData, testInstall: true, env, run: fake(1) });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.message, UPDATE_CHECK_MISSING);
+    assert.deepEqual(
+      calls.map((call) => call.args),
+      [['/Query', '/TN', 'My Agent nightly update']],
+    );
+    calls.length = 0;
+    const guarded = await startUpdateCheck({ appData, testInstall: true, env: {}, run: fake(0) });
+    assert.equal(guarded.ok, false);
+    assert.equal(guarded.message, UPDATE_CHECK_MISSING);
+    assert.equal(calls.length, 0, 'a test install must never call the real scheduler');
+    // An empty data folder must never write update-manual.flag beside the program.
+    const empty = await startUpdateCheck({ appData: '', testInstall: true, env, run: fake(0) });
+    assert.equal(empty.ok, true);
+    assert.equal(existsSync(cwdMarker), hadCwdMarker, 'empty appData must not write to the current folder');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test('the About page has a Check now button that shows Checking… and then the new values', () => {
+test('the About page has an Update now button that shows Checking… and then the new values', () => {
   const ui = readFileSync(
     join(nodDir(), 'src', 'web', 'components', 'settings-preferences.tsx'),
     'utf8',
   );
   assert.match(ui, /label="Last update check"/);
-  assert.match(ui, /Check now/);
+  assert.match(ui, /Update now/);
   assert.match(ui, /Checking…/);
   assert.match(ui, /myAgentCheckUpdate/);
   assert.match(ui, /setAbout\(next\)/);

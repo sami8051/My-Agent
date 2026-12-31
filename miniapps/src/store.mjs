@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { AppError, checkReminderPatch, isRealDate } from './checks.mjs';
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const MAX_APPS = 100;
 const MAX_ITEMS_PER_APP = 5000;
 const MAX_OPEN_REMINDERS = 100;
@@ -183,6 +183,11 @@ CREATE TABLE state (
   layout TEXT NOT NULL,
   todos_daily_at TEXT
 );
+CREATE TABLE shared_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  data TEXT NOT NULL
+);
+INSERT INTO shared_settings (id, data) VALUES (1, '{}');
 `;
 
 function now() {
@@ -388,6 +393,7 @@ export class Store {
         this.migrateV1ToV2();
         this.migrateV2ToV3();
         this.migrateV3ToV4();
+        this.migrateV4ToV5();
         this.migrateMediaDownloadRetry();
         this.migrateMediaFileDimensions();
         this.migrateUploadAttached();
@@ -399,6 +405,7 @@ export class Store {
       this.txn(() => {
         this.migrateV2ToV3();
         this.migrateV3ToV4();
+        this.migrateV4ToV5();
         this.migrateMediaDownloadRetry();
         this.migrateMediaFileDimensions();
         this.migrateUploadAttached();
@@ -409,6 +416,17 @@ export class Store {
     } else if (version === 3) {
       this.txn(() => {
         this.migrateV3ToV4();
+        this.migrateV4ToV5();
+        this.migrateMediaDownloadRetry();
+        this.migrateMediaFileDimensions();
+        this.migrateUploadAttached();
+        this.migrateLayoutTodo();
+        this.migrateAppLastChange();
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      });
+    } else if (version === 4) {
+      this.txn(() => {
+        this.migrateV4ToV5();
         this.migrateMediaDownloadRetry();
         this.migrateMediaFileDimensions();
         this.migrateUploadAttached();
@@ -418,6 +436,7 @@ export class Store {
       });
     } else if (version === SCHEMA_VERSION) {
       this.txn(() => {
+        this.migrateV4ToV5();
         this.migrateMediaDownloadRetry();
         this.migrateMediaFileDimensions();
         this.migrateUploadAttached();
@@ -476,6 +495,12 @@ export class Store {
 
   migrateV3ToV4() {
     this.db.exec(MEDIA_TABLES);
+  }
+
+  // TASK-2P B4: one table for the small settings that both apps share.
+  migrateV4ToV5() {
+    this.db.exec("CREATE TABLE IF NOT EXISTS shared_settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)");
+    this.db.exec("INSERT OR IGNORE INTO shared_settings (id, data) VALUES (1, '{}')");
   }
 
   migrateMediaDownloadRetry() {
@@ -588,6 +613,38 @@ export class Store {
 
   revision() {
     return this.db.prepare('SELECT revision FROM state WHERE id = 1').get().revision;
+  }
+
+  /** TASK-2P B4: the stored shared settings values (unknown names are never kept). */
+  getSharedSettings() {
+    const row = this.db.prepare('SELECT data FROM shared_settings WHERE id = 1').get();
+    let values = {};
+    try {
+      const parsed = JSON.parse(row ? row.data : '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) values = parsed;
+    } catch {
+      values = {};
+    }
+    return values;
+  }
+
+  /**
+   * Change named shared settings. The revision must be the current one; an older
+   * side gets a 409 and reads the settings again.
+   * @param {number} revision
+   * @param {Record<string, unknown>} patch
+   */
+  patchSharedSettings(revision, patch) {
+    return this.write(() => {
+      const current = this.revision();
+      if (revision !== current) {
+        throw new AppError(409, 'These settings changed on another device. The newer change was kept; read the settings again.');
+      }
+      const values = { ...this.getSharedSettings(), ...patch };
+      this.db.prepare('UPDATE shared_settings SET data = ? WHERE id = 1').run(JSON.stringify(values));
+      const next = this.bump();
+      return { revision: next, values };
+    });
   }
 
   bump() {

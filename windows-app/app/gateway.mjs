@@ -249,6 +249,7 @@ function sendText(res, status, text, extraHeaders = {}, close = true) {
  *   phones: { authenticate: (token: string, sender: string) => { ok: boolean, phone?: { id: string }, status?: number, retryAfterMs?: number, message?: string }, on?: Function, off?: Function },
  *   log?: (line: string) => void,
  *   publicHost?: () => (string | null),
+ *   localRequest?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, info: { method: string, path: string, phone: { id: string } | null }) => unknown,
  *   headerLimitBytes?: number,
  *   idleMs?: number,
  *   maxConnectionsPerPhone?: number,
@@ -268,6 +269,7 @@ export async function startGateway({
   phones,
   log = () => {},
   publicHost = () => null,
+  localRequest = null,
   headerLimitBytes = DEFAULT_HEADER_LIMIT_BYTES,
   idleMs = DEFAULT_IDLE_MS,
   maxConnectionsPerPhone = DEFAULT_MAX_CONNECTIONS_PER_PHONE,
@@ -497,6 +499,30 @@ export async function startGateway({
     if (!url) {
       req.resume();
       sendText(res, 400, 'The path is not valid.');
+      return;
+    }
+
+    // TASK-2P C6: the PC's own About routes stay on this PC. The phone key was
+    // already checked above; nothing from the phone is sent to the engine.
+    if (typeof localRequest === 'function' && url.decodedPath.startsWith('/api/myagent/')) {
+      const failLocal = () => {
+        if (!res.headersSent && !res.destroyed) {
+          req.resume();
+          sendText(res, 500, 'My Agent did not answer.');
+        } else {
+          try { res.destroy(); } catch { /* already gone */ }
+        }
+      };
+      try {
+        const pending = localRequest(req, res, {
+          method: req.method || 'GET',
+          path: url.decodedPath,
+          phone: auth && auth.phone ? { id: auth.phone.id } : null,
+        });
+        if (pending && typeof pending.catch === 'function') pending.catch(failLocal);
+      } catch {
+        failLocal();
+      }
       return;
     }
 

@@ -212,12 +212,15 @@ test('a version 2 data file with all repeat kinds moves to version 3 without los
     await migrated.stop();
   }
   const check = new DatabaseSync(file);
-  assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
-  const changes = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reminder_changes'").get();
-  assert.ok(changes, 'the reminder_changes table exists after the move');
-  const columns = check.prepare('PRAGMA table_info(state)').all().map((one) => one.name);
-  assert.ok(columns.includes('todos_daily_at'));
-  check.close();
+  try {
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 5);
+    const changes = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reminder_changes'").get();
+    assert.ok(changes, 'the reminder_changes table exists after the move');
+    const columns = check.prepare('PRAGMA table_info(state)').all().map((one) => one.name);
+    assert.ok(columns.includes('todos_daily_at'));
+  } finally {
+    check.close();
+  }
   rmSync(dir, { recursive: true, force: true });
 });
 

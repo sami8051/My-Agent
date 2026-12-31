@@ -184,13 +184,16 @@ test('a version 4 data file without attached_in_chat moves safely and keeps its 
 
     srv = await startServer({ dir, env });
     const check = new DatabaseSync(path.join(dir, 'my-apps.db'));
-    const columns = check.prepare('PRAGMA table_info(media_uploads)').all().map((one) => one.name);
-    assert.ok(columns.includes('attached_in_chat'), 'the new column is added');
-    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
-    const row = check.prepare('SELECT * FROM media_uploads WHERE id = ?').get(oldUpload.body.upload.id);
-    assert.ok(row, 'the old upload is kept');
-    assert.equal(row.attached_in_chat, 0, 'the old upload is not marked as attached');
-    check.close();
+    try {
+      const columns = check.prepare('PRAGMA table_info(media_uploads)').all().map((one) => one.name);
+      assert.ok(columns.includes('attached_in_chat'), 'the new column is added');
+      assert.equal(check.prepare('PRAGMA user_version').get().user_version, 5);
+      const row = check.prepare('SELECT * FROM media_uploads WHERE id = ?').get(oldUpload.body.upload.id);
+      assert.ok(row, 'the old upload is kept');
+      assert.equal(row.attached_in_chat, 0, 'the old upload is not marked as attached');
+    } finally {
+      check.close();
+    }
 
     const before = await srv.tool('media_attached', {});
     assert.equal(before.isError, false, before.text);

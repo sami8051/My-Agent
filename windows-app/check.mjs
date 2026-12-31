@@ -425,6 +425,8 @@ const myagentParts = [
   'keeper.mjs',
   join('qr', 'qrcode.mjs'),
   'about.mjs',
+  'media.mjs',
+  'sync.mjs',
   join('miniapps', 'server.mjs'),
 ];
 for (const part of myagentParts) {

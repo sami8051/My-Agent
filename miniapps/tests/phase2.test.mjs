@@ -545,7 +545,7 @@ test('a version 1 data file moves to version 3 without losing data', async () =>
   const pictures = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pictures'").get();
   const changes = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reminder_changes'").get();
   check.close();
-  assert.equal(version, 4);
+  assert.equal(version, 5);
   assert.ok(pictures, 'the pictures table exists after the move');
   assert.ok(changes, 'the reminder_changes table exists after the move');
   rmSync(dir, { recursive: true, force: true });

@@ -55,6 +55,7 @@ if (args[0] === 'inspect' && args.includes('{{.Image}}')) {
   process.exit(0);
 }
 if (args[0] === 'compose' && joined.includes('pull --quiet')) {
+  fs.writeFileSync(path.join(dir, 'pulled'), '1');
   process.exit(0);
 }
 if (args[0] === 'image' && args.includes('{{.Id}}')) {
@@ -63,11 +64,19 @@ if (args[0] === 'image' && args.includes('{{.Id}}')) {
 }
 if (args[0] === 'image' && joined.includes('{{json .Config.Labels}}')) {
   const pinned = String(args[args.length - 1]).includes('previous');
-  process.stdout.write(JSON.stringify({ 'org.opencontainers.image.version': read(pinned ? 'previous-version' : 'version', '1.2.3').trim() }));
+  const pulled = fs.existsSync(path.join(dir, 'pulled'));
+  const fallback = pinned ? 'previous-version' : (pulled ? 'new-version' : 'version');
+  process.stdout.write(JSON.stringify({ 'org.opencontainers.image.version': read(fallback, read('version', '1.2.3')).trim() }));
   process.exit(0);
 }
 if (args[0] === 'volume' && args[1] === 'ls') {
   process.stdout.write(read('volumes', 'my-agent_n8n_data'));
+  process.exit(0);
+}
+if (args[0] === 'run' && joined.includes('node:sqlite')) {
+  // TASK-2P C5: data counts of the present volume and of the trial copy.
+  const trial = joined.includes('trial_');
+  process.stdout.write(read(trial ? 'counts-trial' : 'counts-old', '{"workflows":2,"credentials":1,"tables":8}') + '\\n');
   process.exit(0);
 }
 if (joined.includes(' up --detach')) {
@@ -374,7 +383,8 @@ test('n8n: an image that does not answer is rolled back and pinned', { timeout: 
       {},
     );
     assert.equal(result.status, 0, `updater failed: ${result.stdout}\n${result.stderr}`);
-    assert.equal(fs.readFileSync(path.join(base, 'n8n.pinned'), 'utf8').trim(), 'n8nio/n8n:my-agent-previous');
+    // TASK-2P C4: n8n.pinned holds only the image that failed, so a later, different image is tried again.
+    assert.equal(fs.readFileSync(path.join(base, 'n8n.pinned'), 'utf8').trim(), 'sha256:new');
     const calls = JSON.parse(fs.readFileSync(path.join(fakes.dockerDir, 'calls.json'), 'utf8'));
     const restore = calls.find((call) =>
       call.args.join(' ').includes('my-agent_n8n_data:/to'),
@@ -385,7 +395,12 @@ test('n8n: an image that does not answer is rolled back and pinned', { timeout: 
     assert.equal(upCalls[upCalls.length - 1].env.N8N_IMAGE, 'n8nio/n8n:my-agent-previous');
     const written = lastResult(updaterDir);
     assert.match(written.result, /old n8n is running again and pinned/);
+    assert.match(written.result, /An n8n update failed/);
+    assert.match(written.result, /n8n 1\.40\.0 runs/);
     assert.equal(written.n8n, '1.40.0');
+    const progress = JSON.parse(fs.readFileSync(path.join(base, 'userdata', 'update-progress.json'), 'utf8'));
+    assert.equal(progress.done, true, 'the progress file must end as done');
+    assert.match(progress.line, /n8n 1\.40\.0/);
   } finally {
     await health.close();
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
@@ -606,3 +621,190 @@ test('Nod: the nightly update waits when the app window was used in the last 15 
   }
 });
 
+test('n8n: the pinned image is skipped; a different image is tried again, and the newest version is written', { timeout: 120_000 }, async () => {
+  const base = tempDir('myagent-updater-pin-');
+  const health = await startHealthServer(path.join(base, 'docker-dir', 'health.txt'), 'error');
+  try {
+    const fakes = setupFakes(base);
+    fs.writeFileSync(path.join(fakes.dockerDir, 'new-health'), 'error');
+    const updaterDir = startUpdaterScript(base);
+    const projectDir = makeProject(base);
+    const installDir = makeInstalled(base, '0.11.4');
+    const nodSource = makeNodSource(base, ['nod-v0.11.4']);
+    const compose = path.join(base, 'n8n-compose.yml');
+    fs.writeFileSync(compose, 'services: {}\n');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'current-image'), 'sha256:old');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'latest-image'), 'sha256:bad');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'version'), '3.7.9');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'new-version'), '3.7.9');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'previous-version'), '3.7.8');
+    const args = [
+      '-ProjectDir', projectDir,
+      '-NodSource', nodSource,
+      '-InstallDir', installDir,
+      '-N8nCompose', compose,
+      '-Docker', fakes.docker,
+      '-Node', fakes.node,
+      '-N8nPort', String(health.port),
+      '-N8nWaitSeconds', '2',
+      '-UserDataDir', path.join(base, 'userdata'),
+      '-AssistantProcess', 'MyAgentNeverRuns',
+    ];
+    const first = await runUpdater(base, updaterDir, args, {});
+    assert.equal(first.status, 0, `updater failed: ${first.stdout}\n${first.stderr}`);
+    assert.equal(fs.readFileSync(path.join(base, 'n8n.pinned'), 'utf8').trim(), 'sha256:bad');
+    const firstWritten = lastResult(updaterDir);
+    assert.equal(firstWritten.n8nNewest, '3.7.9', 'the newest version found must be written');
+    assert.match(firstWritten.result, /An n8n update failed/);
+    assert.match(firstWritten.result, /n8n 3\.7\.8 runs/);
+
+    // Same image again: it stays pinned and is not tried.
+    fs.rmSync(path.join(fakes.dockerDir, 'calls.json'), { force: true });
+    const second = await runUpdater(base, updaterDir, args, {});
+    assert.equal(second.status, 0, `updater failed: ${second.stdout}\n${second.stderr}`);
+    const secondCalls = JSON.parse(fs.readFileSync(path.join(fakes.dockerDir, 'calls.json'), 'utf8')).map((call) => call.args.join(' '));
+    assert.equal(secondCalls.some((line) => line.startsWith('tag ')), false, 'the pinned image was tried again');
+    assert.equal(secondCalls.some((line) => line.includes(' down')), false, 'the pinned image stopped n8n again');
+    const secondWritten = lastResult(updaterDir);
+    assert.match(secondWritten.result, /An earlier n8n update failed/);
+
+    // A different image is tried again and works.
+    fs.writeFileSync(path.join(fakes.dockerDir, 'latest-image'), 'sha256:good');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'new-health'), 'ok');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'new-version'), '3.8.0');
+    fs.rmSync(path.join(fakes.dockerDir, 'calls.json'), { force: true });
+    const third = await runUpdater(base, updaterDir, args, {});
+    assert.equal(third.status, 0, `updater failed: ${third.stdout}\n${third.stderr}`);
+    const thirdCalls = JSON.parse(fs.readFileSync(path.join(fakes.dockerDir, 'calls.json'), 'utf8')).map((call) => call.args.join(' '));
+    assert.ok(thirdCalls.some((line) => line.startsWith('tag ')), 'a different image was not tried again');
+    assert.ok(thirdCalls.some((line) => line.includes(' up --detach')), 'the new image was not started');
+    assert.equal(fs.existsSync(path.join(base, 'n8n.pinned')), false, 'the pin must be cleared after a good update');
+    const thirdWritten = lastResult(updaterDir);
+    assert.match(thirdWritten.result, /n8n 3\.8\.0 was updated/);
+    assert.equal(thirdWritten.n8nNewest, '3.8.0');
+    assert.equal(thirdWritten.n8n, '3.8.0');
+  } finally {
+    await health.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('n8n: a new major version runs a trial on a copy of the data volume first; different counts stop it; good trial updates', { timeout: 120_000 }, async () => {
+  const base = tempDir('myagent-updater-major-');
+  const health = await startHealthServer(path.join(base, 'docker-dir', 'health.txt'), 'ok');
+  try {
+    const fakes = setupFakes(base);
+    const updaterDir = startUpdaterScript(base);
+    const projectDir = makeProject(base);
+    const installDir = makeInstalled(base, '0.11.4');
+    const nodSource = makeNodSource(base, ['nod-v0.11.4']);
+    const compose = path.join(base, 'n8n-compose.yml');
+    fs.writeFileSync(compose, 'services: {}\n');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'current-image'), 'sha256:old');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'latest-image'), 'sha256:new');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'version'), '2.50.23');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'new-version'), '3.7.9');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'counts-old'), '{"workflows":2,"credentials":1,"tables":8}');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'counts-trial'), '{"workflows":2,"credentials":1,"tables":8}');
+    const args = [
+      '-ProjectDir', projectDir,
+      '-NodSource', nodSource,
+      '-InstallDir', installDir,
+      '-N8nCompose', compose,
+      '-Docker', fakes.docker,
+      '-Node', fakes.node,
+      '-N8nPort', String(health.port),
+      '-TrialPort', String(health.port),
+      '-N8nWaitSeconds', '2',
+      '-UserDataDir', path.join(base, 'userdata'),
+      '-AssistantProcess', 'MyAgentNeverRuns',
+    ];
+    const result = await runUpdater(base, updaterDir, args, {});
+    assert.equal(result.status, 0, `updater failed: ${result.stdout}\n${result.stderr}`);
+    const calls = JSON.parse(fs.readFileSync(path.join(fakes.dockerDir, 'calls.json'), 'utf8')).map((call) => call.args.join(' '));
+    const trialCopy = calls.findIndex((line) => line.includes('my-agent-trial_n8n_data:/to'));
+    const trialRun = calls.findIndex((line) => line.includes('run --detach --name myagent-trial-n8n'));
+    const trialRemove = calls.findLastIndex((line) => line.includes('rm --force myagent-trial-n8n'));
+    const trialVolumeRemove = calls.findIndex((line) => line.includes('volume rm --force my-agent-trial_n8n_data'));
+    const realDown = calls.findIndex((line) => line.includes(' down'));
+    assert.ok(trialCopy >= 0, 'the data volume was not copied for the trial');
+    assert.ok(trialRun >= 0, 'the trial container was not started');
+    assert.ok(!calls[trialRun].includes(':5678:5678'), 'the trial must not share the n8n port');
+    assert.ok(trialRemove > trialRun && trialVolumeRemove > trialRun, 'the trial was not removed afterwards');
+    assert.ok(trialRun < realDown, 'the real n8n was stopped before the trial');
+    const snapshot = calls.findIndex((line) => line.includes('node:sqlite'));
+    assert.ok(snapshot >= 0, 'the data counts were not compared');
+    assert.ok(calls.some((line) => line.includes('my-agent_n8n_data:/from:ro') && line.includes('my-agent-trial_n8n_data:/to')));
+    const written = lastResult(updaterDir);
+    assert.match(written.result, /n8n 3\.7\.9 was updated/);
+    assert.equal(written.n8nNewest, '3.7.9');
+
+    // A trial with different data stays on the present version and is pinned.
+    fs.writeFileSync(path.join(fakes.dockerDir, 'current-image'), 'sha256:old');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'latest-image'), 'sha256:new2');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'version'), '2.50.23');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'counts-old'), '{"workflows":2,"credentials":1,"tables":8}');
+    fs.writeFileSync(path.join(fakes.dockerDir, 'counts-trial'), '{"workflows":1,"credentials":1,"tables":8}');
+    fs.rmSync(path.join(fakes.dockerDir, 'pulled'), { force: true });
+    fs.rmSync(path.join(fakes.dockerDir, 'calls.json'), { force: true });
+    const failed = await runUpdater(base, updaterDir, args, {});
+    assert.equal(failed.status, 0, `updater failed: ${failed.stdout}\n${failed.stderr}`);
+    const failedCalls = JSON.parse(fs.readFileSync(path.join(fakes.dockerDir, 'calls.json'), 'utf8')).map((call) => call.args.join(' '));
+    assert.equal(failedCalls.some((line) => line.startsWith('tag ')), false, 'the real update ran although the trial data differed');
+    const failedWritten = lastResult(updaterDir);
+    assert.match(failedWritten.result, /did not pass the trial/);
+    assert.match(failedWritten.result, /n8n 2\.50\.23 stays/);
+    assert.equal(fs.readFileSync(path.join(base, 'n8n.pinned'), 'utf8').trim(), 'sha256:new2');
+  } finally {
+    await health.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('Nod started by hand: the progress file holds the steps and the restart question; Now installs without waiting for idle', { timeout: 120_000 }, async () => {
+  const base = tempDir('myagent-updater-manual-');
+  try {
+    const fakes = setupFakes(base);
+    const updaterDir = startUpdaterScript(base);
+    const projectDir = makeProject(base);
+    const installDir = makeInstalled(base, '0.11.4');
+    const nodSource = makeNodSource(base, ['nod-v0.11.4', 'nod-v0.12.0']);
+    fs.writeFileSync(path.join(fakes.nodeDir, 'install-version'), '0.12.0');
+    const userData = path.join(base, 'userdata');
+    fs.mkdirSync(userData, { recursive: true });
+    fs.writeFileSync(path.join(userData, 'update-manual.flag'), '1');
+    fs.writeFileSync(path.join(userData, 'update-restart-choice'), 'now\n');
+    const result = await runUpdater(
+      base,
+      updaterDir,
+      [
+        '-ProjectDir', projectDir,
+        '-NodSource', nodSource,
+        '-InstallDir', installDir,
+        '-N8nCompose', path.join(base, 'no-n8n.yml'),
+        '-Docker', fakes.docker,
+        '-Node', fakes.node,
+        '-Installer', fakes.node,
+        '-SkipN8n',
+        '-UserDataDir', userData,
+        '-AssistantProcess', 'node',
+        '-RestartAskSeconds', '2',
+        '-BusyWaitSeconds', '1',
+        '-BusyPollSeconds', '1',
+      ],
+      { MY_AGENT_TEST_IDLE_SECONDS: '60' },
+    );
+    assert.equal(result.status, 0, `updater failed: ${result.stdout}\n${result.stderr}`);
+    const calls = JSON.parse(fs.readFileSync(path.join(fakes.nodeDir, 'calls.json'), 'utf8'));
+    assert.equal(calls.some((call) => call.args.includes('/S')), true, 'a manual Now update must not wait for the night idle time');
+    const progress = JSON.parse(fs.readFileSync(path.join(userData, 'update-progress.json'), 'utf8'));
+    assert.ok(Array.isArray(progress.lines), 'the progress file must keep the lines');
+    for (const expected of ['Checking...', 'Building Nod 0.12.0...', 'My Agent will restart. Now or tonight?']) {
+      assert.ok(progress.lines.some((line) => line.includes(expected)), `progress is missing: ${expected} in ${JSON.stringify(progress.lines)}`);
+    }
+    assert.equal(progress.done, true);
+    assert.equal(fs.existsSync(path.join(userData, 'update-manual.flag')), false, 'the manual flag must be removed');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

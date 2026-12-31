@@ -26,6 +26,8 @@ param(
   [string]$AssistantProcess = 'My Agent',
   [int]$N8nPort = 5678,
   [int]$N8nWaitSeconds = 180,
+  [int]$TrialPort = 5679,
+  [int]$RestartAskSeconds = 120,
   [int]$IdleMinutes = 15,
   [int]$BusyWaitSeconds = 7200,
   [int]$BusyPollSeconds = 60,
@@ -49,6 +51,7 @@ if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\MyAg
 if (-not $N8nCompose) { $N8nCompose = Join-Path $env:LOCALAPPDATA 'Programs\My Agent\n8n-compose.yml' }
 if (-not $UserDataDir) { $UserDataDir = Join-Path $env:APPDATA 'MyAgent' }
 $ResultFile = Join-Path $ScriptDir 'last-result.json'
+$ProgressFiles = @((Join-Path $ScriptDir 'last-progress.json'), (Join-Path $UserDataDir 'update-progress.json'))
 # Already on every PC that runs the older setup: its volume copy helper image.
 $VolumeHelper = 'node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20'
 $N8nProject = 'my-agent'
@@ -154,35 +157,138 @@ function Start-N8n {
   }
 }
 
+function Get-N8nMajor {
+  param([string]$Version)
+  if ($Version -match '^(\d+)\.') { return [int]$Matches[1] }
+  return -1
+}
+
+function Get-N8nTrialName {
+  param([string]$Volume)
+  $prefix = "${N8nProject}_"
+  if ($Volume.StartsWith($prefix)) { return "${N8nProject}-trial_" + $Volume.Substring($prefix.Length) }
+  return "${N8nProject}-trial_$Volume"
+}
+
+function Read-SqliteCounts {
+  param([string]$Volume)
+  $script = @'
+const{DatabaseSync}=require('node:sqlite');const db=new DatabaseSync('/data/database.sqlite');const n=(s)=>{try{return db.prepare(s).get().n}catch{return 0}};console.log(JSON.stringify({workflows:n('SELECT COUNT(*) n FROM workflow_entity'),credentials:n('SELECT COUNT(*) n FROM credentials_entity'),tables:n('SELECT COUNT(*) n FROM sqlite_master WHERE type = char(116,97,98,108,101) AND name NOT LIKE char(115,113,108,105,116,101,95,37)')}))
+'@
+  $script = ($script -replace "`r?`n", ' ').Trim()
+  $r = Invoke-Docker -Arguments @('run', '--rm', '--network', 'none', '--volume', "${Volume}:/data", '--entrypoint', 'node', $VolumeHelper, '-e', $script)
+  if ($r.Code -ne 0) { return '' }
+  $line = ($r.Lines | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 1)
+  if (-not $line) { return '' }
+  return (($line -replace '\s+', '').Trim())
+}
+
+function Invoke-N8nMajorTrial {
+  param([string]$NewImage, [string]$NewVersion)
+  $name = 'myagent-trial-n8n'
+  $trialVolumes = @()
+  $ok = $false
+  $message = ''
+  try {
+    Invoke-Docker -Arguments @('rm', '--force', $name) | Out-Null
+    foreach ($volume in Get-N8nVolumes) {
+      $trial = Get-N8nTrialName -Volume $volume
+      $trialVolumes += $trial
+      Copy-Volume -From $volume -To $trial
+    }
+    if (-not $trialVolumes.Count) { throw 'No n8n data volume was found for the trial.' }
+    $mount = @()
+    foreach ($trial in $trialVolumes) { $mount += @('--volume', "${trial}:/home/node/.n8n") }
+    $run = Invoke-Docker -Arguments (@('run', '--detach', '--name', $name, '-p', "127.0.0.1:${TrialPort}:5678") + $mount + @($NewImage))
+    if ($run.Code -ne 0) { throw 'The trial n8n did not start.' }
+    $until = (Get-Date).AddSeconds($N8nWaitSeconds)
+    $ready = $false
+    while ($true) {
+      try {
+        $answer = Invoke-RestMethod "http://127.0.0.1:$TrialPort/healthz/readiness" -TimeoutSec 5
+        if ($answer.status -eq 'ok') { $ready = $true; break }
+      } catch {}
+      if ((Get-Date) -gt $until) { break }
+      Start-Sleep -Milliseconds 500
+    }
+    if (-not $ready) { throw 'The new major n8n did not answer in the trial.' }
+    foreach ($volume in Get-N8nVolumes) {
+      $trial = Get-N8nTrialName -Volume $volume
+      $before = Read-SqliteCounts -Volume $volume
+      $after = Read-SqliteCounts -Volume $trial
+      if (-not $before -or -not $after) { throw 'The data counts of the trial could not be read.' }
+      if ($before -ne $after) { throw 'The data of the new major n8n differs from the present data.' }
+    }
+    $ok = $true
+  } catch {
+    $message = One-Line $_.Exception.Message
+  } finally {
+    try { Invoke-Docker -Arguments @('rm', '--force', $name) | Out-Null } catch {}
+    foreach ($trial in $trialVolumes) {
+      try { Invoke-Docker -Arguments @('volume', 'rm', '--force', $trial) | Out-Null } catch {}
+    }
+  }
+  return @{ Ok = $ok; Message = $message }
+}
+
 function Update-N8n {
-  $state = @{ Message = ''; Version = '' }
+  $state = @{ Message = ''; Version = ''; Newest = '' }
   if (-not (Test-Path -LiteralPath $N8nCompose)) {
     $state.Message = 'n8n is not set up on this PC.'
     return $state
   }
   $state.Version = Get-N8nVersion
   $pinned = Join-Path (Split-Path $N8nCompose -Parent) 'n8n.pinned'
+  $pinnedImage = ''
   if (Test-Path -LiteralPath $pinned) {
-    $state.Message = "n8n stays on the pinned image ($($state.Version))."
-    return $state
+    $pinnedImage = (Get-Content -LiteralPath $pinned -Raw)
+    if ($pinnedImage) { $pinnedImage = $pinnedImage.Trim() }
   }
   $container = Invoke-N8nCompose -Arguments @('ps', '--quiet', 'n8n')
   if ($container.Code -ne 0 -or -not $container.Text.Trim()) {
     $state.Message = "n8n is not running ($($state.Version))."
+    $state.Newest = $state.Version
     return $state
   }
   $containerId = ($container.Text -split "`n")[0].Trim()
   $current = Invoke-Docker -Arguments @('inspect', '--format', '{{.Image}}', $containerId)
   if ($current.Code -ne 0 -or -not $current.Text.Trim()) { throw 'Could not read the running n8n image.' }
   $currentImage = $current.Text.Trim()
+  Write-Progress-Line -Step 'n8n' -Line 'Updating n8n...'
   $pull = Invoke-N8nCompose -Arguments @('pull', '--quiet')
   if ($pull.Code -ne 0) { throw 'n8n could not be downloaded.' }
   $latest = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{.Id}}', 'n8nio/n8n:stable')
   if ($latest.Code -ne 0) { throw 'n8n could not be read after the download.' }
-  if ($latest.Text.Trim() -eq $currentImage) {
+  $latestId = $latest.Text.Trim()
+  $newVersion = Get-N8nVersion
+  $state.Newest = $newVersion
+  if ($latestId -eq $currentImage) {
     $label = if ($state.Version) { "n8n $($state.Version)" } else { 'n8n' }
     $state.Message = "$label is current."
     return $state
+  }
+  if ($pinnedImage -and $latestId -eq $pinnedImage) {
+    $label = if ($state.Version) { "n8n $($state.Version)" } else { 'n8n' }
+    $state.Message = "An earlier n8n update failed; $label is running."
+    return $state
+  }
+  $oldVersion = $state.Version
+  if (-not $oldVersion) {
+    $prevLabel = Get-N8nVersion -Image 'n8nio/n8n:my-agent-previous'
+    if ($prevLabel) { $oldVersion = $prevLabel }
+  }
+  $oldMajor = Get-N8nMajor $oldVersion
+  $newMajor = Get-N8nMajor $newVersion
+  if ($oldMajor -gt 0 -and $newMajor -gt $oldMajor) {
+    Write-Output "Trying the new major n8n $newVersion on a copy of the data..."
+    $trial = Invoke-N8nMajorTrial -NewImage $latestId -NewVersion $newVersion
+    if (-not $trial.Ok) {
+      Set-Content -LiteralPath $pinned -Value $latestId -Encoding ascii
+      $state.Version = $oldVersion
+      $label = if ($oldVersion) { "n8n $oldVersion" } else { 'n8n' }
+      $state.Message = "The new major n8n $newVersion did not pass the trial ($($trial.Message)); $label stays."
+      return $state
+    }
   }
   Write-Output 'Updating n8n...'
   $tag = Invoke-Docker -Arguments @('tag', $currentImage, 'n8nio/n8n:my-agent-previous')
@@ -203,6 +309,8 @@ function Update-N8n {
   try {
     Start-N8n
     $state.Version = Get-N8nVersion
+    if (-not $state.Version) { $state.Version = $newVersion }
+    if (Test-Path -LiteralPath $pinned) { Remove-Item -LiteralPath $pinned -ErrorAction SilentlyContinue }
     $label = if ($state.Version) { "n8n $($state.Version)" } else { 'n8n' }
     $state.Message = "$label was updated."
     return $state
@@ -210,11 +318,13 @@ function Update-N8n {
     Write-Output 'The new n8n did not work. Going back...'
     $downAgain = Invoke-N8nCompose -Arguments @('down')
     Restore-N8nData
-    Set-Content -LiteralPath $pinned -Value 'n8nio/n8n:my-agent-previous' -Encoding ascii
+    # Only the image that failed is pinned; a later, different image is tried again.
+    Set-Content -LiteralPath $pinned -Value $latestId -Encoding ascii
     $env:N8N_IMAGE = 'n8nio/n8n:my-agent-previous'
     try { Start-N8n } finally { Remove-Item Env:N8N_IMAGE -ErrorAction SilentlyContinue }
     $state.Version = Get-N8nVersion -Image 'n8nio/n8n:my-agent-previous'
-    $state.Message = "The new n8n did not answer; the old n8n is running again and pinned."
+    $label = if ($state.Version) { "n8n $($state.Version)" } else { 'n8n' }
+    $state.Message = "An n8n update failed: the new n8n $newVersion did not answer; the old n8n is running again and pinned ($label runs)."
     return $state
   }
 }
@@ -316,6 +426,7 @@ function Update-Nod {
   if (-not $newer) {
     return "Nod $current is current."
   }
+  Write-Progress-Line -Step 'nod' -Line "Building Nod $($newer.Version)..."
   Write-Output "Found Nod $($newer.Tag). Building in a folder of its own..."
   $fetch = Invoke-Tool -Command $Git -Arguments @('-C', $NodSource, 'fetch', '--no-tags', $NodRemote, "refs/tags/$($newer.Tag):refs/tags/$($newer.Tag)")
   if ($fetch.Code -ne 0) { throw "Nod $($newer.Version) could not be downloaded." }
@@ -350,12 +461,34 @@ function Update-Nod {
   if (Test-AssistantBusy) {
     return "My Agent is working; the update to Nod $($newer.Version) waits until next time."
   }
-  $waitUntil = (Get-Date).AddSeconds($BusyWaitSeconds)
-  while (Test-WindowBusy) {
-    if ((Get-Date) -ge $waitUntil) {
-      return "My Agent was in use or a sign-in window was open; the update to Nod $($newer.Version) waits for the next night."
+  $manualFile = Get-ManualFlag
+  $manual = Test-Path -LiteralPath $manualFile
+  $choice = ''
+  if ($manual) {
+    # Started by hand: do not wait for the night's idle time; ask the owner first.
+    Write-Progress-Line -Step 'restart' -Line 'My Agent will restart. Now or tonight?' -Question 'My Agent will restart. Now or tonight?'
+    $choiceFile = Get-RestartChoiceFile
+    $untilChoice = (Get-Date).AddSeconds([Math]::Max(1, $RestartAskSeconds))
+    while ($true) {
+      if (Test-Path -LiteralPath $choiceFile) {
+        $choice = (Get-Content -LiteralPath $choiceFile -Raw)
+        if ($choice) { $choice = $choice.Trim().ToLower() }
+        break
+      }
+      if ((Get-Date) -ge $untilChoice) { break }
+      Start-Sleep -Milliseconds 250
     }
-    Start-Sleep -Seconds ([Math]::Max(1, $BusyPollSeconds))
+    Remove-Item -LiteralPath $choiceFile -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $manualFile -ErrorAction SilentlyContinue
+  }
+  if ($choice -ne 'now') {
+    $waitUntil = (Get-Date).AddSeconds($BusyWaitSeconds)
+    while (Test-WindowBusy) {
+      if ((Get-Date) -ge $waitUntil) {
+        return "My Agent was in use or a sign-in window was open; the update to Nod $($newer.Version) waits for the next night."
+      }
+      Start-Sleep -Seconds ([Math]::Max(1, $BusyPollSeconds))
+    }
   }
   $installerFile = Join-Path $buildDist 'My-Agent-Setup.exe'
   if (-not (Test-Path -LiteralPath $installerFile)) {
@@ -393,14 +526,46 @@ function Update-Nod {
   return "Nod $($newer.Version) is installed."
 }
 
+$script:ProgressLines = @()
+function Write-Progress-Line {
+  param([string]$Step, [string]$Line, [bool]$Done = $false, [string]$Question = '')
+  $cleanLine = (One-Line $Line)
+  $script:ProgressLines = @($script:ProgressLines + $cleanLine)
+  $record = [ordered]@{
+    at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    step = $Step
+    line = $cleanLine
+    done = $Done
+    question = $Question
+    lines = @($script:ProgressLines)
+  }
+  $json = ($record | ConvertTo-Json -Compress)
+  foreach ($file in $ProgressFiles) {
+    try {
+      $dir = Split-Path $file -Parent
+      if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      if ($dir) { [IO.File]::WriteAllText($file, $json + "`n") }
+    } catch {}
+  }
+}
+
+function Get-ManualFlag {
+  return (Join-Path $UserDataDir 'update-manual.flag')
+}
+
+function Get-RestartChoiceFile {
+  return (Join-Path $UserDataDir 'update-restart-choice')
+}
+
 function Write-Result {
-  param([string]$Message, [string]$N8nVersion)
+  param([string]$Message, [string]$N8nVersion, [string]$NewestN8n = '')
   $nodVersion = Get-InstalledVersion
   $record = [ordered]@{
     at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     myAgent = $nodVersion
     nod = $nodVersion
     n8n = $N8nVersion
+    n8nNewest = $NewestN8n
     result = (One-Line $Message)
   }
   $line = ($record | ConvertTo-Json -Compress)
@@ -408,17 +573,22 @@ function Write-Result {
   # The app shows this one in Settings, About. It lies with the user data, because
   # a new install replaces the program folder.
   if (Test-Path -LiteralPath $UserDataDir) {
-    try { [IO.File]::WriteAllText((Join-Path $UserDataDir 'update-result.json'), $line + "`n") } catch {}
+    try {
+      [IO.File]::WriteAllText((Join-Path $UserDataDir 'update-result.json'), $line + "`n")
+    } catch {}
   }
   return $line
 }
 
+Write-Progress-Line -Step 'start' -Line 'Checking...'
 $messages = @()
 $n8nVersion = ''
+$n8nNewest = ''
 if (-not $SkipN8n) {
   try {
     $n8n = Update-N8n
     $n8nVersion = $n8n.Version
+    if ($n8n.Newest) { $n8nNewest = $n8n.Newest }
     if ($n8n.Message) { $messages += $n8n.Message }
   } catch {
     $messages += "n8n update failed: $(One-Line $_.Exception.Message)"
@@ -435,6 +605,7 @@ if (-not $SkipNod) {
   }
 }
 $summary = ($messages -join ' ')
-$line = Write-Result -Message $summary -N8nVersion $n8nVersion
+$line = Write-Result -Message $summary -N8nVersion $n8nVersion -NewestN8n $n8nNewest
+Write-Progress-Line -Step 'done' -Line $summary -Done $true
 Write-Output $line
 exit 0

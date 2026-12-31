@@ -8,6 +8,7 @@ import {
 } from './checks.mjs';
 import { createMcp, appLink } from './mcp.mjs';
 import { formatBytes } from './media-common.mjs';
+import { SHARED_SETTING_NAMES, checkSharedSetting, defaultSharedSettings } from './shared-settings.mjs';
 import { MAX_PICTURE_BYTES, checkPictureForUpload } from './pictures.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -489,6 +490,35 @@ export function createRoutes({ store, settings, signal, media }) {
 
     if (parts.length >= 2 && parts[1] === 'media') {
       return handleMediaApi(req, res, url, parts, method);
+    }
+
+    if (parts.length === 2 && parts[1] === 'shared-settings') {
+      requireMethod(method, ['GET', 'PATCH']);
+      if (method === 'GET') {
+        return sendJson(res, 200, {
+          revision: store.revision(),
+          ...defaultSharedSettings(),
+          ...store.getSharedSettings(),
+        });
+      }
+      const body = await readJson(req, ['revision', ...SHARED_SETTING_NAMES]);
+      if (body.revision === undefined) {
+        throw new AppError(400, 'revision is required. Read the settings first with GET /api/shared-settings.');
+      }
+      if (!Number.isSafeInteger(body.revision) || body.revision < 1) {
+        throw new AppError(400, 'revision must be a whole number.');
+      }
+      const patch = {};
+      for (const name of SHARED_SETTING_NAMES) {
+        if (body[name] !== undefined) patch[name] = checkSharedSetting(name, body[name]);
+      }
+      if (Object.keys(patch).length === 0) throw new AppError(400, 'Give at least one setting to change.');
+      const saved = store.patchSharedSettings(body.revision, patch);
+      return sendJson(res, 200, {
+        revision: saved.revision,
+        ...defaultSharedSettings(),
+        ...saved.values,
+      });
     }
 
     if (parts.length === 2 && parts[1] === 'changes') {

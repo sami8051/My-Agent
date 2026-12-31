@@ -159,6 +159,134 @@ function safeLog(log, line) {
   }
 }
 
+const PHONE_ABOUT_BODY_LIMIT = 8 * 1024;
+
+function sendPhoneJson(res, status, data) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = Buffer.from(JSON.stringify(data), 'utf8');
+  try {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': body.length,
+      'cache-control': 'no-store',
+      connection: 'close',
+    });
+    res.end(body);
+  } catch {
+    try { res.destroy(); } catch { /* already gone */ }
+  }
+}
+
+function readPhoneBody(req, limit = PHONE_ABOUT_BODY_LIMIT) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) finish({ ok: false, tooLarge: true, text: '' });
+      else finish({ ok: true, tooLarge: false, text: Buffer.concat(chunks).toString('utf8') });
+    });
+    req.on('error', () => finish({ ok: false, tooLarge: false, text: '' }));
+    req.on('aborted', () => finish({ ok: false, tooLarge: false, text: '' }));
+  });
+}
+
+/**
+ * TASK-2P C6: the PC-side About routes reached through the phone gateway.
+ * The gateway checks the paired phone key first. A version or command sent by
+ * the phone is ignored: only the fixed action runs, and a restart choice must
+ * be "now" or "tonight".
+ */
+export function createMyAgentPhoneRequest({ read, update, restart } = {}) {
+  return function handleMyAgentRequest(req, res, options = {}) {
+    const method = options.method || req.method || 'GET';
+    const apiPath = options.path || '';
+    const respond = (status, data) => {
+      sendPhoneJson(res, status, data);
+      return true;
+    };
+    const known =
+      apiPath === '/api/myagent/about' ||
+      apiPath === '/api/myagent/about/update' ||
+      apiPath === '/api/myagent/about/restart';
+    if (!known) {
+      req.resume();
+      return Promise.resolve(respond(404, { ok: false, error: 'Not found.' }));
+    }
+    if (apiPath === '/api/myagent/about') {
+      req.resume();
+      if (method !== 'GET') return Promise.resolve(respond(405, { ok: false, error: 'Use GET.' }));
+      if (typeof read !== 'function') {
+        return Promise.resolve(respond(503, { ok: false, error: 'About is not ready. Try again.' }));
+      }
+      return Promise.resolve()
+        .then(() => read())
+        .then((info) => respond(200, info && typeof info === 'object' && !Array.isArray(info) ? info : {}))
+        .catch(() => respond(500, { ok: false, error: 'About could not be read.' }));
+    }
+    if (method !== 'POST') {
+      req.resume();
+      return Promise.resolve(respond(405, { ok: false, error: 'Use POST.' }));
+    }
+    return readPhoneBody(req).then((body) => {
+      if (!body.ok) {
+        return respond(
+          body.tooLarge ? 413 : 400,
+          body.tooLarge ? { ok: false, error: 'The request is too large.' } : { ok: false, error: 'The request could not be read.' },
+        );
+      }
+      if (apiPath === '/api/myagent/about/update') {
+        // The body is read and dropped; no version or command from the phone is used.
+        if (typeof update !== 'function') {
+          return respond(503, { ok: false, error: 'Updates are not ready. Try again.' });
+        }
+        return Promise.resolve()
+          .then(() => update())
+          .then((answer) => respond(200, answer && typeof answer === 'object' ? answer : { ok: true }))
+          .catch(() => respond(500, { ok: false, error: 'The update could not be started.' }));
+      }
+      let parsed = null;
+      try {
+        parsed = body.text.trim() === '' ? {} : JSON.parse(body.text);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return respond(400, { ok: false, message: 'Choose Now or Tonight.' });
+      }
+      const choice = parsed.choice;
+      if (choice !== 'now' && choice !== 'tonight') {
+        return respond(400, { ok: false, message: 'Choose Now or Tonight.' });
+      }
+      if (typeof restart !== 'function') {
+        return respond(503, { ok: false, message: 'Updates are not ready. Try again.' });
+      }
+      return Promise.resolve()
+        .then(() => restart(choice))
+        .then((answer) => {
+          const ok = !(answer && answer.ok === false);
+          return respond(ok ? 200 : 400, answer && typeof answer === 'object' ? answer : { ok });
+        })
+        .catch(() => respond(500, { ok: false, message: 'The update could not be answered.' }));
+    });
+  };
+}
+
 function portMessage(service, port, older) {
   if (older) return 'The older My Agent on this PC still answers your phone.';
   return `Port ${port} is used by another program. Close it, then try again.`;
@@ -335,6 +463,7 @@ export function createPhoneAccess({
   },
   getEngine = () => null,
   getTheme = () => 'light',
+  aboutActions = null,
   gatewayCloseTimeoutMs = 3000,
   appsStopTimeoutMs = 9000,
   createPhonesImpl = createPhones,
@@ -622,6 +751,7 @@ export function createPhoneAccess({
       phones,
       log: safe,
       publicHost: () => publicHostName,
+      localRequest: createMyAgentPhoneRequest(aboutActions || {}),
     });
   }
 
@@ -856,6 +986,7 @@ export function createPhoneAccess({
     openCheckedLink,
     useThisApp,
     listMyApps,
+    serviceCall: (method, apiPath, options) => serviceRequest(method, apiPath, options),
     fetchMyApp,
     pinMyApp,
     callMyAppBridge,
@@ -1206,7 +1337,7 @@ export function createPhoneAccess({
     return stopPromise;
   }
 
-  async function serviceRequest(method, apiPath, { body, rawBody, contentType } = {}) {
+  async function serviceRequest(method, apiPath, { body, rawBody, contentType, timeoutMs } = {}) {
     if (!myAppsService && appsEnvSync) {
       await raceTimeout(appsEnvSync.catch(() => {}), 5000);
     }
@@ -1281,7 +1412,8 @@ export function createPhoneAccess({
           res.on('error', () => reject(new Error('The My apps answer could not be read.')));
         },
       );
-      req.setTimeout(15000, () => req.destroy(new Error('My apps did not answer in time.')));
+      const waitLimit = Number.isInteger(timeoutMs) && timeoutMs >= 1000 && timeoutMs <= 60000 ? timeoutMs : 15000;
+      req.setTimeout(waitLimit, () => req.destroy(new Error('My apps did not answer in time.')));
       req.on('error', (error) => {
         const message = error && error.message && !/ECONNREFUSED/.test(error.message)
           ? error.message

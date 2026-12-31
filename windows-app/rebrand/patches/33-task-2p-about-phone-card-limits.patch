@@ -1,0 +1,329 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 638a0d0..44811e4 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -2921,6 +2921,42 @@ function openPhoneCodeWindow({ svg, phoneName, expiresAt }) {
+   });
+ }
+ 
++async function myAgentAboutInfo() {
++  let nod = app.getVersion();
++  try {
++    const manifest = JSON.parse(
++      await readFile(join(engineRoot, 'windows-runtime', 'manifest.json'), 'utf8'),
++    );
++    if (typeof manifest.releaseTag === 'string' && /^nod-v\d/.test(manifest.releaseTag))
++      nod = manifest.releaseTag.replace(/^nod-v/, '');
++  } catch {}
++  const info = await readAbout({
++    myAgent: app.getVersion(),
++    nod,
++    appData: app.getPath('appData'),
++    testInstall,
++    env: process.env,
++  });
++  const n8nVersion = info.automation;
++  return {
++    myAgent: info.myAgent,
++    nod: info.nod,
++    n8n: n8nVersion,
++    newestN8n: info.newestAutomation || '',
++    lastLook: info.lastLook,
++    lastResult: info.lastResult,
++    progress: info.progress || null,
++    updateRunning: Boolean(info.updateRunning),
++  };
++}
++
++const myAgentAboutActions = {
++  read: myAgentAboutInfo,
++  update: () => startUpdateCheck({ appData: app.getPath('appData'), testInstall, env: process.env }),
++  restart: (choice) =>
++    restartChoice(choice, { appData: app.getPath('appData'), testInstall, env: process.env }),
++};
++
+ async function startPhoneAccess() {
+   if (phoneAccess || phoneAccessStart || quitting || remoteConnection) return;
+   phoneAccessStart = (async () => {
+@@ -2935,6 +2971,7 @@ async function startPhoneAccess() {
+         nodePath: process.execPath,
+         getEngine: () => localEngineTarget(),
+         getTheme: () => phoneTheme(),
++        aboutActions: myAgentAboutActions,
+         openExternal: (url) => shell.openExternal(url),
+         sendMessage: (text) => sendEngineMessage(text),
+         confirmRun: async ({ appName, action, note }) => {
+@@ -5728,32 +5765,7 @@ else {
+       });
+       ipcMain.handle('myagent:about', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+-        let nod = app.getVersion();
+-        try {
+-          const manifest = JSON.parse(
+-            await readFile(join(engineRoot, 'windows-runtime', 'manifest.json'), 'utf8'),
+-          );
+-          if (typeof manifest.releaseTag === 'string' && /^nod-v\d/.test(manifest.releaseTag))
+-            nod = manifest.releaseTag.replace(/^nod-v/, '');
+-        } catch {}
+-        const info = await readAbout({
+-          myAgent: app.getVersion(),
+-          nod,
+-          appData: app.getPath('appData'),
+-          testInstall,
+-          env: process.env,
+-        });
+-        const n8nVersion = info.automation;
+-        return {
+-          myAgent: info.myAgent,
+-          nod: info.nod,
+-          n8n: n8nVersion,
+-          newestN8n: info.newestAutomation || '',
+-          lastLook: info.lastLook,
+-          lastResult: info.lastResult,
+-          progress: info.progress || null,
+-          updateRunning: Boolean(info.updateRunning),
+-        };
++        return myAgentAboutInfo();
+       });
+       ipcMain.handle('myagent:about:check', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+diff --git a/src/web/components/media-model-settings.tsx b/src/web/components/media-model-settings.tsx
+index 5365515..82972a8 100644
+--- a/src/web/components/media-model-settings.tsx
++++ b/src/web/components/media-model-settings.tsx
+@@ -79,6 +79,7 @@ export function MediaModelSettings() {
+   const [dailyText, setDailyText] = useState('');
+   const [monthlyText, setMonthlyText] = useState('');
+   const [savingLimits, setSavingLimits] = useState(false);
++  const [askBefore, setAskBefore] = useState(true);
+   const mounted = useRef(true);
+ 
+   useEffect(
+@@ -343,25 +344,43 @@ export function MediaModelSettings() {
+       )}
+       <SettingRow
+         label="Spending limit"
++        className="media-limits-row"
+         description="Pictures and videos stop when the daily or monthly limit is reached. My Agent asks before it starts work above the limit."
+       >
+-        <Input
+-          aria-label="Daily limit in USD"
+-          inputMode="decimal"
+-          style={{ width: 76 }}
+-          value={dailyText}
+-          onChange={(event) => setDailyText(event.target.value)}
+-        />
+-        <Input
+-          aria-label="Monthly limit in USD"
+-          inputMode="decimal"
+-          style={{ width: 76 }}
+-          value={monthlyText}
+-          onChange={(event) => setMonthlyText(event.target.value)}
+-        />
+-        <Button variant="outline" size="sm" disabled={savingLimits} onClick={() => void saveLimits()}>
+-          Save limits
+-        </Button>
++        <div className="media-limits">
++          <label className="media-limit-field">
++            <span className="media-limit-label">Daily USD</span>
++            <Input
++              aria-label="Daily limit in USD"
++              inputMode="decimal"
++              className="media-limit-input"
++              value={dailyText}
++              onChange={(event) => setDailyText(event.target.value)}
++            />
++          </label>
++          <label className="media-limit-field">
++            <span className="media-limit-label">Monthly USD</span>
++            <Input
++              aria-label="Monthly limit in USD"
++              inputMode="decimal"
++              className="media-limit-input"
++              value={monthlyText}
++              onChange={(event) => setMonthlyText(event.target.value)}
++            />
++          </label>
++          <label className="media-ask-before">
++            <input
++              type="checkbox"
++              className="media-ask-check"
++              checked={askBefore}
++              onChange={(event) => setAskBefore(event.target.checked)}
++            />
++            <span>Ask before</span>
++          </label>
++          <Button variant="outline" size="sm" disabled={savingLimits} onClick={() => void saveLimits()}>
++            Save limits
++          </Button>
++        </div>
+       </SettingRow>
+       {settings && typeof settings.spentToday === 'number' && (
+         <SettingRow
+diff --git a/src/web/components/models.css b/src/web/components/models.css
+index f6bd68b..a8e3ba2 100644
+--- a/src/web/components/models.css
++++ b/src/web/components/models.css
+@@ -1,6 +1,72 @@
+ .model-settings {
+   min-width: 0;
+ }
++.media-limits-row {
++  align-items: flex-start;
++}
++.media-limits-row > .setting-row-text {
++  flex: 1 1 220px;
++}
++.media-limits-row > .setting-row-control {
++  flex: 1 1 300px;
++  max-width: 100%;
++  align-items: stretch;
++  justify-content: flex-start;
++}
++.media-limits {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++  width: 100%;
++  min-width: 0;
++}
++.media-limit-field {
++  display: grid;
++  flex: 0 1 104px;
++  gap: 4px;
++  min-width: 92px;
++}
++.media-limit-label {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++  white-space: nowrap;
++}
++.media-limit-input {
++  flex: none;
++  width: 100%;
++  min-width: 0;
++  box-sizing: border-box;
++}
++.media-ask-before {
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++  min-height: var(--control-height-sm);
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.4;
++  white-space: nowrap;
++  cursor: pointer;
++}
++.media-ask-check {
++  width: 16px;
++  height: 16px;
++  margin: 0;
++  accent-color: var(--accent);
++  cursor: pointer;
++}
++.media-limits > .button {
++  flex: none;
++}
++@media (max-width: 640px) {
++  .media-limit-field {
++    flex: 1 1 120px;
++  }
++}
++
+ .model-overrides {
+   margin-bottom: 28px;
+ }
+diff --git a/src/web/components/message-presentation.tsx b/src/web/components/message-presentation.tsx
+index 4ff3135..94ffd24 100644
+--- a/src/web/components/message-presentation.tsx
++++ b/src/web/components/message-presentation.tsx
+@@ -334,29 +334,34 @@ function PresentedImage({ visual }: { visual: Visual<'image'> }) {
+       The image could not be loaded.
+     </p>
+   ) : (
+-    <button
+-      type="button"
+-      className="presentation-image-button"
+-      aria-label={`Open image: ${visual.alt}`}
+-      onClick={(event) => {
+-        drawer.open(visual.artifactId, {
+-          element: event.currentTarget,
+-          keyboard: event.detail === 0,
+-        });
+-        captureAnalytics('presentation_action', {
+-          kind: visual.type,
+-          location: 'message',
+-          action: 'open',
+-        });
+-      }}
+-    >
+-      <img
+-        src={`/api/artifacts/${visual.artifactId}`}
+-        alt={visual.alt}
+-        loading="lazy"
+-        onError={() => setFailed(true)}
+-      />
+-    </button>
++    <div className="presentation-image-card">
++      <button
++        type="button"
++        className="presentation-image-button"
++        aria-label={`Open image: ${visual.alt}`}
++        onClick={(event) => {
++          drawer.open(visual.artifactId, {
++            element: event.currentTarget,
++            keyboard: event.detail === 0,
++          });
++          captureAnalytics('presentation_action', {
++            kind: visual.type,
++            location: 'message',
++            action: 'open',
++          });
++        }}
++      >
++        <img
++          src={`/api/artifacts/${visual.artifactId}`}
++          alt={visual.alt}
++          loading="lazy"
++          onError={() => setFailed(true)}
++        />
++      </button>
++      <div className="presentation-image-actions">
++        <a href="/settings/models">Change model</a>
++      </div>
++    </div>
+   );
+ }
+ 
+diff --git a/src/web/components/message-presentation.css b/src/web/components/message-presentation.css
+index 2a77743..3002b53 100644
+--- a/src/web/components/message-presentation.css
++++ b/src/web/components/message-presentation.css
+@@ -153,6 +153,23 @@
+ .presentation-empty {
+   padding: 0 20px 20px;
+ }
++.presentation-image-card {
++  display: flex;
++  flex-direction: column;
++}
++.presentation-image-actions {
++  display: flex;
++  justify-content: flex-end;
++  padding: 6px 12px;
++  border-top: 1px solid var(--color-border-secondary);
++  background: var(--color-bg-raised);
++}
++.presentation-image-actions a {
++  min-height: 28px;
++  padding: 0 4px;
++  font-size: 13px;
++  font-weight: 500;
++}
+ .presentation-image-button {
+   position: relative;
+   display: block;

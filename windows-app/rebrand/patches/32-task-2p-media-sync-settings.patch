@@ -1,0 +1,880 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 1515d3b..638a0d0 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -94,6 +94,9 @@ import {
+ import { createStartupFeedbackClient } from './feedback-client.mjs';
+ import { createSystemAwake } from './system-awake.mjs';
+ import { createPhoneAccess } from './myagent/phone-access.mjs';
++import { readAbout, startUpdateCheck, restartChoice } from './myagent/about.mjs';
++import { mediaRequest, isSafeConnectUrl, SERVICE_OFF_MESSAGE } from './myagent/media.mjs';
++import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+   PAGE_THEME,
+@@ -123,7 +126,6 @@ import {
+   readKeeperState,
+   writeStopMarker,
+ } from './myagent/keeper.mjs';
+-import { readAbout, startUpdateCheck } from './myagent/about.mjs';
+ 
+ trustSystemCertificates();
+ 
+@@ -382,6 +384,7 @@ let engine;
+ let engineFailure;
+ let phoneAccess;
+ let phoneAccessStart;
++let sharedSync;
+ let phoneChangedBound = false;
+ let myAppViewState;
+ let phoneCodeWindow;
+@@ -3006,6 +3009,16 @@ async function startPhoneAccess() {
+         phoneChangedBound = true;
+         access.on('changed', () => notifyEngines('myagent:phones:changed', safeSnapshot()));
+       }
++      if (!sharedSync) {
++        // TASK-2P B3: listen to /api/changes?since= and refresh only what changed.
++        sharedSync = createSharedSync({
++          call: (method, apiPath, options) => access.serviceCall(method, apiPath, options),
++        });
++        sharedSync.setListener((values, revision) =>
++          notifyEngines('myagent:shared:changed', { ...values, revision }),
++        );
++        void sharedSync.start().catch(() => {});
++      }
+       await access.start();
+       notifyEngines('myagent:phones:changed', safeSnapshot());
+     } catch (error) {
+@@ -5735,13 +5748,71 @@ else {
+           myAgent: info.myAgent,
+           nod: info.nod,
+           n8n: n8nVersion,
++          newestN8n: info.newestAutomation || '',
+           lastLook: info.lastLook,
+           lastResult: info.lastResult,
++          progress: info.progress || null,
++          updateRunning: Boolean(info.updateRunning),
+         };
+       });
+       ipcMain.handle('myagent:about:check', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+-        return startUpdateCheck({ testInstall, env: process.env });
++        return startUpdateCheck({ appData: app.getPath('appData'), testInstall, env: process.env });
++      });
++      ipcMain.handle('myagent:about:restart', (event, choice) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return restartChoice(choice, { appData: app.getPath('appData'), testInstall, env: process.env });
++      });
++      ipcMain.handle('myagent:media:request', async (event, action, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof action !== 'string' || action.length > 40) {
++          return { ok: false, message: 'This media action is not available.' };
++        }
++        if (!phoneAccess) return { ok: false, off: true, message: SERVICE_OFF_MESSAGE };
++        const safePayload = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
++        const answer = await mediaRequest(
++          (method, apiPath, options) => phoneAccess.serviceCall(method, apiPath, options),
++          action,
++          safePayload,
++        );
++        if (answer.ok && action === 'key-connect') {
++          const url = answer.data && typeof answer.data === 'object' ? answer.data.url : null;
++          if (!isSafeConnectUrl(url)) return { ok: false, message: 'The service did not send a safe OpenRouter address.' };
++          await shell.openExternal(url);
++          return { ok: true, data: { opened: true } };
++        }
++        return answer;
++      });
++      ipcMain.handle('myagent:shared:get', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) return { ok: false, message: SERVICE_OFF_MESSAGE };
++        try {
++          const answer = await phoneAccess.serviceCall('GET', '/api/shared-settings', {});
++          return { ok: true, ...(answer.json || {}) };
++        } catch (error) {
++          return { ok: false, message: error && error.message ? error.message : SERVICE_OFF_MESSAGE };
++        }
++      });
++      ipcMain.handle('myagent:shared:save', async (event, patch) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) return { ok: false, message: SERVICE_OFF_MESSAGE };
++        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
++          return { ok: false, message: 'The setting is not valid.' };
++        }
++        try {
++          const current = await phoneAccess.serviceCall('GET', '/api/shared-settings', {});
++          const revision = current && current.json ? current.json.revision : 0;
++          const saved = await phoneAccess.serviceCall('PATCH', '/api/shared-settings', {
++            body: { revision, ...patch },
++          });
++          return { ok: true, ...(saved.json || {}) };
++        } catch (error) {
++          const message = error && error.message ? error.message : '';
++          if (/changed on another device/.test(message)) {
++            return { ok: false, stale: true, message: STALE_MESSAGE };
++          }
++          return { ok: false, message: message || SERVICE_OFF_MESSAGE };
++        }
+       });
+       ipcMain.handle('myagent:apps:list', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index f6c224f..270c2ce 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -148,6 +148,15 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   },
+   about: () => invoke('myagent:about'),
+   aboutCheck: () => invoke('myagent:about:check'),
++  aboutRestart: (choice) => invoke('myagent:about:restart', choice),
++  media: {
++    request: (action, payload) => invoke('myagent:media:request', action, payload),
++  },
++  shared: {
++    get: () => invoke('myagent:shared:get'),
++    save: (patch) => invoke('myagent:shared:save', patch),
++    onChanged: (listener) => subscribe('myagent:shared:changed', listener),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/web/components/media-model-settings.tsx b/src/web/components/media-model-settings.tsx
+new file mode 100644
+index 0000000..5365515
+--- /dev/null
++++ b/src/web/components/media-model-settings.tsx
+@@ -0,0 +1,447 @@
++// TASK-2P A: Pictures and Videos rows under Schedules and tasks in Settings, Models.
++// Same source as the phone: the media service at 127.0.0.1:4320 through narrow
++// myagent:media:* calls. No setting is stored on Windows; the key never comes to
++// this page. No buttons for making pictures or videos.
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import { SettingRow } from '../ui/setting-row';
++import { Button, Input, Notice } from '../ui/ui';
++import { myAgentMediaRequest } from '../lib/myagent-desktop';
++
++type MediaKind = 'picture' | 'video';
++
++type MediaModel = {
++  id: string;
++  name?: string;
++  maker?: string;
++  new?: boolean;
++  priceText?: string;
++  capabilities?: string[];
++};
++
++type MediaSettings = {
++  defaultPictureModel: string;
++  defaultVideoModel: string;
++  dailyLimitUsd: number;
++  monthlyLimitUsd: number;
++  spentToday?: number;
++  spentThisMonth?: number;
++};
++
++type MediaKeyStatus = {
++  set: boolean;
++  connect?: boolean;
++  checkedAt?: string | null;
++  limit?: number | null;
++  remaining?: number | null;
++};
++
++function modelFor(list: MediaModel[], id: string): MediaModel | null {
++  return list.find((entry) => entry.id === id) ?? null;
++}
++
++function capabilitiesOf(kind: MediaKind, model: MediaModel): string[] {
++  if (Array.isArray(model.capabilities) && model.capabilities.length) return model.capabilities;
++  return [];
++}
++
++function filterModels(list: MediaModel[], query: string): MediaModel[] {
++  const text = query.trim().toLowerCase();
++  if (!text) return list;
++  return list.filter((model) =>
++    `${model.name ?? ''} ${model.maker ?? ''} ${model.id} ${(model.capabilities ?? []).join(' ')}`
++      .toLowerCase()
++      .includes(text),
++  );
++}
++
++function priceLine(kind: MediaKind, model: MediaModel): string {
++  if (model.priceText) return model.priceText;
++  return kind === 'picture' ? 'Price shown on the card' : 'Price shown on the card';
++}
++
++export function MediaModelSettings() {
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [keyStatus, setKeyStatus] = useState<MediaKeyStatus | null>(null);
++  const [settings, setSettings] = useState<MediaSettings | null>(null);
++  const [pictures, setPictures] = useState<MediaModel[]>([]);
++  const [videos, setVideos] = useState<MediaModel[]>([]);
++  const [stale, setStale] = useState(false);
++  const [refresh, setRefresh] = useState<{ picture: boolean; video: boolean }>({
++    picture: false,
++    video: false,
++  });
++  const [picker, setPicker] = useState<MediaKind | null>(null);
++  const [query, setQuery] = useState('');
++  const [busyKey, setBusyKey] = useState(false);
++  const [keyDraft, setKeyDraft] = useState('');
++  const [keyMode, setKeyMode] = useState<'none' | 'replace'>('none');
++  const [dailyText, setDailyText] = useState('');
++  const [monthlyText, setMonthlyText] = useState('');
++  const [savingLimits, setSavingLimits] = useState(false);
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const apply = useCallback((next: MediaSettings) => {
++    setSettings(next);
++    setDailyText(String(next.dailyLimitUsd));
++    setMonthlyText(String(next.monthlyLimitUsd));
++  }, []);
++
++  const loadList = useCallback(async (kind: MediaKind, force = false) => {
++    setRefresh((current) => ({ ...current, [kind]: true }));
++    const answer = await myAgentMediaRequest('models', { kind, refresh: force });
++    if (!mounted.current) return;
++    setRefresh((current) => ({ ...current, [kind]: false }));
++    if (!answer.ok) {
++      setError(answer.message || 'My apps is not running on this PC. Start My Agent again.');
++      return;
++    }
++    const data = answer.data as { models?: MediaModel[]; stale?: boolean } | null;
++    const list = Array.isArray(data?.models) ? data.models : [];
++    if (kind === 'picture') setPictures(list);
++    else setVideos(list);
++    if (data?.stale) setStale(true);
++  }, []);
++
++  const load = useCallback(async () => {
++    setLoading(true);
++    setError('');
++    const [key, set, picture, video] = await Promise.all([
++      myAgentMediaRequest('key-status', {}),
++      myAgentMediaRequest('settings', {}),
++      myAgentMediaRequest('models', { kind: 'picture' }),
++      myAgentMediaRequest('models', { kind: 'video' }),
++    ]);
++    if (!mounted.current) return;
++    const firstBad = [key, set, picture, video].find((answer) => !answer.ok);
++    if (firstBad && !firstBad.ok) {
++      setError(firstBad.message || 'My apps is not running on this PC. Start My Agent again.');
++      setLoading(false);
++      return;
++    }
++    if (key.ok) setKeyStatus(key.data as MediaKeyStatus);
++    if (set.ok) apply(set.data as MediaSettings);
++    if (picture.ok) {
++      const data = picture.data as { models?: MediaModel[]; stale?: boolean } | null;
++      setPictures(Array.isArray(data?.models) ? data.models : []);
++      if (data?.stale) setStale(true);
++    }
++    if (video.ok) {
++      const data = video.data as { models?: MediaModel[]; stale?: boolean } | null;
++      setVideos(Array.isArray(data?.models) ? data.models : []);
++      if (data?.stale) setStale(true);
++    }
++    setLoading(false);
++  }, [apply]);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  async function choose(kind: MediaKind, id: string) {
++    const answer = await myAgentMediaRequest(
++      'patch-settings',
++      kind === 'picture' ? { defaultPictureModel: id } : { defaultVideoModel: id },
++    );
++    if (!mounted.current) return;
++    if (!answer.ok) {
++      setError(answer.message || 'The model could not be saved.');
++      return;
++    }
++    const data = answer.data as Partial<MediaSettings> | null;
++    if (data && typeof data.dailyLimitUsd === 'number') apply(data as MediaSettings);
++    setPicker(null);
++  }
++
++  async function refreshModels(kind: MediaKind) {
++    await loadList(kind, true);
++  }
++
++  async function connectKey() {
++    if (busyKey) return;
++    setBusyKey(true);
++    setError('');
++    const answer = await myAgentMediaRequest('key-connect', {});
++    if (!mounted.current) return;
++    setBusyKey(false);
++    if (!answer.ok) {
++      setError(answer.message || 'Could not open OpenRouter. Try again.');
++      return;
++    }
++    const status = await myAgentMediaRequest('key-status', {});
++    if (status.ok) setKeyStatus(status.data as MediaKeyStatus);
++  }
++
++  async function saveKey() {
++    const key = keyDraft.trim();
++    if (!key || busyKey) return;
++    setBusyKey(true);
++    setError('');
++    setKeyDraft('');
++    const answer = await myAgentMediaRequest('key-put', { key });
++    if (!mounted.current) return;
++    setBusyKey(false);
++    if (!answer.ok) {
++      setError(answer.message || 'The key could not be saved.');
++      return;
++    }
++    setKeyMode('none');
++    const status = await myAgentMediaRequest('key-status', {});
++    if (status.ok) setKeyStatus(status.data as MediaKeyStatus);
++  }
++
++  async function removeKey() {
++    if (busyKey) return;
++    setBusyKey(true);
++    setError('');
++    const answer = await myAgentMediaRequest('key-remove', {});
++    if (!mounted.current) return;
++    setBusyKey(false);
++    if (!answer.ok) {
++      setError(answer.message || 'The key could not be removed.');
++      return;
++    }
++    setKeyStatus({ set: false, connect: keyStatus?.connect });
++    setKeyMode('none');
++  }
++
++  async function saveLimits() {
++    if (!settings || savingLimits) return;
++    const daily = Number(dailyText.replace(',', '.'));
++    const monthly = Number(monthlyText.replace(',', '.'));
++    if (!Number.isFinite(daily) || daily < 0 || daily > 10000) {
++      setError('The daily limit must be a number from 0 to 10000.');
++      return;
++    }
++    if (!Number.isFinite(monthly) || monthly < 0 || monthly > 100000) {
++      setError('The monthly limit must be a number from 0 to 100000.');
++      return;
++    }
++    setSavingLimits(true);
++    setError('');
++    const answer = await myAgentMediaRequest('patch-settings', {
++      dailyLimitUsd: daily,
++      monthlyLimitUsd: monthly,
++    });
++    if (!mounted.current) return;
++    setSavingLimits(false);
++    if (!answer.ok) {
++      setError(answer.message || 'The limits could not be saved.');
++      return;
++    }
++    const data = answer.data as Partial<MediaSettings> | null;
++    if (data && typeof data.dailyLimitUsd === 'number') apply(data as MediaSettings);
++  }
++
++  const connected = Boolean(keyStatus?.set);
++  const kinds: MediaKind[] = ['picture', 'video'];
++  const listFor = (kind: MediaKind) => (kind === 'picture' ? pictures : videos);
++  const savedFor = (kind: MediaKind) =>
++    settings ? (kind === 'picture' ? settings.defaultPictureModel : settings.defaultVideoModel) : '';
++  const pickerList = picker ? filterModels(listFor(picker), query) : [];
++  const pickerSaved = picker ? savedFor(picker) : '';
++  const pickerModels = picker ? listFor(picker) : [];
++  const pickerMissing = Boolean(picker && pickerSaved && pickerModels.length > 0 && !modelFor(pickerModels, pickerSaved));
++
++  return (
++    <>
++      {error && <Notice>{error}</Notice>}
++      {kinds.map((kind) => {
++        const title = kind === 'picture' ? 'Pictures' : 'Videos';
++        const description =
++          kind === 'picture'
++            ? 'When My Agent makes or changes a picture'
++            : 'When My Agent makes a video';
++        const list = listFor(kind);
++        const saved = savedFor(kind);
++        const model = modelFor(list, saved);
++        return (
++          <SettingRow key={kind} label={title} description={description}>
++            <Button
++              variant="outline"
++              size="sm"
++              disabled={loading}
++              onClick={() => {
++                setQuery('');
++                setPicker(kind);
++              }}
++            >
++              {connected
++                ? model
++                  ? `${model.name ?? model.id} · ${priceLine(kind, model)}`
++                  : saved || (refresh[kind] ? 'Loading…' : 'Choose a model')
++                : 'Not connected'}
++            </Button>
++          </SettingRow>
++        );
++      })}
++      <SettingRow
++        label="OpenRouter key"
++        description={
++          connected
++            ? keyStatus?.checkedAt
++              ? `A key is saved. Last checked ${keyStatus.checkedAt.slice(0, 16).replace('T', ' ')}`
++              : 'A key is saved.'
++            : 'Pictures and videos need an OpenRouter key. The key is kept on this PC and is never sent to a page.'
++        }
++      >
++        {connected ? (
++          <>
++            <Button variant="outline" size="sm" disabled={busyKey} onClick={() => setKeyMode('replace')}>
++              Replace
++            </Button>
++            <Button variant="outline" size="sm" disabled={busyKey} onClick={() => void removeKey()}>
++              Remove
++            </Button>
++          </>
++        ) : keyStatus?.connect && keyMode === 'none' ? (
++          <Button variant="outline" size="sm" disabled={busyKey} onClick={() => void connectKey()}>
++            Connect OpenRouter
++          </Button>
++        ) : (
++          <Button variant="outline" size="sm" disabled={busyKey} onClick={() => setKeyMode('none')}>
++            Use a key instead
++          </Button>
++        )}
++      </SettingRow>
++      {(!connected || keyMode === 'replace') && (
++        <SettingRow
++          label={keyMode === 'replace' ? 'New OpenRouter key' : 'OpenRouter key'}
++          description="Paste your key. It is sent to the media service on this PC and is not kept in this window."
++        >
++          <Input
++            type="password"
++            aria-label="OpenRouter key"
++            autoComplete="off"
++            spellCheck={false}
++            style={{ width: 220 }}
++            value={keyDraft}
++            placeholder="Paste your key"
++            onChange={(event) => setKeyDraft(event.target.value)}
++          />
++          <Button
++            variant="outline"
++            size="sm"
++            disabled={busyKey || !keyDraft.trim()}
++            onClick={() => void saveKey()}
++          >
++            Save
++          </Button>
++          {keyMode === 'replace' && (
++            <Button variant="outline" size="sm" disabled={busyKey} onClick={() => { setKeyDraft(''); setKeyMode('none'); }}>
++              Cancel
++            </Button>
++          )}
++        </SettingRow>
++      )}
++      <SettingRow
++        label="Spending limit"
++        description="Pictures and videos stop when the daily or monthly limit is reached. My Agent asks before it starts work above the limit."
++      >
++        <Input
++          aria-label="Daily limit in USD"
++          inputMode="decimal"
++          style={{ width: 76 }}
++          value={dailyText}
++          onChange={(event) => setDailyText(event.target.value)}
++        />
++        <Input
++          aria-label="Monthly limit in USD"
++          inputMode="decimal"
++          style={{ width: 76 }}
++          value={monthlyText}
++          onChange={(event) => setMonthlyText(event.target.value)}
++        />
++        <Button variant="outline" size="sm" disabled={savingLimits} onClick={() => void saveLimits()}>
++          Save limits
++        </Button>
++      </SettingRow>
++      {settings && typeof settings.spentToday === 'number' && (
++        <SettingRow
++          label="Spent"
++          description={`Today ${settings.spentToday} USD · This month ${settings.spentThisMonth ?? 0} USD`}
++        />
++      )}
++      {picker && (
++        <div role="dialog" aria-label={picker === 'picture' ? 'Picture model' : 'Video model'} className="media-model-chooser">
++          <Input
++            aria-label="Search models"
++            placeholder="Search models"
++            style={{ width: 240 }}
++            value={query}
++            onChange={(event) => setQuery(event.target.value)}
++          />
++          <Button
++            variant="outline"
++            size="sm"
++            disabled={refresh[picker]}
++            onClick={() => void refreshModels(picker)}
++          >
++            {refresh[picker] ? 'Refreshing…' : 'Refresh'}
++          </Button>
++          <Button variant="outline" size="sm" onClick={() => setPicker(null)}>
++            Close
++          </Button>
++          {stale && (
++            <p>This model list is old. Refresh to see the newest models and prices.</p>
++          )}
++          {pickerMissing && (
++            <p>
++              The model you chose is no longer offered.
++              <Button
++                variant="outline"
++                size="sm"
++                onClick={() => {
++                  const preferred = picker === 'picture' ? 'meta/muse-image-2' : 'meta/muse-video-2';
++                  const fallback = modelFor(pickerModels, preferred) ?? pickerModels[0];
++                  if (fallback) void choose(picker, fallback.id);
++                }}
++              >
++                Use the default
++              </Button>
++            </p>
++          )}
++          <ul>
++            {pickerList.map((model) => {
++              const chosen = model.id === pickerSaved;
++              const canDo = capabilitiesOf(picker, model);
++              return (
++                <li key={model.id}>
++                  <button
++                    type="button"
++                    role="radio"
++                    aria-checked={chosen}
++                    onClick={() => void choose(picker, model.id)}
++                  >
++                    <strong>{model.name ?? model.id}</strong>
++                    {model.new && <span> New</span>}
++                    <span>{model.maker ? ` · ${model.maker}` : ''}</span>
++                    <span>{` · ${priceLine(picker, model)}`}</span>
++                    {canDo.length > 0 && <span>{` · ${canDo.join(' · ')}`}</span>}
++                    {!canDo.length && picker === 'video' && (
++                      <span> · Size and shape, quality, length, sound</span>
++                    )}
++                    {!canDo.length && picker === 'picture' && (
++                      <span> · Size and shape, quality</span>
++                    )}
++                    {chosen && <span> ✓</span>}
++                  </button>
++                </li>
++              );
++            })}
++          </ul>
++          {!pickerList.length && !refresh[picker] && <p>No model matches your search.</p>}
++        </div>
++      )}
++    </>
++  );
++}
++
++export default MediaModelSettings;
+diff --git a/src/web/components/models.tsx b/src/web/components/models.tsx
+index 69df19f..cc0aeda 100644
+--- a/src/web/components/models.tsx
++++ b/src/web/components/models.tsx
+@@ -1,4 +1,5 @@
+ import { useContext, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
++import { MediaModelSettings } from './media-model-settings';
+ import { Autocomplete } from '@base-ui/react/autocomplete';
+ import {
+   Brain,
+@@ -677,6 +678,7 @@ function ModelChoices() {
+           }
+         />
+       </SettingRow>
++      <MediaModelSettings />
+     </section>
+   );
+ }
+diff --git a/src/web/components/settings-preferences.tsx b/src/web/components/settings-preferences.tsx
+index 7ba428e..d1b3556 100644
+--- a/src/web/components/settings-preferences.tsx
++++ b/src/web/components/settings-preferences.tsx
+@@ -21,7 +21,12 @@ import {
+   setDesktopZoomFactor,
+ } from '../lib/desktop';
+ import { savePreferences } from '../lib/preferences';
+-import { myAgentAbout, myAgentCheckUpdate, type MyAgentAbout } from '../lib/myagent-desktop';
++import {
++  myAgentAbout,
++  myAgentCheckUpdate,
++  myAgentRestartChoice,
++  type MyAgentAbout,
++} from '../lib/myagent-desktop';
+ import { localeRegion } from '../../shared/date-locale';
+ import { legalLinks } from '../../shared/onboarding';
+ import { LicencesDialog } from './licences';
+@@ -210,36 +215,40 @@ export function GeneralPreferences({
+       live = false;
+     };
+   }, [desktop]);
+-  async function checkNow() {
++  async function updateNow() {
+     if (checking) return;
+     setChecking(true);
+     setCheckError('');
+     const before = about?.lastLook ?? '';
+     try {
+       const started = await myAgentCheckUpdate();
+-      if (!started.ok) {
++      if (!started.ok && !started.running) {
+         setCheckError(started.message || 'The update check could not be started.');
+         setChecking(false);
+         return;
+       }
+-      const until = Date.now() + 10 * 60 * 1000;
++      const until = Date.now() + 30 * 60 * 1000;
+       while (Date.now() < until) {
+-        await new Promise((resolve) => setTimeout(resolve, 2000));
++        await new Promise((resolve) => setTimeout(resolve, 1500));
+         if (!active.current) return;
+         const next = await myAgentAbout();
+-        if (next && next.lastLook && next.lastLook !== before) {
+-          setAbout(next);
++        if (!next) continue;
++        setAbout(next);
++        if (!next.updateRunning && next.lastLook && next.lastLook !== before) {
+           setChecking(false);
+           return;
+         }
+       }
+       setChecking(false);
+-      setCheckError('The update check is still running. Its result shows here after it ends.');
++      setCheckError('The update is still running. Its result shows here after it ends.');
+     } catch {
+       setChecking(false);
+       setCheckError('The update check could not be started.');
+     }
+   }
++  const progressLines = (about?.progress?.lines ?? []).map((line) => line.replace('...', '…'));
++  const updateQuestion = about?.progress?.question || '';
++  const updateFailed = /failed|did not|stays/i.test(about?.lastResult ?? '');
+   useSettingsDraft('general', { changes: [], busy, save: async () => !busy, discard: () => {} });
+   async function save(change: Partial<AccountPreferences>) {
+     if (controller.current) return;
+@@ -429,11 +438,20 @@ export function GeneralPreferences({
+           <>
+             <SettingRow label="My Agent version" description={about.myAgent || 'Unknown'} />
+             <SettingRow label="Nod version" description={about.nod || 'Unknown'} />
+-            <SettingRow label="n8n version" description={about.n8n || 'Not known yet'} />
++            <SettingRow
++              label="n8n version"
++              description={
++                about.n8n
++                  ? about.newestN8n && about.newestN8n !== about.n8n
++                    ? `${about.n8n}, newest ${about.newestN8n}`
++                    : about.n8n
++                  : 'Not known yet'
++              }
++            />
+             <SettingRow
+               label="Last update check"
+               description={
+-                checking
++                checking || about.updateRunning
+                   ? 'Checking…'
+                   : about.lastLook
+                     ? new Date(about.lastLook).toLocaleString()
+@@ -443,15 +461,47 @@ export function GeneralPreferences({
+               <Button
+                 variant="outline"
+                 size="sm"
+-                disabled={checking}
+-                onClick={() => void checkNow()}
++                disabled={checking || Boolean(about.updateRunning)}
++                onClick={() => void updateNow()}
+               >
+-                {checking ? 'Checking…' : 'Check now'}
++                Update now
+               </Button>
+             </SettingRow>
++            {(checking || about.updateRunning) && (
++              <SettingRow
++                label="Update"
++                description={progressLines.length ? progressLines.join(' · ') : 'Checking…'}
++              />
++            )}
++            {updateQuestion && (
++              <Notice>
++                {updateQuestion}
++                <Button
++                  variant="outline"
++                  size="sm"
++                  onClick={() => void myAgentRestartChoice('now').then((answer) => {
++                    if (!answer.ok && answer.message) setCheckError(answer.message);
++                  })}
++                >
++                  Now
++                </Button>
++                <Button
++                  variant="outline"
++                  size="sm"
++                  onClick={() => void myAgentRestartChoice('tonight').then((answer) => {
++                    if (!answer.ok && answer.message) setCheckError(answer.message);
++                  })}
++                >
++                  Tonight
++                </Button>
++              </Notice>
++            )}
+             {checkError && <Notice>{checkError}</Notice>}
+             {about.lastResult && (
+-              <SettingRow label="Last update result" description={about.lastResult} />
++              <SettingRow
++                label={updateFailed ? 'An update failed' : 'Last update result'}
++                description={about.lastResult}
++              />
+             )}
+           </>
+         )}
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 1758658..d51ade8 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -91,16 +91,53 @@ export type MyAgentDesktopBridge = {
+   };
+   about(): Promise<MyAgentAbout>;
+   aboutCheck(): Promise<MyAgentCheckUpdate>;
++  aboutRestart(choice: 'now' | 'tonight'): Promise<{ ok: boolean; choice?: string; message?: string }>;
++  media?: {
++    request(action: string, payload?: Record<string, unknown>): Promise<MyAgentMediaAnswer>;
++  };
++  shared?: {
++    get(): Promise<MyAgentSharedAnswer>;
++    save(patch: Record<string, unknown>): Promise<MyAgentSharedAnswer>;
++    onChanged(listener: (values: Record<string, unknown> & { revision?: number }) => void): () => void;
++  };
+ };
+ 
+-export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; message?: string };
++export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
++
++export type MyAgentProgress = {
++  at: string | null;
++  step: string;
++  line: string;
++  done: boolean;
++  question: string;
++  lines: string[];
++};
+ 
+ export type MyAgentAbout = {
+   myAgent: string;
+   nod: string;
+   n8n: string;
++  newestN8n?: string;
+   lastLook: string | null;
+   lastResult: string;
++  progress?: MyAgentProgress | null;
++  updateRunning?: boolean;
++};
++
++export type MyAgentMediaAnswer = {
++  ok: boolean;
++  data?: unknown;
++  message?: string;
++  off?: boolean;
++};
++
++export type MyAgentSharedAnswer = {
++  ok: boolean;
++  values?: Record<string, unknown>;
++  revision?: number;
++  message?: string;
++  queued?: boolean;
++  stale?: boolean;
+ };
+ 
+ export async function myAgentAbout(): Promise<MyAgentAbout | null> {
+@@ -131,6 +168,68 @@ export async function myAgentCheckUpdate(): Promise<MyAgentCheckUpdate> {
+   }
+ }
+ 
++export async function myAgentMediaRequest(
++  action: string,
++  payload: Record<string, unknown> = {},
++): Promise<MyAgentMediaAnswer> {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: { media?: { request?: (action: string, payload?: Record<string, unknown>) => Promise<MyAgentMediaAnswer> } };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.media?.request !== 'function')
++    return { ok: false, message: 'My apps is not running on this PC. Start My Agent again.' };
++  try {
++    const answer = await bridge.media.request(action, payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'My apps is not running on this PC. Start My Agent again.' };
++  } catch (cause) {
++    const message = cause instanceof Error ? cause.message : '';
++    return {
++      ok: false,
++      message: message || 'My apps is not running on this PC. Start My Agent again.',
++    };
++  }
++}
++
++export async function myAgentSharedSave(
++  patch: Record<string, unknown>,
++): Promise<MyAgentSharedAnswer> {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: { shared?: { save?: (patch: Record<string, unknown>) => Promise<MyAgentSharedAnswer> } };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.shared?.save !== 'function')
++    return { ok: false, message: 'My apps is not running on this PC. Start My Agent again.' };
++  try {
++    const answer = await bridge.shared.save(patch);
++    return answer && typeof answer === 'object' ? answer : { ok: false, message: 'The setting could not be saved.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The setting could not be saved.',
++    };
++  }
++}
++
++export async function myAgentRestartChoice(
++  choice: 'now' | 'tonight',
++): Promise<{ ok: boolean; choice?: string; message?: string }> {
++  const bridge = (
++    window as unknown as {
++      myAgentDesktop?: { aboutRestart?: (choice: 'now' | 'tonight') => Promise<{ ok: boolean; choice?: string; message?: string }> };
++    }
++  ).myAgentDesktop;
++  if (typeof bridge?.aboutRestart !== 'function') return { ok: false, message: 'This window cannot answer the update question.' };
++  try {
++    return await bridge.aboutRestart(choice);
++  } catch {
++    return { ok: false, message: 'The update could not be answered.' };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')

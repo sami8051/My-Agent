@@ -934,11 +934,14 @@ test('a version 3 data file with apps, items and reminders moves to version 4 wi
       await migrated.stop();
     }
     const check = new DatabaseSync(path.join(dir, 'my-apps.db'));
-    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
-    for (const table of ['media_jobs', 'media_files', 'media_uploads', 'media_settings', 'media_key_meta']) {
-      assert.ok(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table), table);
+    try {
+      assert.equal(check.prepare('PRAGMA user_version').get().user_version, 5);
+      for (const table of ['media_jobs', 'media_files', 'media_uploads', 'media_settings', 'media_key_meta', 'shared_settings']) {
+        assert.ok(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table), table);
+      }
+    } finally {
+      check.close();
     }
-    check.close();
   } finally {
     await first.stop();
     rmSync(dir, { recursive: true, force: true });
