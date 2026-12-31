@@ -1,0 +1,601 @@
+# Why: identity
+diff --git a/desktop/main/app-links.mjs b/desktop/main/app-links.mjs
+index bebd5c3..6de1de1 100644
+--- a/desktop/main/app-links.mjs
++++ b/desktop/main/app-links.mjs
+@@ -2,8 +2,8 @@ const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+ 
+ export function appOpenPath(value, pages) {
+   if (typeof value !== 'string') return null;
+-  const path = value.slice('nod://open'.length);
+-  return value === `nod://open${path}` &&
++  const path = value.slice('myagent://open'.length);
++  return value === `myagent://open${path}` &&
+     (Object.hasOwn(pages, path) || new RegExp(`^/prepared/${uuid}$`, 'i').test(path))
+     ? path
+     : null;
+@@ -11,7 +11,7 @@ export function appOpenPath(value, pages) {
+ 
+ export function appWindowPath(pathname, pages) {
+   return (
+-    appOpenPath(`nod://open${pathname}`, pages) !== null ||
++    appOpenPath(`myagent://open${pathname}`, pages) !== null ||
+     [
+       '/onboarding',
+       '/you',
+diff --git a/desktop/main/login-item.mjs b/desktop/main/login-item.mjs
+index 3068283..ebb33e8 100644
+--- a/desktop/main/login-item.mjs
++++ b/desktop/main/login-item.mjs
+@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
+ import { dirname, join } from 'node:path';
+ 
+ const backgroundSwitch = '--background';
++const loginEntryName = 'MyAgent';
+ const flatpak = () => process.env.FLATPAK_ID === 'io.n8n.Nod';
+ const autostartEntry = (background = true) =>
+   `[Desktop Entry]\nType=Application\nName=My Agent\nExec=${flatpak() ? 'flatpak run io.n8n.Nod' : 'nod'}${background ? ` ${backgroundSwitch}` : ''}\n${flatpak() ? 'X-Flatpak=io.n8n.Nod\n' : ''}`;
+@@ -17,7 +18,9 @@ const autostartPath = () =>
+ 
+ export function opensAtLogin() {
+   if (process.platform !== 'linux') {
+-    const login = app.getLoginItemSettings();
++    const login = app.getLoginItemSettings(
++      process.platform === 'win32' ? { name: loginEntryName } : undefined,
++    );
+     return process.platform === 'win32' ? login.executableWillLaunchAtLogin : login.openAtLogin;
+   }
+   try {
+@@ -31,7 +34,11 @@ export function opensAtLogin() {
+ 
+ export function setOpenAtLogin(open) {
+   if (process.platform === 'win32')
+-    return app.setLoginItemSettings({ openAtLogin: open, args: [backgroundSwitch] });
++    return app.setLoginItemSettings({
++      openAtLogin: open,
++      args: [backgroundSwitch],
++      name: loginEntryName,
++    });
+   if (process.platform !== 'linux') return app.setLoginItemSettings({ openAtLogin: open });
+   if (!open) return rmSync(autostartPath(), { force: true });
+   if (!flatpak() && process.env.NOD_PACKAGE !== 'rpm')
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 6efd58d..e65a060 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -139,16 +139,17 @@ const testInstall =
+   app.isPackaged &&
+   JSON.parse(await readFile(join(desktopRoot, 'package.json'), 'utf8')).nodBuild?.testProfile ===
+     true;
+-const appName = testInstall ? 'nod Setup Test' : 'My Agent';
+-app.setName(process.platform === 'darwin' && app.isPackaged && !testInstall ? 'nod' : appName);
+-if (process.platform === 'win32') app.setAppUserModelId(process.execPath);
++const appName = testInstall ? 'My Agent Setup Test' : 'My Agent';
++app.setName(appName);
++if (process.platform === 'win32') app.setAppUserModelId('app.myagent.desktop');
+ const developmentDataRoot =
+   !app.isPackaged || testInstall ? process.env.NOD_DESKTOP_USER_DATA : undefined;
+ if (developmentDataRoot && !isAbsolute(developmentDataRoot))
+   throw new Error('The development profile path must be absolute.');
+ app.setPath(
+   'userData',
+-  developmentDataRoot || join(app.getPath('appData'), testInstall ? 'nod Setup Test' : 'nod'),
++  developmentDataRoot ||
++    join(app.getPath('appData'), testInstall ? 'My Agent Setup Test' : 'MyAgent'),
+ );
+ const profileRoot = join(app.getPath('userData'), 'profiles', 'local');
+ const agentDesktop = app.isPackaged
+@@ -239,7 +240,11 @@ const freshLocalProfile = await stat(profileRoot).then(
+ );
+ const resumePath = join(profileRoot, 'update-resume.json');
+ const resumeRead = readFile(resumePath, 'utf8').catch(() => undefined);
+-const windowsUpdates = join(process.env.LOCALAPPDATA || app.getPath('temp'), 'nod', 'updates');
++const windowsUpdates = join(
++  process.env.LOCALAPPDATA || app.getPath('temp'),
++  'MyAgent',
++  'updates',
++);
+ const settings = createSettingsStore(
+   join(profileRoot, 'settings.json'),
+   process.platform === 'darwin' && app.isPackaged && !testInstall
+@@ -4131,7 +4136,7 @@ else {
+         return new Response(request.method === 'HEAD' ? null : response.body, { headers });
+       });
+       appLinksReady = true;
+-      if (app.isPackaged && !testInstall) app.setAsDefaultProtocolClient('nod');
++      if (app.isPackaged && !testInstall) app.setAsDefaultProtocolClient('myagent');
+       if (
+         app.isPackaged &&
+         !testInstall &&
+diff --git a/desktop/package.json b/desktop/package.json
+index d34f1a5..36dc223 100644
+--- a/desktop/package.json
++++ b/desktop/package.json
+@@ -1,12 +1,12 @@
+ {
+-  "name": "nod-desktop",
+-  "productName": "Nod",
++  "name": "my-agent-desktop",
++  "productName": "My Agent",
+   "version": "0.11.4",
+   "license": "Apache-2.0",
+   "private": true,
+   "type": "module",
+   "main": "main/main.mjs",
+-  "description": "Nod, the open source personal agent from n8n",
++  "description": "My Agent for Windows",
+   "scripts": {
+     "postinstall": "node scripts/patch-osx-sign.mjs",
+     "start": "node scripts/postgres-binaries.mjs && electron .",
+diff --git a/desktop/runtime/windows.mjs b/desktop/runtime/windows.mjs
+index 47dc34d..d21c2be 100644
+--- a/desktop/runtime/windows.mjs
++++ b/desktop/runtime/windows.mjs
+@@ -24,7 +24,7 @@ import { startupWslCode } from '../../src/shared/startup-feedback-facts.mjs';
+ 
+ const holders = new Map();
+ const distributionName = (root) =>
+-  `nod-${createHash('sha256').update(resolve(root).toLowerCase()).digest('hex').slice(0, 12)}`;
++  `myag-${createHash('sha256').update(resolve(root).toLowerCase()).digest('hex').slice(0, 12)}`;
+ const generatedComputerPath = (path, distribution) =>
+   typeof path === 'string' &&
+   isAbsolute(path) &&
+@@ -277,8 +277,8 @@ export async function stageWindowsUpdate(
+ ) {
+   if (
+     !/^\d+\.\d+\.\d+$/.test(candidate?.version) ||
+-    candidate.installer?.file !== 'nod-Setup-x64.exe' ||
+-    candidate.runtime?.file !== 'nod-Runtime-win32-x64.tar.gz' ||
++    candidate.installer?.file !== 'My-Agent-Setup.exe' ||
++    candidate.runtime?.file !== 'My-Agent-Runtime-win32-x64.tar.gz' ||
+     [candidate.installer, candidate.runtime].some(
+       (file) =>
+         !Number.isSafeInteger(file.bytes) ||
+@@ -498,7 +498,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+       if (!present) {
+         if (!options.resolveDownloadUrl)
+           throw new Error(
+-            'Put nod-Runtime-win32-x64.tar.gz next to nod-Setup-x64.exe, then run the installer again.',
++            'Put My-Agent-Runtime-win32-x64.tar.gz next to My-Agent-Setup.exe, then run the installer again.',
+           );
+         const message = 'Downloading your private computer…';
+         progress.step = 'download';
+diff --git a/desktop/scripts/build-windows.mjs b/desktop/scripts/build-windows.mjs
+index 5ccf293..375e06d 100644
+--- a/desktop/scripts/build-windows.mjs
++++ b/desktop/scripts/build-windows.mjs
+@@ -82,18 +82,47 @@ for (const path of ['main', 'preload'])
+ await buildDesktopUI(join(source, 'ui'));
+ const runtime = join(engine, 'windows-runtime');
+ await mkdir(join(runtime, 'bin'), { recursive: true });
+-await run(
+-  'go',
+-  [
+-    'build',
+-    '-trimpath',
+-    '-ldflags=-s -w -H=windowsgui',
+-    '-o',
+-    join(runtime, 'bin/docker.exe'),
+-    join(root, 'desktop/runtime/wsl-docker_windows.go'),
+-  ],
+-  { env: { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0' }, timeout: 300_000 },
+-);
++const goImage = process.env.MYAGENT_GO_IMAGE;
++if (goImage)
++  await run(
++    'docker',
++    [
++      'run',
++      '--rm',
++      '-v',
++      `${root}:/work`,
++      '-w',
++      '/work',
++      '-e',
++      'CGO_ENABLED=0',
++      '-e',
++      'GOOS=windows',
++      '-e',
++      'GOARCH=amd64',
++      goImage,
++      'go',
++      'build',
++      '-trimpath',
++      '-ldflags=-s -w -H=windowsgui',
++      '-o',
++      '/work/dist/windows-staging/engine/windows-runtime/bin/docker.exe',
++      'desktop/runtime/wsl-docker_windows.go',
++    ],
++    { timeout: 900_000 },
++  );
++else
++  await run(
++    'go',
++    [
++      'build',
++      '-trimpath',
++      '-ldflags=-s -w -H=windowsgui',
++      '-o',
++      join(runtime, 'bin/docker.exe'),
++      join(root, 'desktop/runtime/wsl-docker_windows.go'),
++    ],
++    { env: { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0' }, timeout: 300_000 },
++  );
+ console.log('Windows transport built.');
+ configuration.version = process.env.NOD_DESKTOP_VERSION || configuration.version;
+ if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(configuration.version))
+@@ -101,7 +130,12 @@ if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(configuration.version))
+ manifest.releaseTag = `nod-v${configuration.version}`;
+ const electronVersion = configuration.devDependencies.electron;
+ configuration.nodBuild = {
+-  source: await run('git', ['-C', root, 'rev-parse', 'HEAD'], { output: 'stdout' }),
++  source:
++    process.env.MYAGENT_SOURCE_REVISION ||
++    (await run('git', ['-C', root, 'rev-parse', 'HEAD'], { output: 'stdout' }).catch(() => '')),
++  ...(process.env.MYAGENT_SOURCE_REVISION
++    ? {}
++    : {}),
+   builtAt: new Date().toISOString(),
+   platform: 'win32-x64',
+   ...(updateSourceUrl ? { updateSourceUrl } : {}),
+@@ -114,13 +148,13 @@ const [application] = await packager({
+   dir: source,
+   out: output,
+   name: configuration.productName,
+-  executableName: 'nod',
++  executableName: 'My Agent',
+   appVersion: configuration.version,
+   electronVersion,
+   download: { checksums: electronChecksums },
+   platform: 'win32',
+   arch: 'x64',
+-  win32metadata: { CompanyName: 'n8n GmbH', ProductName: 'Nod', FileDescription: 'Nod' },
++  win32metadata: { CompanyName: 'My Agent', ProductName: 'My Agent', FileDescription: 'My Agent' },
+   icon: join(root, 'desktop/assets/nod.ico'),
+   asar: false,
+   prune: false,
+@@ -129,7 +163,7 @@ const [application] = await packager({
+ console.log('Windows application packaged.');
+ await rename(engine, join(application, 'resources/engine'));
+ await cp(visualRuntime, application, { recursive: true });
+-await hardenElectron(join(application, 'nod.exe'));
++await hardenElectron(join(application, 'My Agent.exe'));
+ await copyAgentDesktop(application, 'win32', 'x64');
+ if (signed) await signWindowsFiles(await windowsCodeFiles(application));
+ const installedRuntime = join(application, 'resources/engine/windows-runtime');
+@@ -138,34 +172,63 @@ manifest.transport = {
+   sha256: await assetHash(join(installedRuntime, 'bin/docker.exe')),
+ };
+ await writeFile(join(installedRuntime, 'manifest.json'), JSON.stringify(manifest, null, 2));
+-await cp(join(assets, 'guest.tar.gz'), join(output, 'nod-Runtime-win32-x64.tar.gz'));
+-const installer = join(output, 'nod-Setup-x64.exe');
++await cp(join(assets, 'guest.tar.gz'), join(output, 'My-Agent-Runtime-win32-x64.tar.gz'));
++const installer = join(output, 'My-Agent-Setup.exe');
++const nsisImage = process.env.MYAGENT_NSIS_IMAGE;
+ const nsis =
+   process.env.NOD_NSIS ||
+   join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'NSIS/makensis.exe');
+ console.log('Building the Windows installer.');
+-await run(
+-  nsis,
+-  [
+-    `/DAPP_DIR=${application}`,
+-    `/DOUTPUT=${installer}`,
+-    `/DVERSION=${configuration.version}`,
+-    `/DICON=${join(root, 'desktop/assets/nod.ico')}`,
+-    `/DPOSTGRES_FILES=${postgresFiles}`,
+-    ...(signed
+-      ? [
+-          `/DNODE=${process.execPath}`,
+-          `/DSIGNER=${join(root, 'desktop/scripts/windows-signing.mjs')}`,
+-        ]
+-      : []),
+-    join(root, 'desktop/scripts/windows-installer.nsi'),
+-  ],
+-  { timeout: 1_200_000 },
+-);
++const nsisDefinitions = (paths) => [
++  `/DAPP_DIR=${paths.application}`,
++  `/DOUTPUT=${paths.installer}`,
++  `/DVERSION=${configuration.version}`,
++  `/DICON=${paths.icon}`,
++  `/DPOSTGRES_FILES=${paths.postgresFiles}`,
++  ...(signed
++    ? [`/DNODE=${process.execPath}`, `/DSIGNER=${join(root, 'desktop/scripts/windows-signing.mjs')}`]
++    : []),
++];
++if (nsisImage)
++  await run(
++    'docker',
++    [
++      'run',
++      '--rm',
++      '-v',
++      `${root}:/work`,
++      '-w',
++      '/work',
++      nsisImage,
++      'makensis',
++      ...nsisDefinitions({
++        application: '/work/dist/windows/My Agent-win32-x64',
++        installer: '/work/dist/windows/My-Agent-Setup.exe',
++        icon: '/work/desktop/assets/nod.ico',
++        postgresFiles: '/work/dist/windows-staging/postgres-files.nsh',
++      }),
++      '/work/desktop/scripts/windows-installer.nsi',
++    ],
++    { timeout: 1_200_000 },
++  );
++else
++  await run(
++    nsis,
++    [
++      ...nsisDefinitions({
++        application,
++        installer,
++        icon: join(root, 'desktop/assets/nod.ico'),
++        postgresFiles,
++      }),
++      join(root, 'desktop/scripts/windows-installer.nsi'),
++    ],
++    { timeout: 1_200_000 },
++  );
+ if (signed) await signWindowsFiles([installer]);
+ await writeFile(
+   join(output, 'SHA256SUMS'),
+-  `${await assetHash(installer)}  nod-Setup-x64.exe\n${await assetHash(join(output, 'nod-Runtime-win32-x64.tar.gz'))}  nod-Runtime-win32-x64.tar.gz\n`,
++  `${await assetHash(installer)}  My-Agent-Setup.exe\n${await assetHash(join(output, 'My-Agent-Runtime-win32-x64.tar.gz'))}  My-Agent-Runtime-win32-x64.tar.gz\n`,
+ );
+ console.log(`Windows installer ready: ${installer}`);
+ 
+@@ -183,7 +246,7 @@ else {
+       releaseHighlights = releaseManifest.highlights.trim();
+   } catch {}
+ }
+-const guest = join(output, 'nod-Runtime-win32-x64.tar.gz');
++const guest = join(output, 'My-Agent-Runtime-win32-x64.tar.gz');
+ await writeFile(
+   join(output, 'release-win32-x64.json'),
+   JSON.stringify(
+@@ -195,12 +258,12 @@ await writeFile(
+       ...(updateSourceUrl ? { updateSourceUrl } : {}),
+       signing: { mode: signed ? 'artifact-signing' : 'unsigned' },
+       installer: {
+-        file: 'nod-Setup-x64.exe',
++        file: 'My-Agent-Setup.exe',
+         bytes: (await stat(installer)).size,
+         sha256: await assetHash(installer),
+       },
+       runtime: {
+-        file: 'nod-Runtime-win32-x64.tar.gz',
++        file: 'My-Agent-Runtime-win32-x64.tar.gz',
+         bytes: (await stat(guest)).size,
+         sha256: await assetHash(guest),
+       },
+diff --git a/desktop/scripts/windows-installer.nsi b/desktop/scripts/windows-installer.nsi
+index e1c5b2e..9d443c4 100644
+--- a/desktop/scripts/windows-installer.nsi
++++ b/desktop/scripts/windows-installer.nsi
+@@ -2,10 +2,10 @@ Unicode true
+ !include "MUI2.nsh"
+ !include "x64.nsh"
+ !include "FileFunc.nsh"
+-Name "Nod"
++Name "My Agent"
+ OutFile "${OUTPUT}"
+-InstallDir "$LOCALAPPDATA\Programs\nod"
+-InstallDirRegKey HKCU "Software\nod" "InstallDir"
++InstallDir "$LOCALAPPDATA\Programs\MyAgent"
++InstallDirRegKey HKCU "Software\MyAgent" "InstallDir"
+ RequestExecutionLevel user
+ SetCompressor /SOLID zlib
+ !ifdef SIGNER
+@@ -25,13 +25,13 @@ AutoCloseWindow true
+ 
+ Function .onInit
+   ${IfNot} ${IsNativeAMD64}
+-    MessageBox MB_ICONSTOP "Sorry, Nod requires Windows 11 on an Intel or AMD x64 computer. Windows on Arm is not supported." /SD IDOK
++    MessageBox MB_ICONSTOP "Sorry, My Agent requires Windows 11 on an Intel or AMD x64 computer. Windows on Arm is not supported." /SD IDOK
+     SetErrorLevel 1
+     Abort
+   ${EndIf}
+   ReadRegStr $0 HKLM "Software\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
+   ${If} $0 < 22000
+-    MessageBox MB_ICONSTOP "Sorry, Nod requires Windows 11 or later." /SD IDOK
++    MessageBox MB_ICONSTOP "Sorry, My Agent requires Windows 11 or later." /SD IDOK
+     SetErrorLevel 1
+     Abort
+   ${EndIf}
+@@ -43,17 +43,17 @@ Function .onInstSuccess
+       SetErrorLevel 3010
+       Goto installed
+     restart_question:
+-    MessageBox MB_YESNO|MB_ICONQUESTION "Nod is installed. Restart your PC now to finish installing WSL?$\r$\n$\r$\nNod's browser and workspace start after the restart. Until then, you can already chat with Nod." IDNO launch
+-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "Nod" '"$INSTDIR\nod.exe"'
++    MessageBox MB_YESNO|MB_ICONQUESTION "My Agent is installed. Restart your PC now to finish installing WSL?$\r$\n$\r$\nMy Agent's browser and workspace start after the restart. Until then, you can already chat with My Agent." IDNO launch
++    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "MyAgent" '"$INSTDIR\My Agent.exe"'
+     Reboot
+   launch:
+   IfSilent installed
+-  Exec '"$INSTDIR\nod.exe"'
++  Exec '"$INSTDIR\My Agent.exe"'
+   installed:
+ FunctionEnd
+ 
+ Function .onRebootFailed
+-  Exec '"$INSTDIR\nod.exe"'
++  Exec '"$INSTDIR\My Agent.exe"'
+ FunctionEnd
+ 
+ Function InstallWsl
+@@ -67,14 +67,14 @@ Function InstallWsl
+   Pop $0
+   StrCmp $0 "error" wsl_done
+   StrCmp $0 "0" wsl_done
+-  MessageBox MB_YESNO|MB_ICONQUESTION "Nod runs its private browser and workspace in Windows Subsystem for Linux (WSL), which isn't on this PC yet.$\r$\n$\r$\nInstall it now? Windows asks for administrator approval, and you restart your PC afterwards." /SD IDYES IDNO wsl_done
++  MessageBox MB_YESNO|MB_ICONQUESTION "My Agent runs its private browser and workspace in Windows Subsystem for Linux (WSL), which isn't on this PC yet.$\r$\n$\r$\nInstall it now? Windows asks for administrator approval, and you restart your PC afterwards." /SD IDYES IDNO wsl_done
+   DetailPrint "Installing Windows Subsystem for Linux..."
+   nsExec::Exec `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference='Stop'; try { $$p=Start-Process -FilePath (Join-Path $$env:SYSTEMROOT 'System32\wsl.exe') -ArgumentList '--install','--no-distribution','--web-download' -Verb RunAs -Wait -PassThru } catch { exit 1223 }; exit $$p.ExitCode"`
+   Pop $0
+   StrCmp $0 "0" 0 wsl_done
+   SetRebootFlag true
+-  CreateDirectory "$APPDATA\nod"
+-  FileOpen $1 "$APPDATA\nod\wsl-installer.json" w
++  CreateDirectory "$APPDATA\MyAgent"
++  FileOpen $1 "$APPDATA\MyAgent\wsl-installer.json" w
+   FileWrite $1 '{"trigger":"installer"}'
+   FileClose $1
+   wsl_done:
+@@ -82,14 +82,14 @@ Function InstallWsl
+ FunctionEnd
+ 
+ Function CheckInstallDirectory
+-  IfFileExists "$INSTDIR\.nod-installation" directory_ready
++  IfFileExists "$INSTDIR\.myagent-installation" directory_ready
+   FindFirst $0 $1 "$INSTDIR\*"
+   directory_next:
+     StrCmp $1 "" directory_empty
+     StrCmp $1 "." directory_continue
+     StrCmp $1 ".." directory_continue
+     FindClose $0
+-    MessageBox MB_ICONSTOP "Choose an empty folder for Nod. The selected folder contains other files." /SD IDOK
++    MessageBox MB_ICONSTOP "Choose an empty folder for My Agent. The selected folder contains other files." /SD IDOK
+     SetErrorLevel 1
+     Abort
+   directory_continue:
+@@ -104,29 +104,29 @@ FunctionEnd
+ 
+ !macro CLOSE_NOD UN
+ Function ${UN}CloseNod
+-  IfFileExists "$INSTDIR\nod.exe" 0 nod_closed
++  IfFileExists "$INSTDIR\My Agent.exe" 0 nod_closed
+   StrCpy $1 0
+   nod_check:
+     ClearErrors
+-    FileOpen $0 "$INSTDIR\nod.exe" a
++    FileOpen $0 "$INSTDIR\My Agent.exe" a
+     IfErrors nod_running
+     FileClose $0
+     Goto nod_closed
+   nod_running:
+     IntCmp $1 0 0 nod_wait nod_wait
+-    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "Nod is still running. Select OK to quit Nod and continue." /SD IDOK IDOK nod_quit
++    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "My Agent is still running. Select OK to quit My Agent and continue." /SD IDOK IDOK nod_quit
+     SetErrorLevel 1
+     Abort
+   nod_quit:
+-    DetailPrint "Waiting for Nod to quit..."
+-    Exec '"$INSTDIR\nod.exe" --quit'
++    DetailPrint "Waiting for My Agent to quit..."
++    Exec '"$INSTDIR\My Agent.exe" --quit'
+   nod_wait:
+     IntOp $1 $1 + 1
+     IntCmp $1 240 nod_stuck 0 nod_stuck
+     Sleep 500
+     Goto nod_check
+   nod_stuck:
+-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Nod is still running. Select its icon at the right of the taskbar, choose Quit Nod, then select Retry." /SD IDCANCEL IDRETRY nod_retry
++    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "My Agent is still running. Select its icon at the right of the taskbar, choose Quit My Agent, then select Retry." /SD IDCANCEL IDRETRY nod_retry
+     SetErrorLevel 1
+     Abort
+   nod_retry:
+@@ -142,25 +142,25 @@ FunctionEnd
+ !insertmacro CLOSE_NOD ""
+ !insertmacro CLOSE_NOD "un."
+ 
+-Section "nod"
++Section "My Agent"
+   Call CheckInstallDirectory
+   Call CloseNod
+   SetShellVarContext current
+   SetOutPath "$INSTDIR"
+-  FileOpen $0 "$INSTDIR\.nod-installation" w
+-  FileWrite $0 "nod-win32-x64"
++  FileOpen $0 "$INSTDIR\.myagent-installation" w
++  FileWrite $0 "myagent-win32-x64"
+   FileClose $0
+   IfErrors 0 directory_marked
+     SetErrorLevel 1
+     Abort
+   directory_marked:
+-  WriteUninstaller "$INSTDIR\Uninstall.exe"
++  WriteUninstaller "$INSTDIR\My Agent Uninstall.exe"
+   RMDir /r "$INSTDIR\previous-resources"
+   IfFileExists "$INSTDIR\resources\*.*" 0 resources_moved
+     ClearErrors
+     Rename "$INSTDIR\resources" "$INSTDIR\previous-resources"
+     IfErrors 0 resources_moved
+-      MessageBox MB_ICONSTOP "Nod could not replace the files of its previous version. Close any program that has files open in the Nod folder, then run this installer again." /SD IDOK
++      MessageBox MB_ICONSTOP "My Agent could not replace the files of its previous version. Close any program that has files open in the My Agent folder, then run this installer again." /SD IDOK
+       SetErrorLevel 1
+       Abort
+   resources_moved:
+@@ -177,7 +177,7 @@ Section "nod"
+       RMDir /r "$INSTDIR\resources"
+       Rename "$INSTDIR\previous-resources" "$INSTDIR\resources"
+     install_abort:
+-    MessageBox MB_ICONSTOP "Nod could not finish extracting its files. Check free disk space and close any program using the Nod folder, then run this installer again." /SD IDOK
++    MessageBox MB_ICONSTOP "My Agent could not finish extracting its files. Check free disk space and close any program using the My Agent folder, then run this installer again." /SD IDOK
+     SetErrorLevel 1
+     Abort
+   install_verified:
+@@ -185,38 +185,38 @@ Section "nod"
+   Rename "$INSTDIR\previous-resources\engine\windows-runtime\guest.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
+   ClearErrors
+   RMDir /r "$INSTDIR\previous-resources"
+-  IfFileExists "$EXEDIR\nod-Runtime-win32-x64.tar.gz" 0 runtime_copied
++  IfFileExists "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" 0 runtime_copied
+     ClearErrors
+-    CopyFiles /SILENT "$EXEDIR\nod-Runtime-win32-x64.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
++    CopyFiles /SILENT "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
+     IfErrors 0 runtime_copied
+-      MessageBox MB_ICONSTOP "Nod could not copy its runtime. Check free disk space, then run this installer again." /SD IDOK
++      MessageBox MB_ICONSTOP "My Agent could not copy its runtime. Check free disk space, then run this installer again." /SD IDOK
+       SetErrorLevel 1
+       Abort
+   runtime_copied:
+-  CreateDirectory "$SMPROGRAMS\Nod"
+-  CreateShortcut "$SMPROGRAMS\Nod\Nod.lnk" "$INSTDIR\nod.exe"
+-  CreateShortcut "$SMPROGRAMS\Nod\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+-  CreateShortcut "$DESKTOP\Nod.lnk" "$INSTDIR\nod.exe"
+-  WriteRegStr HKCU "Software\nod" "InstallDir" "$INSTDIR"
+-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "DisplayName" "Nod"
+-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "DisplayVersion" "${VERSION}"
+-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "Publisher" "n8n GmbH"
+-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "NoModify" 1
+-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "NoRepair" 1
++  CreateDirectory "$SMPROGRAMS\My Agent"
++  CreateShortcut "$SMPROGRAMS\My Agent\My Agent.lnk" "$INSTDIR\My Agent.exe"
++  CreateShortcut "$SMPROGRAMS\My Agent\Uninstall My Agent.lnk" "$INSTDIR\My Agent Uninstall.exe"
++  CreateShortcut "$DESKTOP\My Agent.lnk" "$INSTDIR\My Agent.exe"
++  WriteRegStr HKCU "Software\MyAgent" "InstallDir" "$INSTDIR"
++  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "DisplayName" "My Agent"
++  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "DisplayVersion" "${VERSION}"
++  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "Publisher" "My Agent"
++  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "UninstallString" '"$INSTDIR\My Agent Uninstall.exe"'
++  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "NoModify" 1
++  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "NoRepair" 1
+   Call InstallWsl
+ SectionEnd
+ 
+ Section "Uninstall"
+   Call un.CloseNod
+   SetShellVarContext current
+-  Delete "$DESKTOP\Nod.lnk"
+-  Delete "$SMPROGRAMS\Nod\Nod.lnk"
+-  Delete "$SMPROGRAMS\Nod\Uninstall.lnk"
+-  RMDir "$SMPROGRAMS\Nod"
+-  IfFileExists "$INSTDIR\.nod-installation" 0 files_removed
++  Delete "$DESKTOP\My Agent.lnk"
++  Delete "$SMPROGRAMS\My Agent\My Agent.lnk"
++  Delete "$SMPROGRAMS\My Agent\Uninstall My Agent.lnk"
++  RMDir "$SMPROGRAMS\My Agent"
++  IfFileExists "$INSTDIR\.myagent-installation" 0 files_removed
+     RMDir /r "$INSTDIR"
+   files_removed:
+-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod"
+-  DeleteRegKey HKCU "Software\nod"
++  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent"
++  DeleteRegKey HKCU "Software\MyAgent"
+ SectionEnd

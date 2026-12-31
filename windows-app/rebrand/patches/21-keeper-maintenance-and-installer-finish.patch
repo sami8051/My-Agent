@@ -1,0 +1,112 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 57b3bc7..0f8ca50 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -4618,26 +4618,51 @@ const keeperMaintenance = process.argv.includes('--register-keeper')
+     ? 'unregister'
+     : null;
+ if (keeperMaintenance) {
+-  await app.whenReady();
+-  const userData = app.getPath('userData');
+-  const register = keeperMaintenance === 'register';
+-  const savedSettings = register
+-    ? await settings.get().catch(() => ({ launchAtLogin: true }))
+-    : { launchAtLogin: false };
+-  try {
+-    await applyKeeperSetup({
+-      enabled: register && savedSettings.launchAtLogin !== false,
+-      exePath: process.execPath,
+-      userId: keeperUserId(),
+-      userData,
+-      login: (open) => setOpenAtLogin(open),
+-      testProfile: testInstall,
++  // Electron holds back "ready" until this module finishes. A top-level await
++  // of app.whenReady() here would wait for ever, so the maintenance work runs
++  // in a callback. If it has not finished after 30 seconds, the process ends
++  // with code 1 so the installer is not kept waiting.
++  const maintenanceTimeout = setTimeout(() => process.exit(1), 30_000);
++  const finishMaintenance = (code) => {
++    clearTimeout(maintenanceTimeout);
++    app.exit(code);
++  };
++  const runKeeperMaintenance = async () => {
++    const userData = app.getPath('userData');
++    const register = keeperMaintenance === 'register';
++    const savedSettings = register
++      ? await settings.get().catch(() => ({ launchAtLogin: true }))
++      : { launchAtLogin: false };
++    try {
++      await applyKeeperSetup({
++        enabled: register && savedSettings.launchAtLogin !== false,
++        exePath: process.execPath,
++        userId: keeperUserId(),
++        userData,
++        login: (open) => setOpenAtLogin(open),
++        testProfile: testInstall,
++      });
++    } catch (error) {
++      await writeDiagnostic(`Automatic start could not be set up. ${error.message}`).catch(() => {});
++      return 1;
++    }
++    if (!register) clearKeeperFiles(userData);
++    return 0;
++  };
++  void app
++    .whenReady()
++    .then(runKeeperMaintenance, async (error) => {
++      await writeDiagnostic(`Automatic start could not be set up. ${error?.message || error}`).catch(
++        () => {},
++      );
++      return 1;
++    })
++    .then(finishMaintenance, async (error) => {
++      await writeDiagnostic(`Automatic start could not be set up. ${error?.message || error}`).catch(
++        () => {},
++      );
++      finishMaintenance(1);
+     });
+-  } catch (error) {
+-    void writeDiagnostic(`Automatic start could not be set up. ${error.message}`).catch(() => {});
+-  }
+-  if (!register) clearKeeperFiles(userData);
+-  app.exit();
+ } else if (
+   isKeeperStart(process.argv) &&
+   previewKeeperDecision({ userData: app.getPath('userData'), now: Date.now() }).action !== 'launch'
+diff --git a/desktop/scripts/windows-installer.nsi b/desktop/scripts/windows-installer.nsi
+index d2e274b..f252778 100644
+--- a/desktop/scripts/windows-installer.nsi
++++ b/desktop/scripts/windows-installer.nsi
+@@ -79,7 +79,6 @@ Function .onInstSuccess
+     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "MyAgent" '"$INSTDIR\My Agent.exe"'
+     Reboot
+   launch:
+-  IfSilent installed
+   Exec '"$INSTDIR\My Agent.exe"'
+   installed:
+ FunctionEnd
+@@ -245,8 +244,11 @@ Section "My Agent"
+   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "NoModify" 1
+   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "NoRepair" 1
+   DetailPrint "Setting up automatic start and recovery..."
+-  nsExec::ExecToLog '"$INSTDIR\My Agent.exe" --register-keeper'
++  nsExec::ExecToLog /TIMEOUT=45000 '"$INSTDIR\My Agent.exe" --register-keeper'
+   Pop $0
++  StrCmp $0 "0" keeper_registered
++    DetailPrint "Automatic start setup did not finish (code $0)."
++  keeper_registered:
+   Delete "$APPDATA\MyAgent\keeper-off.json"
+   Call InstallWsl
+ SectionEnd
+@@ -255,8 +257,10 @@ Section "Uninstall"
+   Call un.CloseNod
+   DetailPrint "Removing automatic start and recovery..."
+   IfFileExists "$INSTDIR\My Agent.exe" 0 keeper_removed
+-    nsExec::ExecToLog '"$INSTDIR\My Agent.exe" --unregister-keeper'
++    nsExec::ExecToLog /TIMEOUT=45000 '"$INSTDIR\My Agent.exe" --unregister-keeper'
+     Pop $0
++    StrCmp $0 "0" keeper_removed
++    DetailPrint "Removing automatic start did not finish (code $0)."
+   keeper_removed:
+   nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "My Agent keeper" /F'
+   Pop $0

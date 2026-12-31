@@ -1,0 +1,308 @@
+# Why: rename the WSL distribution to myag- and keep the 12-hex computer identity everywhere
+diff --git a/desktop/runtime/windows.mjs b/desktop/runtime/windows.mjs
+index 88bc0b7..b5f2e40 100644
+--- a/desktop/runtime/windows.mjs
++++ b/desktop/runtime/windows.mjs
+@@ -35,8 +35,13 @@ export function killWindowsHolders() {
+   for (const holder of holders.values()) holder?.kill();
+   holders.clear();
+ }
+-const distributionName = (root) =>
+-  `myag-${createHash('sha256').update(resolve(root).toLowerCase()).digest('hex').slice(0, 12)}`;
++const distributionPrefix = 'myag-';
++export const distributionName = (root) =>
++  `${distributionPrefix}${createHash('sha256').update(resolve(root).toLowerCase()).digest('hex').slice(0, 12)}`;
++export const distributionIdentity = (distribution) =>
++  distribution.startsWith(distributionPrefix)
++    ? distribution.slice(distributionPrefix.length)
++    : distribution.slice(distribution.indexOf('-') + 1);
+ const generatedComputerPath = (path, distribution) =>
+   typeof path === 'string' &&
+   isAbsolute(path) &&
+@@ -674,7 +679,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+       } else {
+         progress.step = 'update';
+         const updateStarted = Date.now();
+-        if ((await guest(['/bin/cat', '/var/lib/nod/identity'])) !== distribution.slice(4))
++        if ((await guest(['/bin/cat', '/var/lib/nod/identity'])) !== distributionIdentity(distribution))
+           throw new Error('The My Agent computer identity changed.');
+         await guest(
+           [
+@@ -710,7 +715,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+   const startStarted = Date.now();
+   const runGuest = (input) => guest(['/bin/bash', '-s'], { input });
+   await guest(['/usr/bin/python3', '/usr/local/lib/nod/windows-guest.py', 'start'], {
+-    input: JSON.stringify({ identity: distribution.slice(4) }),
++    input: JSON.stringify({ identity: distributionIdentity(distribution) }),
+     timeout: 900_000,
+   });
+   log(`Setup step start done in ${Date.now() - startStarted} ms.`);
+@@ -741,7 +746,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+     resourcesPath,
+     assets,
+     manifest,
+-    identity: distribution.slice(4),
++    identity: distributionIdentity(distribution),
+     saved,
+     controlRoot,
+     docker,
+@@ -758,7 +763,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+     prepareImage: async (name) => {
+       const imageStarted = Date.now();
+       await guest(['/usr/bin/python3', '/usr/local/lib/nod/windows-guest.py', 'image'], {
+-        input: JSON.stringify({ identity: distribution.slice(4), name }),
++        input: JSON.stringify({ identity: distributionIdentity(distribution), name }),
+         timeout: 600_000,
+       });
+       log(`Setup step images (${name}) done in ${Date.now() - imageStarted} ms.`);
+@@ -794,7 +799,7 @@ export async function stopWindowsRuntime(options) {
+           '--time',
+           '5',
+           ...['workspace', 'browser', 'postgres'].map(
+-            (role) => `nod-${role}-${distribution.slice(4)}`,
++            (role) => `nod-${role}-${distributionIdentity(distribution)}`,
+           ),
+         ],
+         { env, timeout: remaining(), signal },
+diff --git a/desktop/runtime/wsl-docker_windows.go b/desktop/runtime/wsl-docker_windows.go
+index f61bba4..e9f42ee 100644
+--- a/desktop/runtime/wsl-docker_windows.go
++++ b/desktop/runtime/wsl-docker_windows.go
+@@ -10,7 +10,7 @@ import (
+ 
+ func main() {
+ 	distribution := os.Getenv("NOD_WSL_DISTRIBUTION")
+-	if !regexp.MustCompile(`^nod-[a-f0-9]{12}$`).MatchString(distribution) {
++	if !regexp.MustCompile(`^myag-[a-f0-9]{12}$`).MatchString(distribution) {
+ 		os.Exit(64)
+ 	}
+ 	system := os.Getenv("SYSTEMROOT")
+diff --git a/desktop/scripts/check-windows-startup.mjs b/desktop/scripts/check-windows-startup.mjs
+index f872fd2..e955217 100644
+--- a/desktop/scripts/check-windows-startup.mjs
++++ b/desktop/scripts/check-windows-startup.mjs
+@@ -199,7 +199,7 @@ async function quit() {
+   await close();
+   assert.match(
+     await run(wsl, ['--list', '--verbose', '--all'], { env: { ...process.env, WSL_UTF8: '1' } }),
+-    /nod-[a-f0-9]{12}\s+Stopped/,
++    /myag-[a-f0-9]{12}\s+Stopped/,
+   );
+ }
+ 
+diff --git a/desktop/scripts/check-windows.mjs b/desktop/scripts/check-windows.mjs
+index 166a987..c9211a7 100644
+--- a/desktop/scripts/check-windows.mjs
++++ b/desktop/scripts/check-windows.mjs
+@@ -19,7 +19,12 @@ import { setTimeout as delay } from 'node:timers/promises';
+ import { fileURLToPath } from 'node:url';
+ import { run } from './release-tools.mjs';
+ import { assetHash } from '../runtime/assets.mjs';
+-import { unsignedWindowsFiles, windowsEnvironment } from '../runtime/windows.mjs';
++import {
++  distributionIdentity,
++  distributionName,
++  unsignedWindowsFiles,
++  windowsEnvironment,
++} from '../runtime/windows.mjs';
+ import { windowsCodeFiles } from './windows-signing.mjs';
+ 
+ assert.equal(process.platform, 'win32');
+@@ -218,7 +223,7 @@ if (process.env.WORKSPACE_CONTAINER) {
+     await run(wsl, ['--status']);
+     receipt.wslFailure = true;
+     console.log('Checking that setup replaces a half-installed computer.');
+-    const distribution = `nod-${createHash('sha256').update(resolve(profile).toLowerCase()).digest('hex').slice(0, 12)}`;
++    const distribution = distributionName(profile);
+     const elsewhere = join(installation, 'synthetic-other-drive');
+     const occupied = join(elsewhere, distribution);
+     const otherDistribution = `synthetic-${randomUUID()}`;
+@@ -446,7 +451,7 @@ if (process.env.WORKSPACE_CONTAINER) {
+         );
+       };
+       await upgrade();
+-      const identity = distribution.slice(4);
++      const identity = distributionIdentity(distribution);
+       const { images } = JSON.parse(
+         await readFile(join(engine, 'windows-runtime/manifest.json'), 'utf8'),
+       );
+@@ -549,7 +554,7 @@ if (process.env.WORKSPACE_CONTAINER) {
+       const saved = await readFile(join(profile, 'desktop-runtime/state.json'), 'utf8')
+         .then((value) => JSON.parse(value))
+         .catch(() => null);
+-      if (saved?.distribution && /^nod-[a-f0-9]{12}$/.test(saved.distribution))
++      if (saved?.distribution && /^myag-[a-f0-9]{12}$/.test(saved.distribution))
+         await run(wsl, ['--unregister', saved.distribution]);
+       else await run(wsl, ['--unregister', distribution]).catch(() => {});
+     }
+diff --git a/desktop/test/fake-windows-wsl.mjs b/desktop/test/fake-windows-wsl.mjs
+new file mode 100644
+index 0000000..0625668
+--- /dev/null
++++ b/desktop/test/fake-windows-wsl.mjs
+@@ -0,0 +1,71 @@
++export const fakeWindowsWsl = [
++  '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',
++].join('');
+diff --git a/desktop/test/runtime-assets.test.mjs b/desktop/test/runtime-assets.test.mjs
+index 0e0a5b6..a3598a7 100644
+--- a/desktop/test/runtime-assets.test.mjs
++++ b/desktop/test/runtime-assets.test.mjs
+@@ -5297,7 +5297,7 @@ test(
+   { skip: process.platform === 'win32' },
+   async (t) => {
+     const { gzipSync } = await import('node:zlib');
+-    const { prepareWindowsRuntime, removeWindowsComputer, stopWindowsRuntime } =
++    const { distributionName, prepareWindowsRuntime, removeWindowsComputer, stopWindowsRuntime } =
+       await import('../runtime/windows.mjs');
+     const { startupErrorFacts } = await import('../../src/shared/startup-feedback-facts.mjs');
+     const root = await realpath(await mkdtemp(join(tmpdir(), 'nod-windows-setup-')));
+@@ -5399,7 +5399,7 @@ process.exit(code);
+         transport: { file: 'bin/docker.exe', sha256: sha256(transport) },
+       }),
+     );
+-    const distribution = `nod-${sha256(profile.toLowerCase()).slice(0, 12)}`;
++    const distribution = distributionName(profile);
+     const wsl = async (change) => {
+       const state = JSON.parse(await readFile(statePath, 'utf8').catch(() => '{"calls":[]}'));
+       if (change) await writeFile(statePath, JSON.stringify({ ...state, ...change, calls: [] }));
+diff --git a/desktop/test/windows-identity.test.mjs b/desktop/test/windows-identity.test.mjs
+new file mode 100644
+index 0000000..b7ad69c
+--- /dev/null
++++ b/desktop/test/windows-identity.test.mjs
+@@ -0,0 +1,66 @@
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import { existsSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
++import { join, resolve } from 'node:path';
++import test from 'node:test';
++import { gunzipSync } from 'node:zlib';
++import { fakeWindowsWsl } from './fake-windows-wsl.mjs';
++import { distributionIdentity, distributionName } from '../runtime/windows.mjs';
++
++const helper = resolve(
++  import.meta.dirname,
++  '../../dist/windows/My Agent-win32-x64/resources/engine/windows-runtime/bin/docker.exe',
++);
++
++test('the WSL distribution name uses the myag prefix and a 12 hex computer identity', () => {
++  const profile = join(tmpdir(), 'My Agent', 'profiles', 'local');
++  const distribution = distributionName(profile);
++  assert.match(distribution, /^myag-[a-f0-9]{12}$/);
++  const identity = distributionIdentity(distribution);
++  assert.match(identity, /^[a-f0-9]{12}$/);
++  assert.equal(distribution, `myag-${identity}`);
++  for (const role of ['workspace', 'browser', 'postgres'])
++    assert.match(`nod-${role}-${identity}`, new RegExp(`^nod-${role}-[a-f0-9]{12}$`));
++});
++
++test(
++  'the built Windows helper accepts the distribution name from distributionName',
++  { skip: process.platform !== 'win32' },
++  async (t) => {
++    assert.ok(existsSync(helper), `Build the Windows app first: ${helper} is missing.`);
++    const root = await mkdtemp(join(import.meta.dirname, '.windows-identity-'));
++    const system = join(root, 'Windows');
++    const system32 = join(system, 'System32');
++    const callsPath = join(system32, 'wsl-calls.txt');
++    t.after(() => rm(root, { recursive: true, force: true }));
++    await mkdir(system32, { recursive: true });
++    const fake = gunzipSync(Buffer.from(fakeWindowsWsl, 'base64'));
++    await writeFile(join(system32, 'wsl.exe'), fake);
++    await writeFile(join(system32, 'wsl-mode.txt'), '0\n');
++    await writeFile(join(system32, 'wsl-ready.txt'), '');
++    await writeFile(callsPath, '');
++    const distribution = distributionName(join(root, 'profile'));
++    const result = spawnSync(helper, ['ps', '--format', '{{.Names}}'], {
++      env: {
++        ...process.env,
++        SYSTEMROOT: system,
++        NOD_WSL_DISTRIBUTION: distribution,
++        USERPROFILE: join(root, 'home'),
++        LOCALAPPDATA: join(root, 'local'),
++        TEMP: join(root, 'temp'),
++        TMP: join(root, 'temp'),
++      },
++      encoding: 'utf8',
++      timeout: 10_000,
++    });
++    assert.equal(result.error, undefined);
++    assert.equal(result.status, 0, result.stderr || result.stdout);
++    const calls = (await readFile(callsPath, 'utf8')).split(/\r?\n/).filter(Boolean);
++    assert.ok(
++      calls.includes(`--distribution ${distribution}`),
++      `the helper did not call wsl.exe with ${distribution}: ${JSON.stringify(calls)}`,
++    );
++  },
++);

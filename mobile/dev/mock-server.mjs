@@ -1,0 +1,5261 @@
+#!/usr/bin/env node
+// Mock Nod server for My Agent. Dependency-free Node HTTP server on port 4311.
+// It follows API.md: Bearer token on every request, JSON errors {error}, and
+// server-sent events on GET /api/events.
+//
+// Run: node dev/mock-server.mjs
+// Token: MOCK_TOKEN env var, default "mock-token-4311".
+
+import http from 'node:http';
+import zlib from 'node:zlib';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+
+const PORT = Number(process.env.PORT || 4311);
+const TOKEN = process.env.MOCK_TOKEN || 'mock-token-4311';
+// The active token can change while the server runs (POST /mock/key) to test a refused saved key.
+let activeToken = TOKEN;
+// When true, wrong keys (including the old key) get 429 "Too many wrong keys..." like a paused PC.
+let wrongKeysPaused = false;
+const KEEPALIVE_MS = Number(process.env.MOCK_KEEPALIVE_MS || 15000);
+// MOCK_EMPTY=1 starts with empty feed, goals, library and memory (for empty pages).
+const EMPTY = process.env.MOCK_EMPTY === '1';
+// MOCK_NO_APPS=1 starts with no connected apps (empty-chat orbit without logos).
+const NO_APPS = process.env.MOCK_NO_APPS === '1';
+const OWNER_NAME = process.env.MOCK_OWNER_NAME ?? 'Alex';
+// MOCK_OLD=1 pretends to be an older PC: /todos and /media/* answer 404 and
+// reminders have no full fields (TASK-15 older-server behavior).
+const OLD_SERVER = process.env.MOCK_OLD === '1';
+// MOCK_NO_BROWSER=1 pretends to be an older PC without the browser (404 on browser routes).
+const NO_BROWSER = process.env.MOCK_NO_BROWSER === '1';
+
+// A real tiny MP4 (64x64, 1 second, black), served with Range support.
+const MOCK_VIDEO_MP4 = readFileSync(new URL('./fixtures/mock-video.mp4', import.meta.url));
+
+const nowIso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
+
+// ---------------------------------------------------------------------------
+// Seed data
+// ---------------------------------------------------------------------------
+
+const THREAD_ID = '11111111-1111-4111-8111-111111111111';
+// Matches botNameLimit in ../nod/src/shared/bot-profile.ts.
+const BOT_NAME_LIMIT = 24;
+
+const state = {
+  messages: [],
+  turns: [],
+  tasks: [],
+  schedules: [],
+  scheduleRuns: [],
+  artifacts: [],
+  artifactFiles: new Map(), // artifact id -> { buffer, mimeType, name }
+  connections: [],
+  memoryNotes: [],
+  memoryArchive: [],
+  models: { connections: [], selection: null },
+  trustEntries: [],
+  usage: {
+    lanes: {
+      chat: usageRow(120000, 18000, 0.042, 0.001, ['openai/gpt-5-mini']),
+      schedule: usageRow(40000, 6000, 0.011, 0, ['openai/gpt-5-mini']),
+      background: usageRow(9000, 1200, 0.002, 0, ['openai/gpt-5-mini']),
+    },
+    schedules: {},
+    tasks: {},
+    own: [],
+  },
+  processed: new Map(), // clientMessageId -> SubmitMessageResponse
+  oauth: new Map(), // attempt -> { polls, status }
+  connecting: new Map(), // slug -> connectedAt timestamp
+  pendingSends: new Map(), // turnId -> { kind, timer }
+  bots: [],
+  botMessages: new Map(), // botId -> Message[]
+  threadId: THREAD_ID, // changes after /api/conversation/reset
+  artifactStore: new Map(), // artifact id -> version record
+  interactions: new Map(), // interaction id -> open card interaction
+  passed: new Map(), // message id -> submitted pass result
+  currentBrowser: null, // { browserId, title, status, lastActivityAt } while My Agent uses the browser
+  browserHandoff: null, // open or finished owner handoff for the mock browser
+  browserInputs: [], // inputs received from the owner during the handoff
+  browserAcked: 0, // frame-ack calls from the app
+  speechReady: true, // false imitates a PC without speech to text (POST /mock/speech)
+};
+
+// Same rule as botName in ../nod/src/shared/bot-profile.ts.
+function checkBotName(value) {
+  if (typeof value !== 'string') return null;
+  const name = value.replace(/\s+/gu, ' ').trim();
+  return /[\p{L}\p{N}\p{P}\p{S}]/u.test(name) && name.length <= BOT_NAME_LIMIT ? name : null;
+}
+
+// Checks a bot model selection with the same rules as ../nod/src/server/models.ts.
+function checkBotModel(model) {
+  if (!model || typeof model !== 'object' || Array.isArray(model)) {
+    return { ok: false, status: 400, error: 'Choose a model for this chat.' };
+  }
+  const keys = Object.keys(model).sort().join(',');
+  if (keys !== 'connectionId,effort,modelId') {
+    return { ok: false, status: 400, error: 'Send only connectionId, modelId and effort for the model.' };
+  }
+  const connection = state.models.connections.find((c) => c.id === model.connectionId);
+  if (!connection || connection.status !== 'connected') {
+    return { ok: false, status: 409, error: 'That model connection is not connected. Open Model to sign in again.' };
+  }
+  const choice = connection.models.find((m) => m.id === model.modelId);
+  if (!choice) {
+    return { ok: false, status: 400, error: 'That model is not offered by this connection.' };
+  }
+  if (!choice.efforts.includes(model.effort)) {
+    return { ok: false, status: 400, error: 'That thinking effort is not offered by this model.' };
+  }
+  return { ok: true };
+}
+
+function checkBotInstructions(value) {
+  if (typeof value !== 'string') return { ok: false, error: 'Send the instructions as text.' };
+  const text = value.trim();
+  if (text.length > 2000) return { ok: false, error: 'Use 2000 characters or fewer for the instructions.' };
+  return { ok: true, value: text };
+}
+
+function checkBotAvatar(value) {
+  if (typeof value !== 'string') return { ok: false, error: 'Choose a valid avatar.' };
+  if (value === '') return { ok: true };
+  const upload = /^\/api\/artifacts\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(value);
+  if (upload) {
+    const id = upload[1];
+    const known = state.artifactFiles.has(id) || state.artifacts.some((entry) => entry.id === id);
+    if (!known) return { ok: false, error: 'Choose a PNG, JPG or WebP image for the avatar.' };
+    const file = state.artifactFiles.get(id);
+    if (file && !/^image\/(png|jpeg|webp)$/i.test(file.mimeType)) {
+      return { ok: false, error: 'Choose a PNG, JPG or WebP image for the avatar.' };
+    }
+    return { ok: true };
+  }
+  if (Array.from(value).length <= 8 && !/^[A-Za-z0-9\s]+$/.test(value)) return { ok: true };
+  return { ok: false, error: 'Choose a valid avatar.' };
+}
+
+function botMessagesFor(botId) {
+  if (!state.botMessages.has(botId)) state.botMessages.set(botId, []);
+  return state.botMessages.get(botId);
+}
+
+function addBotMessage(botId, role, text, extra = {}) {
+  const list = botMessagesFor(botId);
+  const message = {
+    id: randomUUID(),
+    role,
+    text,
+    turnId: null,
+    createdAt: nowIso(),
+    attachments: [],
+    botId,
+    ...extra,
+  };
+  list.push(message);
+  const bot = state.bots.find((entry) => entry.id === botId);
+  if (bot) {
+    bot.lastMessage = {
+      from: role === 'user' ? 'owner' : 'bot',
+      text: text || extra.audioCaption || 'Attachment',
+      at: message.createdAt,
+    };
+    if (role === 'assistant') {
+      bot.latestReply = { id: message.id, at: message.createdAt };
+      if (extra.answerChoicesPending) {
+        bot.status = 'needs_you';
+        bot.question = text;
+      } else {
+        bot.status = 'idle';
+        bot.question = null;
+      }
+    }
+  }
+  return message;
+}
+
+function addChatMessage(botId, role, text, extra = {}) {
+  return botId ? addBotMessage(botId, role, text, extra) : addMessage(role, text, extra);
+}
+
+function usageRow(input, output, agentUsd, otherUsd, models) {
+  return {
+    input,
+    output,
+    cacheRead: 0,
+    cacheWrite: 0,
+    agentUsd,
+    otherUsd,
+    models,
+  };
+}
+
+// Drawn stand-in app logos, served as PNG at /api/apps/<slug>/logo so the app
+// loads them with expo-image, like the real server's logos. Unknown apps get a
+// 404 so the app shows its letter fallback. Dependency-free PNG encoder.
+const appLogoCache = new Map();
+
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([length, body, crc]);
+}
+
+function encodePng(width, height, rgba) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  const rows = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    rows[y * (width * 4 + 1)] = 0;
+    rgba.copy(rows, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4);
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', zlib.deflateSync(rows)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function makeCanvas() {
+  return Buffer.alloc(64 * 64 * 4);
+}
+
+// One fake browser picture (64x64 PNG) for the screen endpoint and the handoff stream.
+function fakeBrowserPng() {
+  const canvas = makeCanvas();
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const at = (y * 64 + x) * 4;
+      canvas[at] = 247;
+      canvas[at + 1] = 246;
+      canvas[at + 2] = 241;
+      canvas[at + 3] = 255;
+    }
+  }
+  for (let y = 0; y < 10; y++) {
+    for (let x = 0; x < 64; x++) {
+      const at = (y * 64 + x) * 4;
+      canvas[at] = 227;
+      canvas[at + 1] = 235;
+      canvas[at + 2] = 224;
+    }
+  }
+  for (let y = 20; y < 28; y++) {
+    for (let x = 8; x < 44; x++) {
+      const at = (y * 64 + x) * 4;
+      canvas[at] = 41;
+      canvas[at + 1] = 54;
+      canvas[at + 2] = 43;
+    }
+  }
+  for (let y = 36; y < 42; y++) {
+    for (let x = 8; x < 30; x++) {
+      const at = (y * 64 + x) * 4;
+      canvas[at] = 122;
+      canvas[at + 1] = 79;
+      canvas[at + 2] = 0;
+    }
+  }
+  return encodePng(64, 64, canvas);
+}
+
+const MOCK_BROWSER_PNG = fakeBrowserPng();
+
+function rgba(hex, alpha = 255) {
+  const clean = hex.replace('#', '');
+  return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16), alpha];
+}
+
+function putPixel(buf, x, y, color) {
+  const px = Math.round(x);
+  const py = Math.round(y);
+  if (px < 0 || py < 0 || px >= 64 || py >= 64) return;
+  const at = (py * 64 + px) * 4;
+  buf[at] = color[0];
+  buf[at + 1] = color[1];
+  buf[at + 2] = color[2];
+  buf[at + 3] = color[3];
+}
+
+function fillRect(buf, x, y, w, h, color) {
+  for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) putPixel(buf, xx, yy, color);
+}
+
+function fillCircle(buf, cx, cy, r, color) {
+  for (let y = cy - r; y <= cy + r; y++) {
+    for (let x = cx - r; x <= cx + r; x++) {
+      if ((x - cx) ** 2 + (y - cy) ** 2 <= r * r) putPixel(buf, x, y, color);
+    }
+  }
+}
+
+function strokeLine(buf, x0, y0, x1, y1, width, color) {
+  const steps = Math.ceil(Math.hypot(x1 - x0, y1 - y0) * 2);
+  for (let i = 0; i <= steps; i++) {
+    const t = steps === 0 ? 0 : i / steps;
+    fillCircle(buf, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, width / 2, color);
+  }
+}
+
+function drawDigits(buf, text, x, y, scale, color) {
+  const font = {
+    1: ['010', '110', '010', '010', '111'],
+    3: ['111', '001', '111', '001', '111'],
+  };
+  let cursor = x;
+  for (const char of text) {
+    const rows = font[char];
+    if (rows) {
+      rows.forEach((row, ry) => {
+        [...row].forEach((cell, rx) => {
+          if (cell === '1') fillRect(buf, cursor + rx * scale, y + ry * scale, scale, scale, color);
+        });
+      });
+    }
+    cursor += 4 * scale;
+  }
+}
+
+function mockAppLogoPng(slug) {
+  if (appLogoCache.has(slug)) return appLogoCache.get(slug);
+  const buf = makeCanvas();
+  let known = true;
+  switch (slug) {
+    case 'gmail': {
+      const blue = rgba('#4285F4');
+      const green = rgba('#34A853');
+      const red = rgba('#EA4335');
+      strokeLine(buf, 15, 47, 15, 22, 8, blue);
+      strokeLine(buf, 49, 47, 49, 22, 8, green);
+      strokeLine(buf, 15, 22, 32, 38, 8, red);
+      strokeLine(buf, 32, 38, 49, 22, 8, red);
+      break;
+    }
+    case 'googlecalendar': {
+      const blue = rgba('#1A73E8');
+      fillRect(buf, 8, 10, 48, 46, blue);
+      fillRect(buf, 13, 22, 38, 29, rgba('#FFFFFF'));
+      drawDigits(buf, '31', 17, 26, 4, blue);
+      break;
+    }
+    case 'googledrive': {
+      strokeLine(buf, 32, 11, 10, 51, 2, rgba('#FFFFFF'));
+      strokeLine(buf, 32, 11, 10, 51, 9, rgba('#0F9D58'));
+      strokeLine(buf, 32, 11, 54, 51, 9, rgba('#FBBC04'));
+      strokeLine(buf, 10, 51, 54, 51, 9, rgba('#4285F4'));
+      fillCircle(buf, 32, 38, 10, rgba('#FFFFFF'));
+      break;
+    }
+    case 'slack': {
+      fillRect(buf, 26, 7, 7, 21, rgba('#36C5F0'));
+      fillRect(buf, 36, 30, 21, 7, rgba('#2EB67D'));
+      fillRect(buf, 31, 36, 7, 21, rgba('#ECB22E'));
+      fillRect(buf, 7, 27, 21, 7, rgba('#E01E5A'));
+      break;
+    }
+    case 'notion': {
+      const black = rgba('#161713');
+      const white = rgba('#FFFFFF');
+      fillRect(buf, 9, 9, 46, 46, black);
+      strokeLine(buf, 21, 45, 21, 19, 7, white);
+      strokeLine(buf, 21, 19, 43, 45, 7, white);
+      strokeLine(buf, 43, 45, 43, 19, 7, white);
+      break;
+    }
+    case 'linear': {
+      const purple = rgba('#5E6AD2');
+      const white = rgba('#FFFFFF');
+      fillCircle(buf, 32, 32, 27, purple);
+      strokeLine(buf, 17, 37, 27, 47, 4, white);
+      strokeLine(buf, 15, 28, 36, 49, 4, white);
+      strokeLine(buf, 19, 20, 44, 45, 4, white);
+      break;
+    }
+    default:
+      known = false;
+  }
+  const png = known ? encodePng(64, 64, buf) : null;
+  appLogoCache.set(slug, png);
+  return png;
+}
+
+function makeChartPng() {
+  const w = 160;
+  const h = 90;
+  const buf = Buffer.alloc(w * h * 4);
+  const paint = (x, y, r, g, b) => {
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    const at = (y * w + x) * 4;
+    buf[at] = r;
+    buf[at + 1] = g;
+    buf[at + 2] = b;
+    buf[at + 3] = 255;
+  };
+  const rect = (x, y, rw, rh, r, g, b) => {
+    for (let yy = y; yy < y + rh; yy++) for (let xx = x; xx < x + rw; xx++) paint(xx, yy, r, g, b);
+  };
+  rect(0, 0, w, h, 247, 246, 241);
+  rect(0, 0, w, 16, 233, 236, 223);
+  rect(14, 76, 132, 2, 222, 223, 213);
+  const bars = [
+    [26, 34, 0x7c, 0x9a, 0x5b],
+    [50, 22, 0x56, 0x69, 0x43],
+    [74, 40, 0x7c, 0x9a, 0x5b],
+    [98, 16, 0x56, 0x69, 0x43],
+    [122, 28, 0x7c, 0x9a, 0x5b],
+  ];
+  for (const [x, top, r, g, b] of bars) rect(x, top, 14, 75 - top, r, g, b);
+  return encodePng(w, h, buf);
+}
+
+function seed() {
+  let runMessage;
+  let inboxAnswer;
+  if (!EMPTY) {
+  // Older chat history so older pages can be loaded. Each pair stands a few
+  // seconds over an hour after the pair before it, so even the answer of a pair
+  // and the next question are a full hour apart (TASK-19C 6): the chat shows a
+  // time line before every new pair and before the first message.
+  const SEED_PAIR_GAP_MS = 3600_000 + 10_000;
+  for (let i = 1; i <= 24; i++) {
+    const base = Date.now() - (25 - i) * SEED_PAIR_GAP_MS;
+    state.messages.push(
+      {
+        id: randomUUID(),
+        role: 'user',
+        text: `Earlier question ${i}`,
+        turnId: `seed-turn-${i}`,
+        createdAt: new Date(base).toISOString(),
+        attachments: [],
+      },
+      {
+        id: randomUUID(),
+        role: 'assistant',
+        text: `Earlier answer ${i}. This is a short saved reply from before.`,
+        turnId: `seed-turn-${i}`,
+        createdAt: new Date(base + 4000).toISOString(),
+        attachments: [],
+      },
+    );
+  }
+
+  // Schedules
+  state.schedules.push(
+    {
+      id: '22222222-2222-4222-8222-222222222222',
+      title: 'Morning inbox check',
+      prompt: 'Check my inbox and tell me what needs a reply today.',
+      kind: 'recurring',
+      cron: '0 7 * * 1-5',
+      runAt: null,
+      timeZone: 'UTC',
+      enabled: true,
+      revision: 1,
+      nextRun: nowIso(16 * 3600_000),
+      lastRun: null,
+      activeRun: null,
+      baselineObservation: null,
+      watch: null,
+      model: null,
+      monthlyUsd: 0.4,
+      runUsd: 0.02,
+    },
+    {
+      id: '33333333-3333-4333-8333-333333333333',
+      title: 'Weekly summary',
+      prompt: 'Write a short summary of what got done this week.',
+      kind: 'recurring',
+      cron: '0 15 * * 5',
+      runAt: null,
+      timeZone: 'UTC',
+      enabled: false,
+      revision: 3,
+      nextRun: null,
+      lastRun: null,
+      activeRun: null,
+      baselineObservation: null,
+      watch: null,
+      model: null,
+      monthlyUsd: 0.2,
+      runUsd: 0.02,
+    },
+  );
+
+  // Schedule runs with messages for the feed.
+  runMessage = {
+    id: '44444444-4444-4444-8444-444444444441',
+    role: 'assistant',
+    text: 'Your inbox has 3 messages that need a reply today: from Dana, from the bank, and a meeting invite from Sam.',
+    turnId: 'run-turn-1',
+    createdAt: nowIso(-3 * 3600_000),
+    attachments: [],
+    presentation: {
+      version: 1,
+      type: 'facts',
+      title: 'Morning inbox check',
+      caption: '3 messages need a reply.',
+      sources: [{ label: 'Inbox', url: 'https://mail.example.com' }],
+      status: { label: 'Done', tone: 'done' },
+      stats: [{ label: 'Need a reply', value: '3' }],
+      items: [
+        { label: 'From Dana', value: 'Can we move Thursday to Friday?' },
+        { label: 'From the bank', value: 'Please confirm the card payment.' },
+        { label: 'From Sam', value: 'Meeting invite for Monday.' },
+      ],
+    },
+  };
+  state.messages.push(runMessage);
+  state.scheduleRuns.push(
+    {
+      id: 'run-1',
+      scheduleId: '22222222-2222-4222-8222-222222222222',
+      title: 'Morning inbox check',
+      turnId: 'run-turn-1',
+      scheduledFor: nowIso(-3 * 3600_000 - 60_000),
+      timeZone: 'UTC',
+      createdAt: nowIso(-3 * 3600_000),
+      status: 'succeeded',
+      error: null,
+      observation: null,
+      messageId: runMessage.id,
+      messagePreview: 'Your inbox has 3 messages that need a reply today.',
+      messageText: runMessage.text,
+      attachmentMessageId: null,
+      costUsd: 0.021,
+    },
+    {
+      id: 'run-2',
+      scheduleId: '33333333-3333-4333-8333-333333333333',
+      title: 'Weekly summary',
+      turnId: 'run-turn-2',
+      scheduledFor: nowIso(-3 * 86400_000),
+      timeZone: 'UTC',
+      createdAt: nowIso(-3 * 86400_000),
+      status: 'failed',
+      error: 'The model did not answer in time.',
+      observation: null,
+      messageId: null,
+      messagePreview: null,
+      messageText: null,
+      attachmentMessageId: null,
+      costUsd: null,
+    },
+  );
+
+  // Seed tasks for goals
+  state.tasks.push(
+    {
+      id: 'task-done-1',
+      title: 'Book a table for Friday',
+      doneWhen: 'A table is booked for Friday evening.',
+      now: 'Booked a table at 19:30.',
+      result: 'Booked a table for four at 19:30 on Friday. Confirmation code: TBL-4821.',
+      status: 'done',
+      question: null,
+      waitingFor: [],
+      nextCheck: null,
+      createdAt: nowIso(-26 * 3600_000),
+      updatedAt: nowIso(-25 * 3600_000),
+      closedAt: nowIso(-25 * 3600_000),
+      steps: ['Searched nearby restaurants', 'Chose the best time', 'Booked the table'],
+      stepIndex: 3,
+      work: 'chat',
+      messageId: null,
+      finishMessageId: '55555555-5555-4555-8555-555555555551',
+    },
+    {
+      id: 'task-running-1',
+      title: 'Tidy my inbox',
+      doneWhen: 'Every message from today is sorted.',
+      now: 'Reading unread messages.',
+      result: '',
+      status: 'working',
+      question: null,
+      waitingFor: [],
+      nextCheck: null,
+      createdAt: nowIso(-30 * 60_000),
+      updatedAt: nowIso(-60_000),
+      closedAt: null,
+      steps: ['Read today’s messages', 'Sort them into folders', 'Write a short summary'],
+      stepIndex: 1,
+      work: 'chat',
+      messageId: null,
+    },
+  );
+
+  // Artifacts for the library
+  const seedArtifacts = [
+    {
+      title: 'Weekly summary',
+      type: 'docs',
+      name: 'weekly-summary.md',
+      mimeType: 'text/markdown',
+      body: '# Weekly summary\n\n- Booked a table for Friday.\n- Sorted the inbox.\n- Planned next week.\n',
+    },
+    {
+      title: 'Expenses',
+      type: 'data',
+      name: 'expenses.csv',
+      mimeType: 'text/csv',
+      body: 'date,item,amount\n2026-12-01,Coffee,4.50\n2026-12-02,Train,12.00\n2026-12-03,Books,31.20\n',
+    },
+    {
+      title: 'Trip plan',
+      type: 'docs',
+      name: 'trip-plan.txt',
+      mimeType: 'text/plain',
+      body: 'Day 1: Arrive at 10:00.\nDay 2: Museum and dinner.\nDay 3: Train home.\n',
+    },
+  ];
+  const artifactIds = [];
+  for (let i = 0; i < seedArtifacts.length; i++) {
+    const entry = seedArtifacts[i];
+    const id = randomUUID();
+    artifactIds.push({ id, type: entry.type, title: entry.title, createdAt: nowIso(-(i + 1) * 8 * 3600_000) });
+    const buffer = Buffer.from(entry.body, 'utf8');
+    const artifact = {
+      id: randomUUID(),
+      name: entry.name,
+      mimeType: entry.mimeType,
+      size: buffer.length,
+      url: `/api/artifacts/${id}/content`,
+    };
+    state.artifactFiles.set(id, { buffer, mimeType: entry.mimeType, name: entry.name });
+    state.artifacts.push({
+      id,
+      title: entry.title,
+      type: entry.type,
+      version: 1,
+      createdAt: nowIso(-(i + 1) * 8 * 3600_000),
+      artifact,
+    });
+  }
+  // A document changed today, for the "Changed today" cards of the Library.
+  if (!EMPTY) {
+    const freshId = randomUUID();
+    const freshBody = 'Notes from this morning\n\n- Call the bank about the card\n- Book a table for Friday\n- Send the rent receipt\n';
+    const freshBuffer = Buffer.from(freshBody, 'utf8');
+    const freshArtifact = {
+      id: randomUUID(),
+      name: 'today-notes.md',
+      mimeType: 'text/markdown',
+      size: freshBuffer.length,
+      url: `/api/artifacts/${freshId}/content`,
+    };
+    state.artifactFiles.set(freshId, { buffer: freshBuffer, mimeType: 'text/markdown', name: 'today-notes.md' });
+    state.artifacts.push({
+      id: freshId,
+      title: 'Today notes',
+      type: 'docs',
+      version: 1,
+      createdAt: nowIso(-2 * 60_000),
+      artifact: freshArtifact,
+    });
+  }
+
+  // A drawn bar-chart PNG for real image previews in the library.
+  const pngId = randomUUID();
+  const png = makeChartPng();
+  state.artifactFiles.set(pngId, { buffer: png, mimeType: 'image/png', name: 'chart.png' });
+  state.artifacts.push({
+    id: pngId,
+    title: 'Sales chart',
+    type: 'images',
+    version: 1,
+    createdAt: nowIso(-2 * 3600_000),
+    artifact: {
+      id: randomUUID(),
+      name: 'chart.png',
+      mimeType: 'image/png',
+      size: png.length,
+      url: `/api/artifacts/${pngId}/content`,
+    },
+  });
+
+  }
+
+  // Separate chats (bots): a picture, an emoji, no picture, a Persian name,
+  // each state, and one chat whose model is gone.
+  const avatarId = randomUUID();
+  state.artifactFiles.set(avatarId, { buffer: makeChartPng(), mimeType: 'image/png', name: 'avatar.png' });
+  state.bots.push(
+    {
+      id: 'bot-inbox-1',
+      name: 'Inbox helper',
+      job: 'Sorts your inbox and drafts replies',
+      instructions: 'Keep replies short and friendly.',
+      avatar: '',
+      model: { connectionId: 'conn-openai-1', modelId: 'openai/gpt-5-mini', effort: 'medium' },
+      createdAt: nowIso(-5 * 86400_000),
+      status: 'idle',
+      question: null,
+      lastMessage: null,
+      latestReply: null,
+    },
+    {
+      id: 'bot-trip-1',
+      name: 'Trip planner',
+      job: 'Plans weekends and trips',
+      instructions: 'Ask one question at a time.',
+      avatar: '✈️',
+      model: { connectionId: 'conn-openai-1', modelId: 'openai/gpt-5', effort: 'high' },
+      createdAt: nowIso(-2 * 86400_000),
+      status: 'needs_you',
+      question: 'Which city should I plan for?',
+      lastMessage: null,
+      latestReply: null,
+    },
+    {
+      id: 'bot-photo-1',
+      name: 'Photo helper',
+      job: 'Organises your photos',
+      instructions: 'Group pictures by place.',
+      avatar: `/api/artifacts/${avatarId}`,
+      model: { connectionId: 'conn-openai-1', modelId: 'openai/gpt-5-mini', effort: 'low' },
+      createdAt: nowIso(-1 * 86400_000),
+      status: 'working',
+      question: null,
+      lastMessage: { from: 'bot', text: 'I am sorting the holiday pictures now.', at: nowIso(-30 * 60_000) },
+      latestReply: null,
+    },
+    {
+      id: 'bot-cook-1',
+      name: 'آشپزی',
+      job: 'Plans meals',
+      instructions: 'Suggest simple dinner ideas.',
+      avatar: '',
+      model: { connectionId: 'conn-openai-1', modelId: 'openai/gpt-5-mini', effort: 'medium' },
+      createdAt: nowIso(-3 * 86400_000),
+      status: 'failed',
+      question: null,
+      lastMessage: { from: 'bot', text: 'دستور پخت را نتوانستم پیدا کنم.', at: nowIso(-2 * 3600_000) },
+      latestReply: null,
+    },
+    {
+      id: 'bot-old-model-1',
+      name: 'Old model chat',
+      job: 'Uses a model that is gone',
+      instructions: '',
+      avatar: '🍳',
+      model: { connectionId: 'conn-openrouter-1', modelId: 'openai/old-model', effort: 'medium' },
+      createdAt: nowIso(-4 * 86400_000),
+      status: 'idle',
+      question: null,
+      lastMessage: null,
+      latestReply: null,
+    },
+  );
+  addBotMessage('bot-inbox-1', 'user', 'Tidy my inbox and tell me what needs a reply.', {
+    createdAt: nowIso(-3 * 3600_000),
+    turnId: 'bot-turn-inbox-1',
+  });
+  inboxAnswer = addBotMessage('bot-inbox-1', 'assistant', 'Two messages need a reply today: one from Dana and one from the bank.', {
+    createdAt: nowIso(-2 * 3600_000),
+    turnId: 'bot-turn-inbox-1',
+  });
+  addBotMessage('bot-trip-1', 'user', 'Plan a weekend trip for me.', {
+    createdAt: nowIso(-5 * 3600_000),
+    turnId: 'bot-turn-trip-1',
+  });
+  addBotMessage('bot-trip-1', 'assistant', 'Which city should I plan for?', {
+    createdAt: nowIso(-4 * 3600_000),
+    turnId: 'bot-turn-trip-1',
+  });
+  const tripBot = state.bots.find((entry) => entry.id === 'bot-trip-1');
+  if (tripBot) {
+    tripBot.status = 'needs_you';
+    tripBot.question = 'Which city should I plan for?';
+  }
+
+  // Finished work that the owner has not opened yet (Tasks: Important, Ready).
+  if (!EMPTY && inboxAnswer) {
+    state.tasks.push({
+      id: 'task-ready-1',
+      botId: 'bot-inbox-1',
+      title: 'Sort today’s inbox',
+      doneWhen: 'Every message from today is sorted.',
+      now: 'Done.',
+      result: 'Two messages need a reply today: one from Dana and one from the bank.',
+      status: 'done',
+      question: null,
+      waitingFor: [],
+      nextCheck: null,
+      createdAt: nowIso(-2 * 3600_000),
+      updatedAt: nowIso(-2 * 3600_000),
+      closedAt: nowIso(-2 * 3600_000),
+      steps: ['Read today’s messages', 'Sort them into folders'],
+      stepIndex: 2,
+      work: 'chat',
+      messageId: null,
+      finishMessageId: inboxAnswer.id,
+    });
+  }
+
+  // Goals (TASK-17C B): goal chats carry their mark in `job`.
+  if (!EMPTY) {
+  const goalModel = { connectionId: 'conn-openai-1', modelId: 'openai/gpt-5-mini', effort: 'medium' };
+  state.bots.push(
+    {
+      id: 'bot-goal-health-1',
+      name: 'Run a 5 km race',
+      job: 'Goal: Health',
+      instructions: '',
+      avatar: '🏃',
+      model: goalModel,
+      createdAt: nowIso(-7 * 86400_000),
+      status: 'idle',
+      question: null,
+      lastMessage: { from: 'bot', text: 'Two runs done this week. Next: 3 km on Thursday.', at: nowIso(-2 * 3600_000) },
+      latestReply: { id: randomUUID(), at: nowIso(-2 * 3600_000) },
+    },
+    {
+      id: 'bot-goal-finance-1',
+      name: 'Save 10% of my pay',
+      job: 'Goal: Finance',
+      instructions: '',
+      avatar: '💰',
+      model: goalModel,
+      createdAt: nowIso(-6 * 86400_000),
+      status: 'working',
+      question: null,
+      lastMessage: { from: 'bot', text: 'Comparing last month’s spending.', at: nowIso(-15 * 60_000) },
+      latestReply: { id: randomUUID(), at: nowIso(-15 * 60_000) },
+    },
+    {
+      id: 'bot-goal-career-1',
+      name: 'Finish my course',
+      job: 'Goal: Career (done)',
+      instructions: '',
+      avatar: '🎓',
+      model: goalModel,
+      createdAt: nowIso(-5 * 86400_000),
+      status: 'idle',
+      question: null,
+      lastMessage: { from: 'bot', text: 'Course finished. Well done.', at: nowIso(-86400_000) },
+      latestReply: { id: randomUUID(), at: nowIso(-86400_000) },
+    },
+    {
+      id: 'bot-goal-rel-1',
+      name: 'Call my family weekly',
+      job: 'Goal: Relationships',
+      instructions: '',
+      avatar: '📞',
+      model: goalModel,
+      createdAt: nowIso(-4 * 86400_000),
+      status: 'needs_you',
+      question: 'Which evening works for our call?',
+      lastMessage: { from: 'bot', text: 'Which evening works for our call?', at: nowIso(-3 * 3600_000) },
+      latestReply: { id: randomUUID(), at: nowIso(-3 * 3600_000) },
+    },
+    {
+      id: 'bot-goal-interests-1',
+      name: 'خواندن شش کتاب در سال',
+      job: 'Goal: Interests',
+      instructions: '',
+      avatar: '📚',
+      model: goalModel,
+      createdAt: nowIso(-3 * 86400_000),
+      status: 'idle',
+      question: null,
+      lastMessage: {
+        from: 'bot',
+        text: 'کتاب اول را تمام کردم و یادداشت‌ها را نوشتم. این هفته کتاب دوم را شروع می‌کنم و هر شب ده دقیقه می‌خوانم تا پیش از پایان ماه دو کتاب دیگر هم بخوانم.',
+        at: nowIso(-5 * 3600_000),
+      },
+      latestReply: { id: randomUUID(), at: nowIso(-5 * 3600_000) },
+    },
+    {
+      id: 'bot-goal-productivity-1',
+      name: 'Clear my inbox daily',
+      job: 'Goal: Productivity',
+      instructions: '',
+      avatar: '🧹',
+      model: goalModel,
+      createdAt: nowIso(-2 * 86400_000),
+      status: 'idle',
+      question: null,
+      lastMessage: null,
+      latestReply: null,
+    },
+  );
+  // Goal schedules: one fails to pause so the app must show the true state.
+  state.schedules.push(
+    {
+      id: 'goal-schedule-health-1',
+      botId: 'bot-goal-health-1',
+      title: 'Weekly run check-in',
+      prompt: 'Check my runs for the week and suggest the next one.',
+      kind: 'recurring',
+      cron: '0 18 * * 0',
+      runAt: null,
+      timeZone: 'UTC',
+      enabled: true,
+      revision: 1,
+      nextRun: nowIso(2 * 86400_000),
+      lastRun: null,
+      activeRun: null,
+      baselineObservation: null,
+      watch: null,
+      model: null,
+      monthlyUsd: 0.1,
+      runUsd: 0.02,
+    },
+    {
+      id: 'goal-schedule-finance-1',
+      botId: 'bot-goal-finance-1',
+      title: 'Daily saving check',
+      prompt: 'Check my spending today against the goal.',
+      kind: 'recurring',
+      cron: '0 20 * * *',
+      runAt: null,
+      timeZone: 'UTC',
+      enabled: true,
+      failsPause: true,
+      revision: 2,
+      nextRun: nowIso(6 * 3600_000),
+      lastRun: null,
+      activeRun: null,
+      baselineObservation: null,
+      watch: null,
+      model: null,
+      monthlyUsd: 0.2,
+      runUsd: 0.02,
+    },
+    {
+      id: 'goal-schedule-career-1',
+      botId: 'bot-goal-career-1',
+      title: 'Weekly course check-in',
+      prompt: 'Check my course progress.',
+      kind: 'recurring',
+      cron: '0 9 * * 1',
+      runAt: null,
+      timeZone: 'UTC',
+      enabled: false,
+      revision: 1,
+      nextRun: null,
+      lastRun: null,
+      activeRun: null,
+      baselineObservation: null,
+      watch: null,
+      model: null,
+      monthlyUsd: 0.1,
+      runUsd: 0.02,
+    },
+  );
+  state.tasks.push({
+    id: 'task-goal-finance-1',
+    botId: 'bot-goal-finance-1',
+    title: 'Compare last month’s spending',
+    doneWhen: 'The spending is compared.',
+    now: 'Comparing last month’s spending.',
+    result: '',
+    status: 'working',
+    question: null,
+    waitingFor: [],
+    nextCheck: null,
+    createdAt: nowIso(-20 * 60_000),
+    updatedAt: nowIso(-60_000),
+    closedAt: null,
+    steps: ['Read the card statement', 'Compare the categories'],
+    stepIndex: 1,
+    work: 'chat',
+    messageId: null,
+  });
+  }
+
+  // Apps: orbit data. Up to five connected apps with logos on /api/apps.
+  if (!NO_APPS) {
+    const connected = [
+      ['gmail', 'Gmail', 'Find email and stay on top of replies.', ['Email']],
+      ['googlecalendar', 'Google Calendar', 'Plan your time and follow meeting changes.', ['Calendar']],
+      ['googledrive', 'Google Drive', 'Find files and keep documents within reach.', ['Files']],
+      ['slack', 'Slack', 'Find conversations and keep up with your team.', ['Chat']],
+      ['notion', 'Notion', 'Find and work with your pages and databases.', ['Docs']],
+    ];
+    for (const [slug, name, description, categories] of connected) {
+      state.connections.push({
+        slug,
+        name,
+        description,
+        categories,
+        status: 'connected',
+        connectionId: `conn-${slug}-1`,
+        accountId: `acct-${slug}-1`,
+        accountName: 'owner@example.com',
+        accountEmail: 'owner@example.com',
+        triggersEnabled: true,
+        supportsTriggers: true,
+        logoUrl: `/api/apps/${slug}/logo`,
+      });
+    }
+    state.connections.push({
+      slug: 'linear',
+      name: 'Linear',
+      description: 'Find and work with your projects and issues.',
+      categories: ['Projects'],
+      status: 'disconnected',
+      triggersEnabled: false,
+      logoUrl: '/api/apps/linear/logo',
+    });
+  }
+
+  if (!EMPTY) {
+  // Memory
+  state.memoryNotes.push(
+    {
+      path: 'about/name-and-work',
+      area: 'about',
+      text: 'I run a small design studio. I work from home on Tuesdays and Thursdays.',
+      status: 'stated',
+      updated: nowIso(-4 * 86400_000),
+      edited: null,
+      expires: null,
+      learnedFrom: null,
+      sources: [],
+    },
+    {
+      path: 'preferences/reply-style',
+      area: 'preferences',
+      text: 'Keep replies short and friendly. Use plain English. Never use exclamation marks.',
+      status: 'stated',
+      updated: nowIso(-2 * 86400_000),
+      edited: nowIso(-2 * 86400_000),
+      expires: null,
+      learnedFrom: null,
+      sources: [],
+    },
+    {
+      path: 'people/sam',
+      area: 'people',
+      text: 'Sam is my main client at Northwind. Sam prefers meetings after 11:00.',
+      status: 'observed',
+      updated: nowIso(-86400_000),
+      edited: null,
+      expires: null,
+      learnedFrom: null,
+      sources: [],
+    },
+    {
+      path: 'routines/morning-check',
+      area: 'routines',
+      text: 'Every weekday at 7:00, check the inbox and the calendar.',
+      status: 'stated',
+      updated: nowIso(-6 * 86400_000),
+      edited: null,
+      expires: null,
+      learnedFrom: null,
+      sources: [],
+    },
+    {
+      path: 'lessons/meeting-times',
+      area: 'lessons',
+      text: 'Ask for the time zone before booking a call across countries.',
+      status: 'tentative',
+      updated: nowIso(-5 * 86400_000),
+      edited: null,
+      expires: null,
+      learnedFrom: null,
+      sources: [],
+    },
+  );
+  state.memoryArchive.push({
+    path: 'people/old-client',
+    area: 'people',
+    text: 'Jordan was a client last year. The project is finished.',
+    reason: 'obsolete',
+    by: 'My Agent',
+    archived: nowIso(-10 * 86400_000),
+    sources: [],
+  });
+
+  }
+
+  // Models: OpenRouter is waiting for sign-in, OpenAI is connected.
+  state.models.connections.push(
+    {
+      id: 'conn-openai-1',
+      provider: 'openai',
+      method: 'api_key',
+      label: 'OpenAI API',
+      status: 'connected',
+      managed: false,
+      models: [
+        {
+          id: 'openai/gpt-5-mini',
+          name: 'GPT-5 mini',
+          efforts: ['low', 'medium', 'high'],
+          images: true,
+          contextWindow: 128000,
+          pricing: { input: 0.25, output: 2 },
+        },
+        {
+          id: 'openai/gpt-5',
+          name: 'GPT-5',
+          efforts: ['minimal', 'low', 'medium', 'high'],
+          images: true,
+          contextWindow: 400000,
+          pricing: { input: 1.25, output: 10 },
+        },
+        {
+          id: 'openai/gpt-4.1-mini',
+          name: 'GPT-4.1 mini',
+          efforts: [],
+          images: false,
+          contextWindow: 200000,
+          pricing: { input: 0.4, output: 1.6 },
+        },
+      ],
+    },
+    {
+      id: 'conn-openrouter-1',
+      provider: 'openrouter',
+      method: 'oauth',
+      label: 'OpenRouter',
+      status: 'reconnect',
+      managed: true,
+      models: [],
+    },
+  );
+  state.models.selection = {
+    connectionId: 'conn-openai-1',
+    modelId: 'openai/gpt-5-mini',
+    effort: 'medium',
+  };
+
+  if (!EMPTY) {
+  // Trust entries
+  state.trustEntries.push(
+    {
+      id: 'trust-1',
+      messageId: runMessage.id,
+      at: nowIso(-3 * 3600_000),
+      title: 'Morning inbox check',
+      source: 'schedule',
+      channel: 'web',
+      error: null,
+      costUsd: 0.021,
+      models: [{ provider: 'openai', model: 'openai/gpt-5-mini', billing: 'api' }],
+      actions: [
+        {
+          label: 'Read inbox',
+          target: 'Gmail',
+          because: { kind: 'schedule', text: 'Check my inbox and tell me what needs a reply today.' },
+          read: true,
+        },
+      ],
+    },
+    {
+      id: 'trust-2',
+      messageId: null,
+      at: nowIso(-25 * 3600_000),
+      title: 'Book a table for Friday',
+      source: 'chat',
+      channel: 'web',
+      error: null,
+      costUsd: 0.034,
+      models: [{ provider: 'openai', model: 'openai/gpt-5-mini', billing: 'api' }],
+      actions: [
+        {
+          label: 'Book table',
+          target: 'Example Bistro',
+          because: { kind: 'message', text: 'Book a table for Friday evening', whole: true },
+        },
+      ],
+    },
+  );
+  }
+}
+seed();
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function sendJson(res, status, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+function sendError(res, status, message, code, extra = {}) {
+  sendJson(res, status, { error: message, ...(code ? { code } : {}), ...extra });
+}
+
+function allChatMessages() {
+  const list = [...state.messages];
+  for (const messages of state.botMessages.values()) list.push(...messages);
+  return list;
+}
+
+function findMessageById(id) {
+  return allChatMessages().find((message) => message.id === id) ?? null;
+}
+
+function isMockReaction(value) {
+  if (typeof value !== 'string' || !value || value.length > 64) return false;
+  try {
+    const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+    if ([...segmenter.segment(value)].length !== 1) return false;
+  } catch {
+    if ([...value].length > 4) return false;
+  }
+  if (/^\p{Emoji_Modifier}$/u.test(value)) return false;
+  return /\p{Extended_Pictographic}/u.test(value);
+}
+
+function mockSnippet(text, query) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const words = query.split(/\s+/).filter((word) => word && !/^(OR|AND|NOT)$/i.test(word));
+  let index = -1;
+  for (const word of words) {
+    const found = clean.toLowerCase().indexOf(word.toLowerCase());
+    if (found !== -1 && (index === -1 || found < index)) index = found;
+  }
+  if (index === -1) return clean.slice(0, 200);
+  const start = Math.max(0, index - 60);
+  const end = Math.min(clean.length, index + 140);
+  return `${start > 0 ? '…' : ''}${clean.slice(start, end).trim()}${end < clean.length ? '…' : ''}`;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 30 * 1024 * 1024) {
+        reject(new Error('Body is too large.'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const body = await readBody(req);
+  if (!body.length) return {};
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    const error = new Error('Invalid JSON body.');
+    error.status = 400;
+    throw error;
+  }
+}
+
+function parseMultipart(body, contentType) {
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType || '');
+  if (!match) return null;
+  const boundary = `--${match[1] || match[2]}`;
+  const boundaryBuffer = Buffer.from(boundary);
+  const parts = [];
+  let index = body.indexOf(boundaryBuffer);
+  while (index !== -1) {
+    let start = index + boundaryBuffer.length;
+    if (body.slice(start, start + 2).toString('latin1') === '--') break;
+    if (body.slice(start, start + 2).toString('latin1') === '\r\n') start += 2;
+    const next = body.indexOf(boundaryBuffer, start);
+    if (next === -1) break;
+    let end = next;
+    if (body.slice(end - 2, end).toString('latin1') === '\r\n') end -= 2;
+    const part = body.slice(start, end);
+    const headerEnd = part.indexOf('\r\n\r\n');
+    if (headerEnd !== -1) {
+      const headers = part.slice(0, headerEnd).toString('utf8');
+      const data = part.slice(headerEnd + 4);
+      const name = /name="([^"]*)"/i.exec(headers)?.[1];
+      const filename = /filename="([^"]*)"/i.exec(headers)?.[1];
+      const type = /content-type:\s*([^\r\n]+)/i.exec(headers)?.[1]?.trim();
+      parts.push({ name, filename, type, data });
+    }
+    index = next;
+  }
+  return parts;
+}
+
+// ---------------------------------------------------------------------------
+// Server-sent events
+// ---------------------------------------------------------------------------
+
+const sseClients = new Set();
+
+function sseWrite(client, text) {
+  if (client.destroyed || client.writableEnded) return;
+  try {
+    client.write(text);
+  } catch {
+    // Client is gone; the close handler removes it.
+  }
+}
+
+function broadcast(event) {
+  const frame = `data: ${JSON.stringify(event)}\n\n`;
+  for (const client of sseClients) sseWrite(client, frame);
+}
+
+const keepAliveTimer = setInterval(() => {
+  for (const client of sseClients) sseWrite(client, ': keep-alive\n\n');
+}, KEEPALIVE_MS);
+keepAliveTimer.unref?.();
+
+function dropAllStreams() {
+  for (const client of sseClients) {
+    try {
+      client.destroy();
+    } catch {
+      // Ignore.
+    }
+  }
+  sseClients.clear();
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Sends one SSE frame to every client, split in two writes inside a multi-byte character. */
+async function writeSplitFrame(event) {
+  const buffer = Buffer.from(`data: ${JSON.stringify(event)}\n\n`, 'utf8');
+  // Find a byte in the middle of a multi-byte sequence (continuation byte 10xxxxxx).
+  let splitAt = Math.floor(buffer.length / 2);
+  for (let i = splitAt; i < Math.min(buffer.length - 1, splitAt + 8); i++) {
+    if ((buffer[i] & 0xc0) === 0x80) {
+      splitAt = i;
+      break;
+    }
+  }
+  for (const client of sseClients) sseWrite(client, buffer.subarray(0, splitAt));
+  await sleep(25);
+  for (const client of sseClients) sseWrite(client, buffer.subarray(splitAt));
+}
+
+// ---------------------------------------------------------------------------
+// Chat helpers
+// ---------------------------------------------------------------------------
+
+function addMessage(role, text, extra = {}) {
+  const message = {
+    id: randomUUID(),
+    role,
+    text,
+    turnId: null,
+    createdAt: nowIso(),
+    attachments: [],
+    ...extra,
+  };
+  state.messages.push(message);
+  return message;
+}
+
+function addTurn(source = 'user', botId = null) {
+  const turn = {
+    id: randomUUID(),
+    status: 'queued',
+    source,
+    createdAt: nowIso(),
+    finishedAt: null,
+    error: null,
+    ...(botId ? { botId } : {}),
+  };
+  state.turns.push(turn);
+  return turn;
+}
+
+function setTurn(turnId, patch) {
+  const turn = state.turns.find((row) => row.id === turnId);
+  if (!turn) return;
+  Object.assign(turn, patch);
+  if (patch.status && ['succeeded', 'failed', 'cancelled', 'waiting'].includes(patch.status)) {
+    turn.finishedAt = nowIso();
+  }
+}
+
+function addTrustEntry(title, source, text, actions = [], costUsd = 0.004) {
+  state.trustEntries.unshift({
+    id: randomUUID(),
+    messageId: null,
+    at: nowIso(),
+    title,
+    source,
+    channel: 'web',
+    error: null,
+    costUsd,
+    models: [{ provider: 'openai', model: 'openai/gpt-5-mini', billing: 'api' }],
+    actions,
+  });
+}
+
+function addTask(title, doneWhen, steps, status = 'working', extra = {}) {
+  const task = {
+    id: randomUUID(),
+    title,
+    doneWhen,
+    now: steps[0] ?? '',
+    result: '',
+    status,
+    question: null,
+    waitingFor: [],
+    nextCheck: null,
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+    closedAt: null,
+    steps,
+    stepIndex: 0,
+    work: 'chat',
+    messageId: null,
+    ...extra,
+  };
+  state.tasks.push(task);
+  return task;
+}
+
+function findTask(id) {
+  return state.tasks.find((task) => task.id === id);
+}
+
+// ---------------------------------------------------------------------------
+// Mock scenarios
+// ---------------------------------------------------------------------------
+
+const HELLO_TEXT =
+  'Hello! This is a streamed reply from the mock server. سلام! این یک پاسخ نمونه است. 😀 ' +
+  'The text is split across many network chunks, including in the middle of multi-byte characters. ' +
+  'Here is a short list:\n\n- First step is done.\n- Second step is ready.\n\n```js\nconsole.log("streaming works");\n```\n\n' +
+  '| Item | Value |\n| --- | ---: |\n| Speed | 42 |\n| Status | OK |\n\n' +
+  'Read more at [the mock server](https://example.com).';
+
+async function playStreamReply(turn, userMessage, options = {}) {
+  const turnId = turn.id;
+  const botId = options.botId ?? userMessage?.botId ?? null;
+  setTurn(turnId, { status: 'running' });
+  broadcast({
+    type: 'refresh',
+  });
+  // Activity: two steps, then clearing.
+  broadcast({
+    type: 'activity',
+    items: [
+      {
+        turnId,
+        taskId: null,
+        ...(botId ? { botId } : {}),
+        title: 'Reading your message',
+        step: options.firstStep || 'Reading your calendar',
+        site: null,
+        since: nowIso(),
+        doing: 'tool',
+        quietSince: nowIso(),
+      },
+    ],
+  });
+  await sleep(120);
+  if (options.slowTool) {
+    // A slow answer with a tool step in the middle: wave dots, status line, Stop.
+    broadcast({
+      type: 'activity',
+      items: [
+        {
+          turnId,
+          taskId: null,
+          ...(botId ? { botId } : {}),
+          title: 'Searching the web',
+          step: 'Searching the web',
+          site: 'example.com',
+          tool: 'web_search',
+          since: nowIso(),
+          doing: 'tool',
+          quietSince: nowIso(),
+        },
+      ],
+    });
+    await sleep(1400);
+    if (turn.status === 'cancelled') {
+      broadcast({ type: 'activity', items: [] });
+      return;
+    }
+  }
+  broadcast({
+    type: 'activity',
+    items: [
+      {
+        turnId,
+        taskId: null,
+        ...(botId ? { botId } : {}),
+        title: 'Writing the reply',
+        step: 'Drafting the reply',
+        site: null,
+        since: nowIso(),
+        doing: 'model',
+        quietSince: nowIso(),
+      },
+    ],
+  });
+
+  const text = options.text || HELLO_TEXT;
+  const streamId = `stream-${turnId}`;
+  // Split by code points so characters are never cut in the source text.
+  const pieces = Array.from(text);
+  let index = 0;
+  let first = true;
+  while (index < pieces.length) {
+    if (turn.status === 'cancelled') break;
+    const size = first ? 12 : 18;
+    const fragment = pieces.slice(index, index + size).join('');
+    index += size;
+    first = false;
+    if (sseClients.size > 0) {
+      await writeSplitFrame({
+        type: 'delta',
+        threadId: state.threadId,
+        turnId,
+        ...(botId ? { botId } : {}),
+        text: fragment,
+        ...(options.streamId ? { streamId } : {}),
+      });
+    }
+    await sleep(options.delay ?? 25);
+  }
+  if (options.dropAfter !== undefined) {
+    // Simulate a dropped connection in the middle of the stream.
+    const partial = Array.from(text).slice(0, options.dropAfter).join('');
+    dropAllStreams();
+    const saved = addChatMessage(botId, 'assistant', partial, { turnId, retryable: true, replyToMessageId: userMessage.id });
+    setTurn(turnId, { status: 'failed', error: 'The connection dropped while the reply was streaming.' });
+    state.tasks.push(
+      addTask('Retry the dropped reply', 'The reply is complete.', ['Reconnect and try again'], 'failed', {
+        result: 'The stream was interrupted.',
+      }),
+    );
+    broadcast({ type: 'refresh' });
+    return saved;
+  }
+  const sentText = options.truncatedText || text;
+  if (sseClients.size > 0) {
+    await writeSplitFrame({
+      type: 'delta',
+      threadId: state.threadId,
+      turnId,
+      ...(botId ? { botId } : {}),
+      text: '',
+      ...(options.streamId ? { streamId } : {}),
+      done: true,
+    });
+  }
+  const saved = addChatMessage(botId, 'assistant', sentText, {
+    turnId,
+    streamId: options.streamId ? streamId : undefined,
+    ...(options.extra || {}),
+  });
+  // The agent reacts to the owner's message, changes the reaction, then removes it.
+  if (userMessage && userMessage.role === 'user') {
+    const react = (reaction) => {
+      if (reaction === null) delete userMessage.reactions;
+      else userMessage.reactions = [{ actor: 'assistant', reaction }];
+      broadcast({ type: 'refresh' });
+    };
+    setTimeout(() => react('👍'), 900);
+    setTimeout(() => react('🎉'), 2800);
+    setTimeout(() => react(null), 4800);
+  }
+  broadcast({ type: 'activity', items: [] });
+  setTurn(turnId, { status: 'succeeded' });
+  state.usage.lanes.chat.input += 1200;
+  state.usage.lanes.chat.output += 400;
+  state.usage.lanes.chat.agentUsd += 0.004;
+  addTrustEntry(
+    'Reply in chat',
+    'chat',
+    userMessage.text.slice(0, 80),
+    [
+      {
+        label: 'Answer',
+        because: { kind: 'message', text: userMessage.text.slice(0, 80), whole: true },
+      },
+    ],
+  );
+  broadcast({ type: 'refresh' });
+  return saved;
+}
+
+async function playWorkCard(turn, userMessage) {
+  const turnId = turn.id;
+  const botId = userMessage?.botId ?? null;
+  setTurn(turnId, { status: 'running' });
+  const task = addTask('Plan the weekend', 'A weekend plan is saved.', [
+    'Check the weather',
+    'Find two places to visit',
+    'Write a short plan',
+  ], 'working', botId ? { botId } : {});
+  task.messageId = userMessage.id;
+  const handoff = addChatMessage(botId, 'assistant', 'On it. I am planning your weekend.', {
+    turnId,
+    work: { kind: 'task', id: task.id, title: task.title, turnId },
+  });
+  task.finishMessageId = handoff.id;
+  broadcast({ type: 'refresh' });
+
+  const steps = [
+    ['Check the weather', 'Checking the weather'],
+    ['Find two places to visit', 'Finding places to visit'],
+    ['Write a short plan', 'Writing the plan'],
+  ];
+  for (let i = 0; i < steps.length; i++) {
+    if (turn.status === 'cancelled' || task.status === 'cancelled') return;
+    task.stepIndex = Math.min(i + 1, steps.length);
+    task.now = steps[i][1];
+    task.updatedAt = nowIso();
+    broadcast({
+      type: 'activity',
+      items: [
+        {
+          turnId,
+          taskId: task.id,
+          ...(botId ? { botId } : {}),
+          title: 'Plan the weekend',
+          step: steps[i][1],
+          site: null,
+          since: nowIso(),
+          doing: 'tool',
+          quietSince: nowIso(),
+        },
+      ],
+    });
+    broadcast({ type: 'refresh' });
+    await sleep(600);
+  }
+  task.status = 'done';
+  task.stepIndex = steps.length;
+  task.result = 'Saturday: museum in the morning, walk by the river at 16:00. Sunday: market and a long lunch.';
+  task.now = 'Done.';
+  task.updatedAt = nowIso();
+  task.closedAt = nowIso();
+  const finish = addChatMessage(botId, 'assistant', task.result, {
+    turnId,
+    work: { kind: 'task', id: task.id, title: task.title, turnId },
+    replyToMessageId: userMessage.id,
+  });
+  task.finishMessageId = finish.id;
+  broadcast({ type: 'activity', items: [] });
+  setTurn(turnId, { status: 'succeeded' });
+  addTrustEntry('Plan the weekend', 'task', 'Plan the weekend', [
+    { label: 'Check weather', target: 'weather.example.com', because: { kind: 'message', text: 'Plan the weekend', whole: true }, read: true },
+  ]);
+  broadcast({ type: 'refresh' });
+}
+
+async function playApproval(turn, userMessage) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(150);
+  addChatMessage(botId, 'assistant', 'I prepared a reply to Dana. Please check it before I send it.', {
+    turnId: turn.id,
+    replyToMessageId: userMessage.id,
+    approval: {
+      id: randomUUID(),
+      state: 'pending',
+      title: 'Send the reply to Dana',
+      app: 'Gmail',
+      slug: 'gmail',
+      reason: 'unrequested',
+      fields: [
+        { label: 'To', value: 'dana@example.com' },
+        { label: 'Subject', value: 'Re: Thursday meeting' },
+      ],
+      body: 'Hi Dana,\n\nFriday at 10:00 works for me. I will send an invite.\n\nThanks!',
+      decline: 'No, do not send it',
+    },
+  });
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+async function playQuestion(turn, userMessage, multiple, withInteraction = true) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(150);
+  const options = [
+    { id: randomUUID(), label: 'Thursday evening', description: 'After 18:00' },
+    { id: randomUUID(), label: 'Friday evening', description: 'After 19:00' },
+    { id: randomUUID(), label: 'Saturday lunch', description: 'At 13:00' },
+  ];
+  const message = addChatMessage(botId, 'assistant', 'When should I book the table for Sam?', {
+    turnId: turn.id,
+    replyToMessageId: userMessage.id,
+    answerChoicesPending: true,
+    answerChoices: {
+      multiple: Boolean(multiple),
+      options,
+    },
+  });
+  if (withInteraction) {
+    const interactionId = randomUUID();
+    const validUntil = nowIso(60 * 60_000);
+    message.interaction = { id: interactionId, status: 'open', validUntil };
+    state.interactions.set(interactionId, {
+      id: interactionId,
+      messageId: message.id,
+      botId,
+      options,
+      multiple: Boolean(multiple),
+      status: 'open',
+      validUntil,
+    });
+  }
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+async function playSignIn(turn, userMessage) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(150);
+  const base = (process.env.MOCK_PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+  addChatMessage(botId, 'assistant', `Sign in to Gmail so I can read your inbox:\n[Sign in to Gmail](<${base}/mock-signin/gmail>)`, {
+    turnId: turn.id,
+    replyToMessageId: userMessage.id,
+  });
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+async function playError(turn, userMessage) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(150);
+  addChatMessage(botId, 'assistant', 'I could not finish this time. The calendar service did not answer.', {
+    turnId: turn.id,
+    retryable: true,
+    replyToMessageId: userMessage.id,
+  });
+  setTurn(turn.id, { status: 'failed', error: 'The calendar service did not answer.' });
+  broadcast({ type: 'refresh' });
+}
+
+async function playRichCard(turn, userMessage) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(150);
+  addChatMessage(botId, 'assistant', 'Here are the two options I found for Saturday.', {
+    turnId: turn.id,
+    replyToMessageId: userMessage.id,
+    presentation: {
+      version: 1,
+      type: 'compare',
+      title: 'Saturday options',
+      caption: 'Two good choices near you.',
+      asOf: 'Today',
+      sources: [{ label: 'City guide', url: 'https://example.com/guide' }],
+      verdict: 'The river walk is the better pick for a sunny day.',
+      winner: 0,
+      columns: ['River walk', { label: 'City museum', sub: '€12 entry' }],
+      rows: [
+        { label: 'Time needed', values: ['2 hours', '3 hours'] },
+        { label: 'Cost', values: ['Free', '€12'], best: 0, amounts: [0, 12] },
+      ],
+    },
+  });
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+async function playPassCard(turn, userMessage) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(120);
+  const target = [...state.bots].reverse().find((bot) => bot.id && bot.id !== botId);
+  if (!target) {
+    addChatMessage(botId, 'assistant', 'Create another chat first, then I can send work to it.', {
+      turnId: turn.id,
+      replyToMessageId: userMessage.id,
+    });
+    setTurn(turn.id, { status: 'succeeded' });
+    broadcast({ type: 'refresh' });
+    return;
+  }
+  addChatMessage(botId, 'assistant', `Here is a note for ${target.name}.`, {
+    turnId: turn.id,
+    replyToMessageId: userMessage.id,
+    presentation: {
+      version: 1,
+      type: 'pass',
+      title: `For ${target.name}`,
+      sources: [],
+      botId: target.id,
+      body: 'Find a hotel near the station and compare three options.',
+    },
+  });
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+async function playReplyToApproval(turn, userMessage, payload) {
+  const botId = userMessage?.botId ?? null;
+  // The owner answered an approval or a question.
+  const answered = payload.approvalAnswer
+    ? payload.approvalAnswer.approved
+      ? 'Done. I sent the reply to Dana.'
+      : 'Okay, I did not send it.'
+    : `Got it. You chose: ${userMessage.text.replace(/\n/g, ', ')}.`;
+  setTurn(turn.id, { status: 'running' });
+  await sleep(100);
+  const reply = addChatMessage(botId, 'assistant', answered, { turnId: turn.id });
+  const chatMessages = botId ? botMessagesFor(botId) : state.messages;
+  if (payload.approvalAnswer) {
+    const target = [...chatMessages]
+      .reverse()
+      .find((m) => m.approval && m.approval.id === payload.approvalAnswer.approvalId);
+    if (target) {
+      target.approval.state = payload.approvalAnswer.approved ? 'done' : 'declined';
+    }
+    addTrustEntry('Send the reply to Dana', 'chat', 'You approved it', [
+      { label: 'Send email', target: 'dana@example.com', because: { kind: 'approved' } },
+    ]);
+  } else {
+    const target = [...chatMessages]
+      .reverse()
+      .find((m) => m.answerChoices && m.id === payload.replyToMessageId);
+    if (target) {
+      target.answerChoicesPending = false;
+      target.choiceAnswer = { choiceIds: payload.questionAnswer?.choiceIds ?? [], text: userMessage.text };
+    }
+  }
+  void reply;
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+// Opens the agent's browser handoff: a card in the chat and a live picture
+// with the owner's control (TASK-18C B).
+async function playBrowserHandoff(turn, userMessage) {
+  const turnId = turn.id;
+  const botId = userMessage?.botId ?? null;
+  setTurn(turnId, { status: 'running' });
+  state.currentBrowser = null;
+  activeActivity.delete(turn.id);
+  await sleep(120);
+  const task = addTask(
+    'Order the refill from the pharmacy',
+    'The refill order is placed.',
+    ['Open the pharmacy site', 'Wait for your sign-in'],
+    'needs_you',
+    { ...(botId ? { botId } : {}), browserHandoff: true },
+  );
+  task.messageId = userMessage.id;
+  const handoffMessage = addChatMessage(
+    botId,
+    'assistant',
+    'This page needs your sign-in. Tap the card to open the browser, take control and sign in, then tap Done.',
+    { turnId, replyToMessageId: userMessage.id },
+  );
+  state.browserHandoff = {
+    turnId,
+    messageId: handoffMessage.id,
+    taskId: task.id,
+    browserId: 'mock-browser',
+    openedAt: nowIso(),
+    closed: false,
+    frames: 0,
+    views: new Set(),
+    savableHost: 'example.com',
+    loginSaved: false,
+    navigation: [],
+  };
+  state.browserInputs = [];
+  state.browserAcked = 0;
+  turn.handoffMessageId = handoffMessage.id;
+  setTurn(turnId, { status: 'waiting', handoffMessageId: handoffMessage.id });
+  broadcast({ type: 'refresh' });
+}
+
+// My Agent uses the browser alone: the round button shows green and the page
+// streams one picture per second.
+async function playBrowserUsing(turn, userMessage) {
+  const botId = userMessage?.botId ?? null;
+  setTurn(turn.id, { status: 'running' });
+  state.browserHandoff = null;
+  state.currentBrowser = {
+    browserId: 'mock-browser',
+    title: 'Example page',
+    status: 'running',
+    lastActivityAt: nowIso(),
+  };
+  activeActivity.set(turn.id, {
+    turnId: turn.id,
+    taskId: null,
+    title: 'Reading example.com',
+    step: 'Reading the page',
+    site: 'example.com',
+    since: nowIso(),
+    doing: 'tool',
+    quietSince: nowIso(),
+    tool: 'browser',
+  });
+  broadcast({ type: 'activity', items: [...activeActivity.values()] });
+  broadcast({ type: 'refresh' });
+  await sleep(120);
+  addChatMessage(
+    botId,
+    'assistant',
+    'I am reading the example page in the browser. Open the round browser button to look at it.',
+    { turnId: turn.id, replyToMessageId: userMessage.id },
+  );
+  setTurn(turn.id, { status: 'succeeded' });
+  broadcast({ type: 'refresh' });
+}
+
+function scheduleScenario(turn, userMessage, payload, text) {
+  // Starts the scenario in the background.
+  (async () => {
+    try {
+      if (text.includes('no model')) return;
+      if (/drop/i.test(text)) {
+        await playStreamReply(turn, userMessage, { dropAfter: 20, delay: 30, botId: userMessage?.botId ?? undefined });
+      } else if (/slow/i.test(text)) {
+        await playStreamReply(turn, userMessage, {
+          delay: 25,
+          slowTool: true,
+          botId: userMessage?.botId ?? undefined,
+          firstStep: /mail|email/i.test(text) ? 'Reading your mail' : undefined,
+        });
+      } else if (/approve/i.test(text) && !payload.approvalAnswer) {
+        await playApproval(turn, userMessage);
+      } else if (/^pass\b/i.test(text) || /\bpass\b/i.test(text)) {
+        await playPassCard(turn, userMessage);
+      } else if (/question plain/i.test(text)) {
+        await playQuestion(turn, userMessage, false, false);
+      } else if (/question/i.test(text)) {
+        await playQuestion(turn, userMessage, /multiple/i.test(text), true);
+      } else if (/\bbrowse\b|\breading the page\b/i.test(text)) {
+        await playBrowserUsing(turn, userMessage);
+      } else if (/\bbrowser\b|\bhandoff\b/i.test(text)) {
+        await playBrowserHandoff(turn, userMessage);
+      } else if (/signin|sign in|connect/i.test(text)) {
+        await playSignIn(turn, userMessage);
+      } else if (/^error\b/i.test(text) || /\berror\b/i.test(text)) {
+        await playError(turn, userMessage);
+      } else if (/card|compare/i.test(text)) {
+        await playRichCard(turn, userMessage);
+      } else if (/work|goal|plan/i.test(text)) {
+        await playWorkCard(turn, userMessage);
+      } else if (/mail|email/i.test(text)) {
+        await playStreamReply(turn, userMessage, {
+          delay: 25,
+          botId: userMessage?.botId ?? undefined,
+          firstStep: 'Reading your mail',
+        });
+      } else if (/search|web/i.test(text)) {
+        await playStreamReply(turn, userMessage, {
+          delay: 25,
+          botId: userMessage?.botId ?? undefined,
+          firstStep: 'Searching the web',
+          slowTool: true,
+        });
+      } else {
+        await playStreamReply(turn, userMessage, { delay: 25, botId: userMessage?.botId ?? undefined });
+      }
+    } catch (error) {
+      console.error('Scenario failed:', error);
+      setTurn(turn.id, { status: 'failed', error: 'Mock scenario failed.' });
+      broadcast({ type: 'refresh' });
+    }
+  })();
+}
+
+// ---------------------------------------------------------------------------
+// API handlers
+// ---------------------------------------------------------------------------
+
+function statePayload() {
+  // Last 10 messages come from /api/state; older ones are fetched with
+  // GET /api/messages?before=...
+  const visible = state.messages.slice(-10);
+  const hasEarlierMessages = state.messages.length > visible.length;
+  return {
+    eventRevision: String(Date.now()),
+    ...(OWNER_NAME ? { ownerName: OWNER_NAME } : {}),
+    threadId: state.threadId,
+    hasEarlierMessages,
+    messages: visible,
+    turns: state.turns.slice(-40),
+    tasks: state.tasks,
+    bots: state.bots,
+    activity: [...activeActivity.values()],
+    configuration: {
+      provider: 'openai',
+      model: 'openai/gpt-5-mini',
+      llmReady: state.models.selection !== null,
+      modelReconnect: false,
+      integrationsReady: true,
+      conversationResetEnabled: true,
+      speechReady: state.speechReady,
+    },
+  };
+}
+
+const activeActivity = new Map(); // turnId -> Activity (mirror of SSE activity)
+
+function setActiveActivity(items) {
+  activeActivity.clear();
+  for (const item of items) activeActivity.set(item.turnId, item);
+}
+
+async function handleMessage(req, res, client) {
+  const payload = await readJson(req);
+  if (typeof payload.text !== 'string' || !payload.clientMessageId || !payload.threadId) {
+    return sendError(res, 400, 'A message needs text, clientMessageId and threadId.');
+  }
+  if (payload.text.includes('no model')) {
+    return sendError(res, 503, 'No model is connected. Open Model to sign in or add a key.');
+  }
+  // Idempotent: the same clientMessageId returns the first response.
+  if (state.processed.has(payload.clientMessageId)) {
+    return sendJson(res, 200, state.processed.get(payload.clientMessageId));
+  }
+  const botId = typeof payload.botId === 'string' && payload.botId ? payload.botId : null;
+  if (botId && !state.bots.some((bot) => bot.id === botId)) {
+    return sendError(res, 404, 'This chat was not found.');
+  }
+  const chatMessages = botId ? botMessagesFor(botId) : state.messages;
+  const attachments = [];
+  if (Array.isArray(payload.attachmentIds)) {
+    for (const id of payload.attachmentIds) {
+      const entry = state.artifacts.find((row) => row.artifact.id === id);
+      if (entry) attachments.push(entry.artifact);
+    }
+  }
+  const reply = payload.replyToMessageId
+    ? chatMessages.find((message) => message.id === payload.replyToMessageId)
+    : null;
+  const isDecision = Boolean(payload.approvalAnswer || payload.questionAnswer);
+  const userMessage = addChatMessage(botId, 'user', payload.text, {
+    turnId: null,
+    attachments,
+    replyToMessageId: payload.replyToMessageId ?? null,
+    replyTo: reply
+      ? { id: reply.id, role: reply.role, text: reply.text, isQuote: true }
+      : null,
+    ...(payload.questionAnswer ? { cardAnswer: true } : {}),
+    ...(payload.approvalAnswer ? { cardAnswer: true } : {}),
+  });
+  const turn = addTurn('user', botId);
+  userMessage.turnId = turn.id;
+  if (botId) {
+    const bot = state.bots.find((entry) => entry.id === botId);
+    if (bot) bot.status = 'working';
+  }
+  const response = {
+    threadId: state.threadId,
+    turnId: turn.id,
+    messageId: userMessage.id,
+    messageText: payload.text,
+  };
+  state.processed.set(payload.clientMessageId, response);
+  if (isDecision) {
+    // Attach the owner's answer to the original card message.
+    const target = chatMessages.find((message) => message.id === payload.replyToMessageId);
+    if (target?.approval) {
+      target.approval.state = payload.approvalAnswer.approved ? 'working' : 'declined';
+    }
+    if (target?.answerChoices) {
+      target.answerChoicesPending = false;
+      target.choiceAnswer = { choiceIds: payload.questionAnswer?.choiceIds ?? [], text: payload.text };
+    }
+  }
+  broadcast({ type: 'refresh' });
+  // A short delay so the owner sees the card state change before the reply.
+  setTimeout(() => {
+    if (turn.status === 'cancelled') return;
+    if (isDecision) {
+      (async () => {
+        try {
+          await playReplyToApproval(turn, userMessage, payload);
+        } catch (error) {
+          console.error('Decision scenario failed:', error);
+        }
+      })();
+    } else {
+      scheduleScenario(turn, userMessage, payload, payload.text);
+    }
+  }, 150);
+  return sendJson(res, 200, response);
+}
+
+async function handleAudio(req, res, client) {
+  const body = await readBody(req);
+  const parts = parseMultipart(body, req.headers['content-type']);
+  if (!parts || parts.length !== 2 || parts[0].name !== 'message' || parts[1].name !== 'file') {
+    return sendError(res, 400, 'Send exactly two parts, in this order: message, then file.');
+  }
+  let payload;
+  try {
+    payload = JSON.parse(parts[0].data.toString('utf8'));
+  } catch {
+    return sendError(res, 400, 'The message part is not valid JSON.');
+  }
+  const file = parts[1];
+  if (!file.type || !file.type.startsWith('audio/')) {
+    return sendError(res, 415, 'The file must be an audio recording.');
+  }
+  if (file.data.length > 25 * 1024 * 1024) {
+    return sendError(res, 413, 'The recording is larger than 25 MB.');
+  }
+  const artifact = saveArtifact(file.filename || 'voice-message.m4a', file.type, file.data);
+  const botId = typeof payload.botId === 'string' && payload.botId ? payload.botId : null;
+  if (botId && !state.bots.some((bot) => bot.id === botId)) {
+    return sendError(res, 404, 'This chat was not found.');
+  }
+  const response = {
+    threadId: state.threadId,
+    turnId: '',
+    messageId: '',
+    messageText: payload.text || '',
+    audioCaption: 'Voice message',
+  };
+  const userMessage = addChatMessage(botId, 'user', payload.text || '', {
+    attachments: [artifact],
+    audioCaption: 'Voice message',
+  });
+  const turn = addTurn('user', botId);
+  userMessage.turnId = turn.id;
+  if (botId) {
+    const bot = state.bots.find((entry) => entry.id === botId);
+    if (bot) bot.status = 'working';
+  }
+  response.turnId = turn.id;
+  response.messageId = userMessage.id;
+  if (payload.clientMessageId) state.processed.set(payload.clientMessageId, response);
+  broadcast({ type: 'refresh' });
+  scheduleScenario(
+    turn,
+    userMessage,
+    payload,
+    payload.text ? payload.text : 'transcribed voice message',
+  );
+  return sendJson(res, 200, response);
+}
+
+function saveArtifact(name, mimeType, buffer) {
+  const contentId = randomUUID();
+  state.artifactFiles.set(contentId, { buffer, mimeType, name });
+  const artifact = {
+    id: randomUUID(),
+    name,
+    mimeType,
+    size: buffer.length,
+    url: `/api/artifacts/${contentId}/content`,
+  };
+  state.artifactStore.set(artifact.id, {
+    artifact,
+    buffer,
+    mimeType,
+    name,
+    createdAt: nowIso(),
+    groupId: null,
+    version: null,
+    title: artifactTypeTitle(name),
+    type: loggedArtifactType(mimeType, name),
+    deleted: false,
+  });
+  return artifact;
+}
+
+function artifactTypeTitle(name) {
+  return String(name || 'file').replace(/\.[a-z0-9]{1,10}$/i, '') || String(name || 'file');
+}
+
+function artifactViewRecord(record) {
+  return {
+    ...record.artifact,
+    id: record.artifact.id,
+    name: record.name,
+    mimeType: record.mimeType,
+    size: record.buffer.length,
+    url: record.artifact.url,
+    ...(record.groupId
+      ? {
+          version: {
+            id: record.groupId,
+            version: record.version ?? 1,
+            title: record.title || record.name,
+            type: record.type || loggedArtifactType(record.mimeType, record.name),
+          },
+        }
+      : {}),
+  };
+}
+
+function loggedArtifactType(mimeType, name) {
+  const type = mimeType.toLowerCase();
+  if (type.startsWith('image/')) return 'images';
+  if (type.includes('presentation')) return 'slides';
+  if (type.includes('csv') || type.includes('spreadsheet') || type.includes('excel')) return 'data';
+  if (type.includes('pdf') || type.includes('word') || type.startsWith('text/') || /\.(md|txt|docx?)$/i.test(name)) return 'docs';
+  return 'files';
+}
+
+async function handleUpload(req, res) {
+  const body = await readBody(req);
+  const parts = parseMultipart(body, req.headers['content-type']);
+  if (!parts || parts.length !== 1 || parts[0].name !== 'file') {
+    return sendError(res, 400, 'Send one file part named "file".');
+  }
+  const file = parts[0];
+  const artifact = saveArtifact(file.filename || 'upload.bin', file.type || 'application/octet-stream', file.data);
+  // Also add it to the library so it can be found there.
+  state.artifacts.unshift({
+    id: randomUUID(),
+    title: artifact.name,
+    type: loggedArtifactType(artifact.mimeType, artifact.name),
+    version: 1,
+    createdAt: nowIso(),
+    artifact,
+  });
+  broadcast({ type: 'refresh' });
+  return sendJson(res, 200, artifact);
+}
+
+function filterCatalog(query, categories) {
+  const catalog = [];
+  const base = [
+    ['gmail', 'Gmail', 'Find email and stay on top of replies.', ['Email']],
+    ['googlecalendar', 'Google Calendar', 'Plan your time and follow meeting changes.', ['Calendar']],
+    ['googledrive', 'Google Drive', 'Find files and keep documents within reach.', ['Files']],
+    ['googlesheets', 'Google Sheets', 'Read and update your spreadsheets.', ['Data']],
+    ['googledocs', 'Google Docs', 'Work with your notes and documents.', ['Docs']],
+    ['slack', 'Slack', 'Find conversations and keep up with your team.', ['Chat']],
+    ['notion', 'Notion', 'Find and work with your pages and databases.', ['Docs']],
+    ['linear', 'Linear', 'Find and work with your projects and issues.', ['Projects']],
+    ['n8n', 'n8n', 'Build, test and run your workflows and agents.', ['Automation']],
+  ];
+  for (const [slug, name, description, cats] of base) {
+    catalog.push({ slug, name, description, categories: cats, logoUrl: `/api/apps/${slug}/logo` });
+  }
+  // 838 apps in total, like the real server.
+  const words = ['Calendar', 'Mail', 'Notes', 'Tasks', 'Chat', 'Docs', 'Data', 'Crm', 'Billing', 'Social', 'Music', 'Maps'];
+  for (let i = catalog.length; i < 838; i++) {
+    const word = words[i % words.length];
+    catalog.push({
+      slug: `app-${i + 1}`,
+      name: `${word} Helper ${i + 1}`,
+      description: `Connect ${word} Helper ${i + 1} to let My Agent work with it.`,
+      categories: [word],
+    });
+  }
+  return catalog;
+}
+
+const appCatalog = filterCatalog();
+
+function promoteConnections() {
+  const now = Date.now();
+  for (const [slug, readyAt] of state.connecting) {
+    if (now >= readyAt) {
+      state.connecting.delete(slug);
+      const existing = state.connections.find((c) => c.slug === slug);
+      const info = appCatalog.find((app) => app.slug === slug);
+      if (existing) {
+        existing.status = 'connected';
+        existing.connectionId = existing.connectionId || `conn-${slug}-${Math.floor(Math.random() * 1000)}`;
+        existing.accountId = existing.accountId || `acct-${slug}`;
+        existing.accountName = existing.accountName || 'owner@example.com';
+        existing.triggersEnabled = true;
+      } else if (info) {
+        state.connections.push({
+          slug,
+          name: info.name,
+          description: info.description,
+          categories: info.categories,
+          status: 'connected',
+          connectionId: `conn-${slug}-${Math.floor(Math.random() * 1000)}`,
+          accountId: `acct-${slug}`,
+          accountName: 'owner@example.com',
+          triggersEnabled: true,
+        });
+      }
+      broadcast({ type: 'refresh' });
+    }
+  }
+}
+
+function scheduleDetail(id) {
+  return state.schedules.find((row) => row.id === id);
+}
+
+function appendRun(schedule, status = 'succeeded') {
+  const runId = randomUUID();
+  const turnId = randomUUID();
+  const message = addMessage('assistant', `“${schedule.title}” ran and here is the result.`, {
+    turnId,
+    presentation: {
+      version: 1,
+      type: 'facts',
+      title: schedule.title,
+      caption: 'Ran now from the Goals screen.',
+      sources: [],
+      status: { label: status === 'succeeded' ? 'Done' : 'Failed', tone: status === 'succeeded' ? 'done' : 'failed' },
+      items: [{ label: 'Result', value: status === 'succeeded' ? 'All good.' : 'The run failed.' }],
+    },
+  });
+  const run = {
+    id: runId,
+    scheduleId: schedule.id,
+    title: schedule.title,
+    turnId,
+    scheduledFor: nowIso(),
+    timeZone: schedule.timeZone,
+    createdAt: nowIso(),
+    status,
+    error: status === 'failed' ? 'The run failed.' : null,
+    observation: null,
+    messageId: message.id,
+    messagePreview: message.text,
+    messageText: message.text,
+    attachmentMessageId: null,
+    costUsd: 0.004,
+  };
+  state.scheduleRuns.unshift(run);
+  schedule.lastRun = run;
+  schedule.nextRun = schedule.kind === 'recurring' ? nowIso(24 * 3600_000) : null;
+  state.usage.lanes.schedule.agentUsd += 0.004;
+  addTrustEntry(schedule.title, 'schedule', schedule.prompt, [
+    { label: 'Run schedule', because: { kind: 'schedule', text: schedule.prompt } },
+  ], 0.004);
+  return run;
+}
+
+// ---------------------------------------------------------------------------
+// My apps (the miniapps service under /my-apps)
+// ---------------------------------------------------------------------------
+
+const SHOPPING_APP_ID = 'aaaa0000-1111-4111-8111-111111111111';
+const PLANNER_APP_ID = 'aaaa0000-2222-4111-8111-111111111112';
+const NOTES_APP_ID = 'aaaa0000-3333-4111-8111-111111111113';
+const DELETED_APP_ID = 'aaaa0000-4444-4111-8111-111111111114';
+const SHOPPING_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Shopping list</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--font,system-ui,sans-serif);background:var(--bg,#F7F6F1);color:var(--ink,#252821);padding:16px 16px 96px;min-height:100vh}
+h1{font-size:22px;margin:0 0 12px}
+form{display:flex;gap:8px;margin-bottom:16px}
+input{flex:1;min-height:48px;font-size:16px;border:1px solid var(--line,#DEDFD5);background:var(--surface,#FDFCF8);color:var(--ink,#252821);border-radius:12px;padding:0 12px;font-family:inherit}
+button{min-height:48px;min-width:48px;border-radius:12px;border:1px solid var(--line,#DEDFD5);background:var(--surface,#FDFCF8);color:var(--ink,#252821);font-size:16px;font-family:inherit;padding:0 12px}
+button.primary{background:var(--accent,#566943);border-color:var(--accent,#566943);color:var(--on-accent,#FFFFFF)}
+ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+li{display:flex;align-items:center;gap:8px;background:var(--surface,#FDFCF8);border:1px solid var(--line,#DEDFD5);border-radius:12px;padding:4px 8px;min-height:56px}
+li.done .name{text-decoration:line-through;color:var(--muted,#62665C)}
+.name{flex:1;word-break:break-word;font-size:16px}
+.check{width:48px;height:48px;border-radius:24px;display:flex;align-items:center;justify-content:center;background:transparent;font-size:20px}
+.done .check{background:var(--accent,#566943);border-color:var(--accent,#566943);color:var(--on-accent,#FFFFFF)}
+.empty{color:var(--muted,#62665C);text-align:center;padding:32px 8px;font-size:16px}
+.meta{font-size:12px;color:var(--muted,#62665C);margin-top:8px}
+.error{color:var(--danger,#9C3427);font-size:14px;min-height:20px;margin-bottom:8px}
+</style></head>
+<body>
+<h1 id="title">Shopping list</h1>
+<form id="addForm"><input id="nameInput" type="text" dir="auto" placeholder="Add an item" aria-label="New item"><button class="primary" type="submit">Add</button></form>
+<div id="error" class="error" role="alert"></div>
+<ul id="list" aria-label="Shopping items"></ul>
+<div id="empty" class="empty" hidden>Your list is empty. Add the first item above.</div>
+<div id="meta" class="meta"></div>
+<script>
+(function(){
+  var listEl=document.getElementById('list'); var emptyEl=document.getElementById('empty'); var errorEl=document.getElementById('error'); var form=document.getElementById('addForm'); var input=document.getElementById('nameInput'); var metaEl=document.getElementById('meta'); var titleEl=document.getElementById('title');
+  function setError(t){errorEl.textContent=t||'';}
+  function render(items){ listEl.replaceChildren(); if(!items.length){emptyEl.hidden=false;return;} emptyEl.hidden=true;
+    for(var i=0;i<items.length;i++){ (function(item){ var li=document.createElement('li'); li.className=item.done?'done':'';
+      var check=document.createElement('button'); check.type='button'; check.className='check'; check.setAttribute('aria-label', item.done?'Mark as not done':'Mark as done'); check.textContent=item.done?'\u2713':''; check.addEventListener('click',function(){ window.myApp.update(item.id,{done:!item.done}).then(load).catch(function(e){setError(e.message);}); });
+      var name=document.createElement('span'); name.className='name'; name.setAttribute('dir','auto'); name.textContent=String(item.name==null?'':item.name);
+      var del=document.createElement('button'); del.type='button'; del.setAttribute('aria-label','Remove '+String(item.name||'')); del.textContent='\u2715'; del.addEventListener('click',function(){ window.myApp.remove(item.id).then(load).catch(function(e){setError(e.message);}); });
+      li.appendChild(check); li.appendChild(name); li.appendChild(del); listEl.appendChild(li); })(items[i]); }
+  }
+  function load(){ return window.myApp.items('shopping').then(render).catch(function(e){ setError(e.message); }); }
+  form.addEventListener('submit',function(e){ e.preventDefault(); var name=input.value.trim(); if(!name) return; setError(''); input.value=''; window.myApp.add('shopping',{name:name,done:false}).then(load).catch(function(err){ setError(err.message); input.value=name; }); });
+  window.myApp.onChange(load);
+  if (window.myApp.info) { window.myApp.info().then(function(info){ titleEl.textContent=info.name||'Shopping list'; metaEl.textContent=info.refreshedAt?('Updated '+new Date(info.refreshedAt).toLocaleString()):''; }).catch(function(){}); }
+  load();
+})();
+</script></body></html>`;
+
+const myApps = {
+  revision: 1,
+  layoutRevision: 1,
+  layout: { tabs: ['feed', 'todo', 'goals', 'library', 'ideas'], hidden: [] },
+  apps: [
+    {
+      id: SHOPPING_APP_ID,
+      name: 'Shopping list',
+      icon: '🛒',
+      description: 'Things to buy, shared with My Agent.',
+      html: SHOPPING_HTML,
+      previousHtml: null,
+      version: 1,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+      appears: null,
+      actions: [
+        { id: 'tidy', label: 'Tidy the list', prompt: 'Show me the shopping list and suggest what to buy next.' },
+      ],
+      refreshedAt: null,
+      lastChange: 'created',
+    },
+    {
+      id: PLANNER_APP_ID,
+      name: 'Week planner',
+      icon: '🗓️',
+      description: 'Plan the week, updated from chat.',
+      html: '<!doctype html><html><body><h1>Week planner</h1><p>Updated from the chat.</p></body></html>',
+      previousHtml: null,
+      version: 2,
+      createdAt: nowIso(-3600_000),
+      updatedAt: nowIso(),
+      appears: null,
+      actions: [],
+      refreshedAt: null,
+      lastChange: 'updated',
+    },
+    {
+      id: NOTES_APP_ID,
+      name: 'Notes',
+      icon: '📝',
+      description: 'Small notes made without a link.',
+      html: '<!doctype html><html><body><h1>Notes</h1><ul><li>Milk</li></ul></body></html>',
+      previousHtml: null,
+      version: 1,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+      appears: null,
+      actions: [],
+      refreshedAt: null,
+      lastChange: 'created',
+    },
+  ],
+  items: new Map(),
+  reminders: [],
+  pictures: new Map(),
+  waiters: new Set(),
+  todoSettings: { dailyAt: '09:00' },
+  media: {
+    revision: 1,
+    key: null,
+    keyMeta: { checkedAt: null, limit: null, remaining: null },
+    settings: {
+      defaultPictureModel: 'meta/muse-image-2',
+      defaultVideoModel: 'meta/muse-video-2',
+      dailyLimitUsd: 5,
+      monthlyLimitUsd: 50,
+      spentToday: 0.33,
+      spentThisMonth: 2.1,
+    },
+    uploads: new Map(),
+    jobs: [],
+    files: new Map(),
+    jobSeq: 0,
+  },
+};
+
+// Chat messages for app cards: one app with a link, one deleted link,
+// one updated app and one new app without a link.
+if (!EMPTY) {
+  const origin = `http://localhost:${PORT}`;
+  const t0 = Date.now();
+  state.messages.push(
+    {
+      id: 'aaaa0000-5555-4111-8111-111111111115',
+      role: 'user',
+      text: 'Make me a shopping list app.',
+      turnId: 'seed-app-turn-1',
+      createdAt: new Date(t0 - 5000).toISOString(),
+      attachments: [],
+    },
+    {
+      id: 'aaaa0000-5555-4111-8111-111111111116',
+      role: 'assistant',
+      text: `I made the shopping list for you.\n\n[Shopping list](${origin}/my-apps/open/${SHOPPING_APP_ID})\n\n[A deleted app](${origin}/my-apps/open/${DELETED_APP_ID})`,
+      turnId: 'seed-app-turn-1',
+      createdAt: new Date(t0 - 2000).toISOString(),
+      attachments: [],
+    },
+    {
+      id: 'aaaa0000-5555-4111-8111-111111111117',
+      role: 'user',
+      text: 'Update the week planner and make a notes app.',
+      turnId: 'seed-app-turn-2',
+      createdAt: new Date(t0 - 1000).toISOString(),
+      attachments: [],
+    },
+    {
+      id: 'aaaa0000-5555-4111-8111-111111111118',
+      role: 'assistant',
+      text: 'I updated the week planner and made a small notes app.',
+      turnId: 'seed-app-turn-2',
+      createdAt: new Date(t0).toISOString(),
+      attachments: [],
+    },
+  );
+}
+
+myApps.items.set(SHOPPING_APP_ID, [
+  {
+    id: randomUUID(),
+    appId: SHOPPING_APP_ID,
+    collection: 'shopping',
+    fields: { name: 'Milk', done: false },
+    createdAt: nowIso(-60000),
+    updatedAt: nowIso(-60000),
+  },
+  {
+    id: randomUUID(),
+    appId: SHOPPING_APP_ID,
+    collection: 'shopping',
+    fields: { name: 'Bread', done: true },
+    createdAt: nowIso(-120000),
+    updatedAt: nowIso(-90000),
+  },
+]);
+
+function localDateParts(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return { date: `${y}-${m}-${d}`, time: `${hh}:${mm}` };
+}
+
+{
+  const soon = new Date(Date.now() + 120000);
+  const parts = localDateParts(soon);
+  myApps.reminders.push(
+    {
+      id: 'bbbb0000-1111-4111-8111-111111111111',
+      appId: SHOPPING_APP_ID,
+      text: 'Check the shopping list',
+      date: parts.date,
+      time: parts.time,
+      repeat: 'none',
+      createdAt: nowIso(),
+    },
+    {
+      id: 'bbbb0000-2222-4111-8111-111111111111',
+      appId: null,
+      text: 'Plan the week',
+      date: localDateParts(new Date()).date,
+      time: '18:00',
+      repeat: 'weekly',
+      days: [1],
+      createdAt: nowIso(),
+    },
+    // Owner to-dos for the Tasks page: one open, one done today.
+    {
+      id: 'bbbb0000-3333-4111-8111-111111111111',
+      appId: null,
+      text: 'Call the bank about the card',
+      kind: 'todo',
+      due: localDateParts(new Date()).date,
+      state: 'open',
+      createdAt: nowIso(),
+    },
+    {
+      id: 'bbbb0000-4444-4111-8111-111111111111',
+      appId: null,
+      text: 'Send the rent receipt',
+      kind: 'todo',
+      due: localDateParts(new Date()).date,
+      state: 'done',
+      doneAt: nowIso(-1800_000),
+      createdAt: nowIso(-3600_000),
+    },
+  );
+}
+
+function myAppsSummary(app) {
+  const items = myApps.items.get(app.id) ?? [];
+  return {
+    id: app.id,
+    name: app.name,
+    icon: app.icon,
+    description: app.description,
+    version: app.version,
+    createdAt: app.createdAt,
+    updatedAt: app.updatedAt,
+    itemCount: items.length,
+    appears: app.appears,
+    refreshedAt: app.refreshedAt,
+    lastChange: app.lastChange === 'updated' ? 'updated' : 'created',
+  };
+}
+
+function myAppsDetail(app) {
+  return {
+    ...myAppsSummary(app),
+    html: app.html,
+    actions: app.actions,
+    revision: myApps.revision,
+  };
+}
+
+function publicItem(appId, row) {
+  return {
+    id: row.id,
+    collection: row.collection,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    ...row.fields,
+  };
+}
+
+function myAppsTouch() {
+  myApps.revision += 1;
+  for (const waiter of [...myApps.waiters]) {
+    if (myApps.revision > waiter.since) {
+      clearTimeout(waiter.timer);
+      myApps.waiters.delete(waiter);
+      waiter.resolve();
+    }
+  }
+}
+
+function myAppsRefreshReminders() {
+  return myApps.reminders.map((reminder) => {
+    const app = reminder.appId ? myApps.apps.find((entry) => entry.id === reminder.appId) : null;
+    return {
+      ...reminder,
+      ...(app ? { appName: app.name, appIcon: app.icon } : {}),
+    };
+  });
+}
+
+function findMyApp(id) {
+  return myApps.apps.find((app) => app.id === id) ?? null;
+}
+
+function checkMyAppFields(fields) {
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return 'Fields must be an object.';
+  for (const key of Object.keys(fields)) {
+    if (['id', 'collection', 'createdAt', 'updatedAt'].includes(key)) return `The field "${key}" is reserved.`;
+  }
+  if (Buffer.byteLength(JSON.stringify(fields), 'utf8') > 16384) return 'The fields are too large.';
+  return null;
+}
+
+function checkPictureBytes(buffer, type) {
+  if (type === 'image/jpeg') return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  if (type === 'image/png') {
+    return buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  }
+  if (type === 'image/webp') {
+    return buffer.length >= 12 && buffer.slice(0, 4).toString('ascii') === 'RIFF' && buffer.slice(8, 12).toString('ascii') === 'WEBP';
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// TASK-15 mock: full reminders, To do, and the media (pictures and videos) API
+// ---------------------------------------------------------------------------
+
+const MEDIA_MODELS = {
+  picture: [
+    {
+      id: 'meta/muse-image-2',
+      name: 'Muse Image 2',
+      kind: 'picture',
+      created: 1760000000,
+      priceText: 'about 0.01 USD a picture',
+      price: { known: true, perPicture: 0.01, perSecond: null, exampleSeconds: null, exampleUsd: null },
+      choices: {
+        resolutions: ['1K', '2K'],
+        aspectRatios: ['1:1', '4:3', '16:9'],
+        outputFormats: ['png', 'jpeg'],
+        qualities: ['standard', 'high'],
+        minCount: 1,
+        maxCount: 4,
+        maxInputPictures: 1,
+        durations: [],
+        frameImages: [],
+        generateAudio: null,
+        defaultResolution: '1K',
+      },
+      takesPictures: true,
+      firstFrame: false,
+      new: false,
+    },
+    {
+      id: 'mock/quick-picture',
+      name: 'Quick Picture',
+      kind: 'picture',
+      created: 1765000000,
+      priceText: 'about 0.20 USD a picture',
+      price: { known: true, perPicture: 0.2, perSecond: null, exampleSeconds: null, exampleUsd: null },
+      choices: {
+        resolutions: ['1K'],
+        aspectRatios: ['1:1', '16:9'],
+        minCount: 1,
+        maxCount: 2,
+        maxInputPictures: 0,
+        durations: [],
+        frameImages: [],
+        generateAudio: null,
+        defaultResolution: '1K',
+      },
+      takesPictures: false,
+      firstFrame: false,
+      new: true,
+    },
+    {
+      id: 'mock/unknown-price',
+      name: 'Unknown Price Picture',
+      kind: 'picture',
+      created: 1750000000,
+      priceText: 'Price unknown',
+      price: { known: false, perPicture: null, perSecond: null, exampleSeconds: null, exampleUsd: null },
+      choices: {
+        resolutions: ['1K'],
+        aspectRatios: ['1:1'],
+        minCount: 1,
+        maxCount: 1,
+        maxInputPictures: 1,
+        durations: [],
+        frameImages: [],
+        generateAudio: null,
+        defaultResolution: '1K',
+      },
+      takesPictures: true,
+      firstFrame: false,
+      new: false,
+    },
+  ],
+  video: [
+    {
+      id: 'meta/muse-video-2',
+      name: 'Muse Video 2',
+      kind: 'video',
+      created: 1760000000,
+      priceText: '8 seconds: about 0.64 USD',
+      price: { known: true, perPicture: null, perSecond: 0.08, exampleSeconds: 8, exampleUsd: 0.64 },
+      choices: {
+        resolutions: ['720p', '1080p'],
+        aspectRatios: ['16:9', '9:16', '1:1'],
+        minCount: 1,
+        maxCount: 1,
+        maxInputPictures: 1,
+        durations: [4, 8],
+        frameImages: ['first'],
+        generateAudio: true,
+        defaultResolution: '720p',
+      },
+      takesPictures: true,
+      firstFrame: true,
+      new: false,
+    },
+    {
+      id: 'mock/silent-video',
+      name: 'Silent Video',
+      kind: 'video',
+      created: 1766000000,
+      priceText: '4 seconds: about 0.30 USD',
+      price: { known: true, perPicture: null, perSecond: 0.075, exampleSeconds: 4, exampleUsd: 0.3 },
+      choices: {
+        resolutions: ['720p'],
+        aspectRatios: ['16:9'],
+        minCount: 1,
+        maxCount: 1,
+        maxInputPictures: 0,
+        durations: [4],
+        frameImages: [],
+        generateAudio: false,
+        defaultResolution: '720p',
+      },
+      takesPictures: false,
+      firstFrame: false,
+      new: true,
+    },
+  ],
+};
+
+function mockPicturePng(alpha = 255) {
+  const buffer = Buffer.alloc(16 * 16 * 4);
+  for (let i = 0; i < 16 * 16; i += 1) {
+    buffer[i * 4] = 120;
+    buffer[i * 4 + 1] = 160;
+    buffer[i * 4 + 2] = 200;
+    buffer[i * 4 + 3] = alpha;
+  }
+  return encodePng(16, 16, buffer);
+}
+
+function fullReminder(reminder) {
+  const kind = reminder.kind ?? (reminder.date || reminder.time ? 'timed' : 'todo');
+  return {
+    ...reminder,
+    kind,
+    state: reminder.state ?? 'open',
+    doneDates: reminder.doneDates ?? [],
+    date: reminder.date ?? null,
+    time: reminder.time ?? null,
+    due: reminder.due ?? null,
+    againEvery: reminder.againEvery ?? null,
+    againUntil: reminder.againUntil ?? null,
+    note: reminder.note ?? '',
+  };
+}
+
+function mediaJobJson(job) {
+  const files = job.files.map((fileId) => {
+    const stored = myApps.media.files.get(fileId);
+    return {
+      id: fileId,
+      kind: job.kind,
+      type: stored?.type ?? 'application/octet-stream',
+      size: stored?.buffer.length ?? 0,
+      name: stored?.name ?? `${job.kind}-${fileId}`,
+      createdAt: stored?.createdAt ?? job.createdAt,
+    };
+  });
+  const canConfirm = job.status === 'waiting';
+  const canStop =
+    job.status === 'waiting' ||
+    job.status === 'queued' ||
+    (job.status === 'running' && job.kind === 'picture');
+  return {
+    id: job.id,
+    kind: job.kind,
+    status: job.status,
+    model: job.model,
+    prompt: job.prompt,
+    choices: job.choices,
+    inputs: job.inputs,
+    firstFrame: job.firstFrame,
+    estimateUsd: job.estimateUsd,
+    estimateKnown: job.estimateKnown,
+    priceText: job.priceText,
+    realCostUsd: job.realCostUsd ?? null,
+    mayHaveCost: job.status === 'failed' || job.status === 'stopped' ? Boolean(job.mayHaveCost) : Boolean(job.realCostUsd),
+    failure: job.failure ?? null,
+    note: job.note ?? null,
+    progress: job.progress ?? null,
+    waitReason: job.waitReason ?? null,
+    files,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    confirmedAt: job.confirmedAt ?? null,
+    startedAt: job.startedAt ?? null,
+    finishedAt: job.finishedAt ?? null,
+    canStop,
+    canConfirm,
+  };
+}
+
+function mediaEstimate(body) {
+  const kind = body.kind === 'video' ? 'video' : 'picture';
+  const list = MEDIA_MODELS[kind];
+  const model = list.find((entry) => entry.id === body.model) ?? null;
+  if (!model) {
+    const error = new Error(`The ${kind} model "${body.model}" is not offered.`);
+    error.status = 400;
+    throw error;
+  }
+  if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
+    const error = new Error('prompt is required.');
+    error.status = 400;
+    throw error;
+  }
+  const count = Math.max(1, Math.min(kind === 'picture' ? model.choices.maxCount : 1, Number(body.count) || 1));
+  const seconds = kind === 'video' ? Number(body.seconds) || model.choices.durations[0] || 4 : 0;
+  const settings = myApps.media.settings;
+  const known = Boolean(model.price.known);
+  let usd = null;
+  if (known) {
+    if (kind === 'picture') usd = Math.ceil((model.price.perPicture ?? 0) * count * 1e6) / 1e6;
+    else usd = Math.ceil((model.price.perSecond ?? 0) * seconds * 1e6) / 1e6;
+  }
+  const priceText = known ? `about ${usd.toFixed(2)} USD` : 'Price unknown';
+  const withinDaily = known && settings.spentToday + usd <= settings.dailyLimitUsd + 1e-9;
+  const withinMonthly = known && settings.spentThisMonth + usd <= settings.monthlyLimitUsd + 1e-9;
+  let waitReason = null;
+  if (kind === 'video') waitReason = 'video';
+  else if (!known) waitReason = 'unknownPrice';
+  else if (!withinDaily) waitReason = 'dailyLimit';
+  else if (!withinMonthly) waitReason = 'monthlyLimit';
+  const inputs = Array.isArray(body.inputs) ? body.inputs.filter((id) => typeof id === 'string') : [];
+  const firstFrame = typeof body.firstFrame === 'string' && body.firstFrame ? body.firstFrame : null;
+  return {
+    kind,
+    model: model.id,
+    prompt: body.prompt,
+    choices: {
+      ...(body.shape ? { shape: body.shape } : {}),
+      ...(body.size ? { size: body.size } : {}),
+      ...(body.count ? { count } : {}),
+      ...(body.seconds ? { seconds: body.seconds } : {}),
+      ...(typeof body.sound === 'boolean' ? { sound: body.sound } : {}),
+    },
+    inputs,
+    firstFrame,
+    estimate: { known, usd, text: priceText },
+    known,
+    estimateUsd: usd,
+    priceText,
+    withinDailyLimit: known ? withinDaily : false,
+    withinMonthlyLimit: known ? withinMonthly : false,
+    priceStale: false,
+    needsConfirm: waitReason !== null,
+    waitReason,
+    spentToday: settings.spentToday,
+    spentThisMonth: settings.spentThisMonth,
+  };
+}
+
+function addMediaJobFields(job) {
+  myApps.media.jobSeq += 1;
+  const now = nowIso();
+  return {
+    files: [],
+    inputs: [],
+    firstFrame: null,
+    choices: {},
+    estimateUsd: null,
+    estimateKnown: false,
+    priceText: 'Price unknown',
+    realCostUsd: null,
+    mayHaveCost: false,
+    failure: null,
+    note: null,
+    progress: null,
+    waitReason: null,
+    confirmedAt: null,
+    startedAt: null,
+    finishedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    ...job,
+  };
+}
+
+function addMediaFile(fileId, buffer, type, name) {
+  myApps.media.files.set(fileId, { buffer, type, name, createdAt: nowIso() });
+  return fileId;
+}
+
+function seedMedia() {
+  const pictureId = 'mock-picture-file-1';
+  const videoId = 'mock-video-file-1';
+  const brokenId = 'mock-broken-video-file-1';
+  addMediaFile(pictureId, mockPicturePng(), 'image/png', 'made-picture.png');
+  addMediaFile(videoId, MOCK_VIDEO_MP4, 'video/mp4', 'made-video.mp4');
+  addMediaFile(brokenId, Buffer.from('this is not a real video at all'), 'video/mp4', 'broken-video.mp4');
+  const base = Date.now() - 600000;
+  const jobs = [
+    addMediaJobFields({
+      id: 'mock-job-waiting',
+      kind: 'video',
+      status: 'waiting',
+      model: 'meta/muse-video-2',
+      prompt: 'A paper boat on a rainy street',
+      choices: { seconds: 8, shape: '16:9', size: '720p' },
+      estimateUsd: 0.64,
+      estimateKnown: true,
+      priceText: 'about 0.64 USD',
+      waitReason: 'video',
+      createdAt: new Date(base).toISOString(),
+      updatedAt: new Date(base).toISOString(),
+    }),
+    addMediaJobFields({
+      id: 'mock-job-running-video',
+      kind: 'video',
+      status: 'running',
+      model: 'meta/muse-video-2',
+      prompt: 'Clouds moving over a green hill',
+      choices: { seconds: 4, shape: '16:9', size: '720p' },
+      estimateUsd: 0.32,
+      estimateKnown: true,
+      priceText: 'about 0.32 USD',
+      progress: 0.4,
+      createdAt: new Date(base + 60000).toISOString(),
+      updatedAt: new Date(base + 60000).toISOString(),
+    }),
+    addMediaJobFields({
+      id: 'mock-job-done-picture',
+      kind: 'picture',
+      status: 'done',
+      model: 'meta/muse-image-2',
+      prompt: 'A red kite above a flat field',
+      choices: { shape: '1:1', size: '1K', count: 1 },
+      estimateUsd: 0.01,
+      estimateKnown: true,
+      priceText: 'about 0.01 USD',
+      realCostUsd: 0.01,
+      files: [pictureId],
+      createdAt: new Date(base + 120000).toISOString(),
+      updatedAt: new Date(base + 120000).toISOString(),
+    }),
+    addMediaJobFields({
+      id: 'mock-job-done-video',
+      kind: 'video',
+      status: 'done',
+      model: 'meta/muse-video-2',
+      prompt: 'Waves on a quiet beach',
+      choices: { seconds: 4, shape: '16:9', size: '720p' },
+      estimateUsd: 0.32,
+      estimateKnown: true,
+      priceText: 'about 0.32 USD',
+      realCostUsd: 0.32,
+      files: [videoId],
+      createdAt: new Date(base + 180000).toISOString(),
+      updatedAt: new Date(base + 180000).toISOString(),
+    }),
+    addMediaJobFields({
+      id: 'mock-job-failed',
+      kind: 'picture',
+      status: 'failed',
+      model: 'meta/muse-image-2',
+      prompt: 'A tall glass tower at sunset',
+      choices: { shape: '1:1', size: '1K', count: 1 },
+      estimateUsd: 0.01,
+      estimateKnown: true,
+      priceText: 'about 0.01 USD',
+      failure: 'The model stopped with an error. Nothing was charged.',
+      mayHaveCost: false,
+      createdAt: new Date(base + 240000).toISOString(),
+      updatedAt: new Date(base + 240000).toISOString(),
+    }),
+    addMediaJobFields({
+      id: 'mock-job-broken-video',
+      kind: 'video',
+      status: 'done',
+      model: 'meta/muse-video-2',
+      prompt: 'A broken clip to test the unplayable message',
+      choices: { seconds: 4, shape: '16:9', size: '720p' },
+      estimateUsd: 0.32,
+      estimateKnown: true,
+      priceText: 'about 0.32 USD',
+      realCostUsd: 0.32,
+      files: [brokenId],
+      createdAt: new Date(base + 300000).toISOString(),
+      updatedAt: new Date(base + 300000).toISOString(),
+    }),
+    addMediaJobFields({
+      id: 'mock-job-paid-video-failed',
+      kind: 'video',
+      status: 'failed',
+      model: 'meta/muse-video-2',
+      prompt: 'A paid video whose file could not be loaded',
+      choices: { seconds: 4, shape: '16:9', size: '720p' },
+      estimateUsd: 0.32,
+      estimateKnown: true,
+      priceText: 'about 0.32 USD',
+      realCostUsd: 0.32,
+      mayHaveCost: true,
+      failure: 'The video was paid for, but the file could not be loaded.',
+      createdAt: new Date(base + 360000).toISOString(),
+      updatedAt: new Date(base + 360000).toISOString(),
+    }),
+  ];
+  myApps.media.jobs = jobs;
+}
+seedMedia();
+
+async function serveMediaFile(req, res, fileId) {
+  const stored = myApps.media.files.get(fileId);
+  if (!stored) return sendError(res, 404, 'This file was not found.');
+  const buffer = stored.buffer;
+  const total = buffer.length;
+  const range = req.headers.range;
+  if (typeof range === 'string' && range.startsWith('bytes=')) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    let start;
+    let end;
+    if (!match) return sendError(res, 416, 'The range is not valid.');
+    if (match[1] === '' && match[2] === '') return sendError(res, 416, 'The range is not valid.');
+    if (match[1] === '') {
+      const suffix = Number(match[2]);
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] === '' ? total - 1 : Math.min(total - 1, Number(match[2]));
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+      res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+      return res.end();
+    }
+    const chunk = buffer.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Type': stored.type,
+      'Content-Length': chunk.length,
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Accept-Ranges': 'bytes',
+    });
+    return res.end(chunk);
+  }
+  res.writeHead(200, {
+    'Content-Type': stored.type,
+    'Content-Length': total,
+    'Accept-Ranges': 'bytes',
+  });
+  return res.end(buffer);
+}
+
+async function handleMediaMock(req, res, method, parts, requestUrl) {
+  const now = nowIso();
+  const keyStatus = () => ({
+    set: Boolean(myApps.media.key),
+    checkedAt: myApps.media.key ? myApps.media.keyMeta.checkedAt : null,
+    limit: myApps.media.key ? myApps.media.keyMeta.limit : null,
+    remaining: myApps.media.key ? myApps.media.keyMeta.remaining : null,
+    connect: true,
+  });
+
+  if (parts.length === 4 && parts[2] === 'key' && parts[3] === 'connect') {
+    if (method !== 'POST') return sendError(res, 405, 'Method not allowed.');
+    const callbackUrl = `${requestUrl.origin}/my-apps/openrouter/callback`;
+    const url = `https://openrouter.ai/auth?callback_url=${encodeURIComponent(callbackUrl)}&code_challenge=mock-challenge&code_challenge_method=S256&key_label=My%20Agent&state=mock-state`;
+    return sendJson(res, 200, { url, expiresAt: new Date(Date.now() + 600000).toISOString() });
+  }
+
+  if (parts.length === 3 && parts[2] === 'key') {
+    if (method === 'GET') return sendJson(res, 200, keyStatus());
+    if (method === 'DELETE') {
+      myApps.media.key = null;
+      myApps.media.keyMeta = { checkedAt: null, limit: null, remaining: null };
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      if (typeof body.key !== 'string' || body.key.trim().length < 8 || /[\s\u0000-\u001f]/.test(body.key.trim())) {
+        return sendError(res, 400, 'key must be one OpenRouter key without spaces.');
+      }
+      myApps.media.key = body.key.trim();
+      myApps.media.keyMeta = { checkedAt: now, limit: 50, remaining: 46.5 };
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, keyStatus());
+    }
+    return sendError(res, 405, 'Method not allowed.');
+  }
+
+  if (parts.length === 3 && parts[2] === 'models' && method === 'GET') {
+    const kind = requestUrl.searchParams.get('kind');
+    if (kind !== 'picture' && kind !== 'video') return sendError(res, 400, 'kind must be picture or video.');
+    return sendJson(res, 200, { kind, stale: false, fetchedAt: now, models: MEDIA_MODELS[kind] });
+  }
+
+  if (parts.length === 3 && parts[2] === 'settings') {
+    if (method === 'GET') return sendJson(res, 200, myApps.media.settings);
+    if (method === 'PATCH') {
+      const body = await readJson(req);
+      const next = { ...myApps.media.settings };
+      if (body.defaultPictureModel !== undefined) {
+        if (!MEDIA_MODELS.picture.some((entry) => entry.id === body.defaultPictureModel)) {
+          return sendError(res, 400, `The picture model "${body.defaultPictureModel}" is not offered.`);
+        }
+        next.defaultPictureModel = body.defaultPictureModel;
+      }
+      if (body.defaultVideoModel !== undefined) {
+        if (!MEDIA_MODELS.video.some((entry) => entry.id === body.defaultVideoModel)) {
+          return sendError(res, 400, `The video model "${body.defaultVideoModel}" is not offered.`);
+        }
+        next.defaultVideoModel = body.defaultVideoModel;
+      }
+      if (body.dailyLimitUsd !== undefined) {
+        if (typeof body.dailyLimitUsd !== 'number' || !Number.isFinite(body.dailyLimitUsd) || body.dailyLimitUsd < 0) {
+          return sendError(res, 400, 'dailyLimitUsd must be a number from 0 to 10000.');
+        }
+        next.dailyLimitUsd = body.dailyLimitUsd;
+      }
+      if (body.monthlyLimitUsd !== undefined) {
+        if (typeof body.monthlyLimitUsd !== 'number' || !Number.isFinite(body.monthlyLimitUsd) || body.monthlyLimitUsd < 0) {
+          return sendError(res, 400, 'monthlyLimitUsd must be a number from 0 to 100000.');
+        }
+        next.monthlyLimitUsd = body.monthlyLimitUsd;
+      }
+      myApps.media.settings = next;
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, next);
+    }
+  }
+
+  if (parts.length === 3 && parts[2] === 'estimate' && method === 'POST') {
+    const body = await readJson(req);
+    const estimate = mediaEstimate(body);
+    return sendJson(res, 200, estimate);
+  }
+
+  if (parts.length === 3 && parts[2] === 'uploads' && method === 'POST') {
+    const buffer = await readBody(req);
+    const type = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) {
+      return sendError(res, 400, 'Send a JPEG, PNG or WebP picture.');
+    }
+    if (buffer.length === 0) return sendError(res, 400, 'The picture is empty.');
+    if (buffer.length > 15 * 1024 * 1024) return sendError(res, 413, 'The picture must be at most 15 MB.');
+    if (!checkPictureBytes(buffer, type)) return sendError(res, 400, 'Send a JPEG, PNG or WebP picture.');
+    const id = randomUUID();
+    const attachedInChat = String(req.headers['x-attached-in-chat'] ?? '') === '1';
+    const upload = { id, type, size: buffer.length, createdAt: now, ...(attachedInChat ? { attachedInChat: true } : {}) };
+    myApps.media.uploads.set(id, { ...upload, buffer });
+    return sendJson(res, 201, { upload, revision: myApps.media.revision });
+  }
+
+  if (parts.length === 3 && parts[2] === 'jobs') {
+    if (method === 'GET') {
+      return sendJson(res, 200, { revision: myApps.media.revision, jobs: myApps.media.jobs.map(mediaJobJson) });
+    }
+    if (method === 'POST') {
+      const body = await readJson(req);
+      if (typeof body.clientId !== 'string' || !body.clientId) {
+        return sendError(res, 400, 'clientId is required: a UUID for this job, so it is safe to send twice.');
+      }
+      const existing = myApps.media.jobs.find((job) => job.clientId === body.clientId);
+      if (existing) return sendJson(res, 200, { job: mediaJobJson(existing), revision: myApps.media.revision });
+      if (!myApps.media.key) {
+        return sendError(res, 409, 'Add an OpenRouter key in settings first: OpenRouter needs a key to make pictures and videos.');
+      }
+      let estimate;
+      try {
+        estimate = mediaEstimate(body);
+      } catch (error) {
+        return sendError(res, error.status || 400, error.message);
+      }
+      const kind = estimate.kind;
+      const status = estimate.needsConfirm ? 'waiting' : 'queued';
+      const job = addMediaJobFields({
+        id: `job-${randomUUID()}`,
+        clientId: body.clientId,
+        kind,
+        status,
+        model: estimate.model,
+        prompt: estimate.prompt,
+        choices: estimate.choices,
+        inputs: estimate.inputs,
+        firstFrame: estimate.firstFrame,
+        estimateUsd: estimate.estimateUsd,
+        estimateKnown: estimate.known,
+        priceText: estimate.priceText,
+        waitReason: estimate.waitReason,
+        createdAt: now,
+        updatedAt: now,
+      });
+      myApps.media.jobs.push(job);
+      // Pictures inside the limit start at once and finish as done in the mock.
+      if (status === 'queued') mockFinishJob(job);
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 201, { job: mediaJobJson(job), revision: myApps.media.revision });
+    }
+  }
+
+  const jobMatch = /^\/media\/jobs\/([^/]+)$/.exec(`/${parts.slice(1).join('/')}`);
+  if (jobMatch) {
+    const job = myApps.media.jobs.find((entry) => entry.id === decodeURIComponent(jobMatch[1]));
+    if (!job) return sendError(res, 404, 'Job not found.');
+    if (method === 'GET') return sendJson(res, 200, { revision: myApps.media.revision, job: mediaJobJson(job) });
+    if (method === 'DELETE') {
+      myApps.media.jobs = myApps.media.jobs.filter((entry) => entry.id !== job.id);
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, { ok: true, revision: myApps.media.revision });
+    }
+    return sendError(res, 405, 'Method not allowed.');
+  }
+
+  if (parts.length === 5 && parts[2] === 'jobs' && method === 'POST') {
+    const id = decodeURIComponent(parts[3]);
+    const action = parts[4];
+    const job = myApps.media.jobs.find((entry) => entry.id === id);
+    if (!job) return sendError(res, 404, 'Job not found.');
+    if (action === 'confirm') {
+      const body = await readJson(req);
+      if (job.status !== 'waiting') return sendError(res, 409, 'This job is not waiting for a yes.');
+      const expected = body.estimate === null || body.estimate === undefined ? null : Number(body.estimate);
+      const stored = job.estimateKnown ? job.estimateUsd : null;
+      const same = expected === stored || (expected !== null && stored !== null && Math.abs(expected - stored) < 1e-9);
+      if (!same) {
+        return sendError(res, 409, `The price changed. Confirm the new estimate: ${stored === null ? 'unknown price' : `${stored.toFixed(2)} USD`}.`);
+      }
+      if (!myApps.media.key) return sendError(res, 409, 'Add an OpenRouter key in settings first.');
+      job.status = 'queued';
+      job.confirmedAt = now;
+      job.updatedAt = now;
+      mockFinishJob(job);
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, { job: mediaJobJson(job), revision: myApps.media.revision });
+    }
+    if (action === 'retry') {
+      const retryable =
+        job.kind === 'video' &&
+        job.status === 'failed' &&
+        /file could not be loaded/i.test(`${job.failure ?? ''} ${job.note ?? ''}`);
+      if (!retryable) return sendError(res, 409, 'This job cannot be loaded again.');
+      const fileId = `file-${randomUUID()}`;
+      addMediaFile(fileId, MOCK_VIDEO_MP4, 'video/mp4', 'made-video.mp4');
+      job.files = [fileId];
+      job.status = 'done';
+      job.failure = null;
+      job.note = null;
+      job.finishedAt = now;
+      job.updatedAt = now;
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, { job: mediaJobJson(job), revision: myApps.media.revision });
+    }
+    if (action === 'stop') {
+      const canStop = job.status === 'waiting' || job.status === 'queued' || (job.status === 'running' && job.kind === 'picture');
+      if (!canStop) {
+        if (job.kind === 'video') return sendError(res, 409, 'A video cannot be stopped once it is running. You can close the app, it goes on on your PC.');
+        return sendError(res, 409, 'This job cannot be stopped.');
+      }
+      job.status = 'stopped';
+      job.finishedAt = now;
+      job.updatedAt = now;
+      myApps.media.revision += 1;
+      myAppsTouch();
+      return sendJson(res, 200, { job: mediaJobJson(job), revision: myApps.media.revision });
+    }
+    return sendError(res, 404, 'Not found.');
+  }
+
+  if (parts.length === 4 && parts[2] === 'jobs' && method === 'GET') {
+    const job = myApps.media.jobs.find((entry) => entry.id === decodeURIComponent(parts[3]));
+    if (!job) return sendError(res, 404, 'Job not found.');
+    return sendJson(res, 200, { revision: myApps.media.revision, job: mediaJobJson(job) });
+  }
+
+  if (parts.length === 3 && parts[2] === 'file') {
+    return serveMediaFile(req, res, decodeURIComponent(parts[3] ?? ''));
+  }
+
+  if (parts.length === 3 && method === 'GET') {
+    // GET /media/:id/file is four parts; nothing else here.
+    return sendError(res, 404, 'Not found.');
+  }
+
+  if (parts.length === 4 && parts[3] === 'file' && method === 'GET') {
+    return serveMediaFile(req, res, decodeURIComponent(parts[2]));
+  }
+
+  if (parts.length === 3 && method === 'DELETE') {
+    const fileId = decodeURIComponent(parts[2]);
+    if (!myApps.media.files.has(fileId)) return sendError(res, 404, 'This picture or video was not found.');
+    myApps.media.files.delete(fileId);
+    for (const job of myApps.media.jobs) job.files = job.files.filter((id) => id !== fileId);
+    myApps.media.revision += 1;
+    myAppsTouch();
+    return sendJson(res, 200, { ok: true, revision: myApps.media.revision });
+  }
+
+  return sendError(res, 404, 'Not found.');
+}
+
+function mockFinishJob(job) {
+  const now = nowIso();
+  if (/\bfail\b/i.test(job.prompt)) {
+    job.status = 'failed';
+    job.failure = 'The model stopped with an error. Nothing was charged.';
+    job.mayHaveCost = false;
+    job.finishedAt = now;
+    job.updatedAt = now;
+    return;
+  }
+  if (job.kind === 'picture') {
+    const count = Math.max(1, Number(job.choices.count) || 1);
+    const files = [];
+    for (let i = 0; i < count; i += 1) {
+      const fileId = `file-${randomUUID()}`;
+      addMediaFile(fileId, mockPicturePng(), 'image/png', `made-picture-${i + 1}.png`);
+      files.push(fileId);
+    }
+    job.files = files;
+    job.realCostUsd = job.estimateKnown ? (job.estimateUsd ?? 0) : null;
+    job.status = 'done';
+    job.finishedAt = now;
+    job.updatedAt = now;
+    return;
+  }
+  const fileId = /\bbroken\b/i.test(job.prompt) ? `file-${randomUUID()}` : `file-${randomUUID()}`;
+  if (/\bbroken\b/i.test(job.prompt)) {
+    addMediaFile(fileId, Buffer.from('not a real video'), 'video/mp4', 'broken-video.mp4');
+    job.status = 'done';
+  } else {
+    addMediaFile(fileId, MOCK_VIDEO_MP4, 'video/mp4', 'made-video.mp4');
+    job.status = 'done';
+  }
+  job.files = [fileId];
+  job.realCostUsd = job.estimateKnown ? (job.estimateUsd ?? 0) : null;
+  job.finishedAt = now;
+  job.updatedAt = now;
+}
+
+async function handleMyAppsApi(req, res, method, subPath, requestUrl) {
+  // /apps
+  if (method === 'GET' && subPath === '/apps') {
+    const apps = [...myApps.apps]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(myAppsSummary);
+    return sendJson(res, 200, { revision: myApps.revision, apps });
+  }
+
+  if (method === 'GET' && subPath === '/changes') {
+    const since = Number(requestUrl.searchParams.get('since') || 0);
+    if (!Number.isFinite(since)) return sendError(res, 400, 'Send a number in since.');
+    if (myApps.revision > since) return sendJson(res, 200, { revision: myApps.revision });
+    if (myApps.waiters.size >= 20) {
+      const oldest = myApps.waiters.values().next().value;
+      if (oldest) {
+        clearTimeout(oldest.timer);
+        myApps.waiters.delete(oldest);
+        oldest.resolve();
+      }
+    }
+    await new Promise((resolve) => {
+      const waiter = { since, resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        myApps.waiters.delete(waiter);
+        resolve();
+      }, 25000);
+      myApps.waiters.add(waiter);
+      req.on('close', () => {
+        clearTimeout(waiter.timer);
+        myApps.waiters.delete(waiter);
+        resolve();
+      });
+    });
+    if (!res.headersSent && !res.writableEnded) return sendJson(res, 200, { revision: myApps.revision });
+    return;
+  }
+
+  // Older PC: no to-dos and no media service.
+  if (OLD_SERVER && (subPath === '/todos' || subPath.startsWith('/todos/') || subPath === '/media' || subPath.startsWith('/media/'))) {
+    return sendError(res, 404, 'Not found.');
+  }
+
+  if (subPath === '/media' || subPath.startsWith('/media/')) {
+    return handleMediaMock(req, res, method, ['api', ...subPath.split('/').filter(Boolean)], requestUrl);
+  }
+
+  const today = localDateParts(new Date()).date;
+
+  if (method === 'GET' && subPath === '/reminders') {
+    const full = !OLD_SERVER && requestUrl.searchParams.get('full') === '1';
+    if (full) {
+      return sendJson(res, 200, {
+        revision: myApps.revision,
+        reminders: myAppsRefreshReminders().map(fullReminder),
+      });
+    }
+    return sendJson(res, 200, { revision: myApps.revision, reminders: myAppsRefreshReminders() });
+  }
+
+  if (method === 'POST' && subPath === '/reminders') {
+    const body = await readJson(req);
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!text) return sendError(res, 400, 'text is required.');
+    if (typeof body.clientId === 'string' && body.clientId) {
+      const existing = myApps.reminders.find((reminder) => reminder.clientId === body.clientId);
+      if (existing) return sendJson(res, 200, { reminder: fullReminder(existing), revision: myApps.revision });
+    }
+    const timed = Boolean(body.date || body.time) || (body.kind !== 'todo' && (body.repeat || body.againEvery));
+    const reminder = {
+      id: randomUUID(),
+      appId: null,
+      kind: body.kind === 'todo' && !timed ? 'todo' : 'timed',
+      text,
+      date: typeof body.date === 'string' ? body.date : null,
+      time: typeof body.time === 'string' ? body.time : null,
+      repeat: typeof body.repeat === 'string' ? body.repeat : 'none',
+      ...(Array.isArray(body.days) ? { days: body.days } : {}),
+      due: typeof body.due === 'string' ? body.due : null,
+      againEvery: typeof body.againEvery === 'number' && body.againEvery > 0 ? body.againEvery : null,
+      againUntil: typeof body.againUntil === 'string' ? body.againUntil : null,
+      note: typeof body.note === 'string' ? body.note : '',
+      state: 'open',
+      doneDates: [],
+      createdAt: nowIso(),
+      ...(typeof body.clientId === 'string' ? { clientId: body.clientId } : {}),
+      ...(typeof body.at === 'string' ? { at: body.at } : {}),
+    };
+    myApps.reminders.push(reminder);
+    myAppsTouch();
+    return sendJson(res, 201, { reminder: fullReminder(reminder), revision: myApps.revision });
+  }
+
+  const reminderActionMatch = /^\/reminders\/([^/]+)\/(done|undo|snooze)$/.exec(subPath);
+  if (method === 'POST' && reminderActionMatch) {
+    const id = decodeURIComponent(reminderActionMatch[1]);
+    const action = reminderActionMatch[2];
+    const reminder = myApps.reminders.find((entry) => entry.id === id);
+    if (!reminder) return sendError(res, 404, 'This reminder was not found.');
+    const body = await readJson(req);
+    const date = typeof body.date === 'string' ? body.date : today;
+    reminder.doneDates = reminder.doneDates ?? [];
+    const reminderKind = reminder.kind ?? (reminder.date || reminder.time ? 'timed' : 'todo');
+    const repeatingTimed =
+      reminderKind === 'timed' && Boolean(reminder.repeat && reminder.repeat !== 'none');
+    if (action === 'done') {
+      if (!reminder.doneDates.includes(date)) reminder.doneDates.push(date);
+      // A repeating reminder stays open: Done finishes only the given day (H6).
+      if (repeatingTimed) {
+        reminder.state = 'open';
+        reminder.doneAt = null;
+      } else {
+        reminder.state = 'done';
+        reminder.doneAt = nowIso();
+      }
+    } else if (action === 'undo') {
+      reminder.doneDates = reminder.doneDates.filter((entry) => entry !== date);
+      reminder.state = 'open';
+      reminder.doneAt = null;
+    } else {
+      if (typeof body.date !== 'string' || typeof body.time !== 'string') {
+        return sendError(res, 400, 'Send date and time to snooze.');
+      }
+      reminder.date = body.date;
+      reminder.time = body.time;
+      reminder.snoozedTo = { date: body.date, time: body.time };
+      reminder.state = 'open';
+    }
+    myAppsTouch();
+    return sendJson(res, 200, { reminder: fullReminder(reminder), revision: myApps.revision });
+  }
+
+  const reminderMatch = /^\/reminders\/([^/]+)$/.exec(subPath);
+  if (method === 'PATCH' && reminderMatch) {
+    const id = decodeURIComponent(reminderMatch[1]);
+    const reminder = myApps.reminders.find((entry) => entry.id === id);
+    if (!reminder) return sendError(res, 404, 'This reminder was not found.');
+    const body = await readJson(req);
+    for (const key of ['text', 'kind', 'date', 'time', 'repeat', 'days', 'due', 'againEvery', 'againUntil', 'note', 'state', 'doneAt', 'snoozedTo']) {
+      if (key in body) reminder[key] = body[key];
+    }
+    if (typeof body.text === 'string' && !body.text.trim()) return sendError(res, 400, 'text is required.');
+    myAppsTouch();
+    return sendJson(res, 200, { reminder: fullReminder(reminder), revision: myApps.revision });
+  }
+  if (method === 'DELETE' && reminderMatch) {
+    const id = decodeURIComponent(reminderMatch[1]);
+    myApps.reminders = myApps.reminders.filter((reminder) => reminder.id !== id);
+    myAppsTouch();
+    return sendJson(res, 200, { ok: true, revision: myApps.revision });
+  }
+
+  if (method === 'GET' && subPath === '/todos') {
+    const todos = myAppsRefreshReminders()
+      .map(fullReminder)
+      .filter((reminder) => reminder.kind === 'todo');
+    return sendJson(res, 200, {
+      revision: myApps.revision,
+      todos,
+      dailyAt: myApps.todoSettings.dailyAt,
+    });
+  }
+
+  if (method === 'PATCH' && subPath === '/todos/settings') {
+    const body = await readJson(req);
+    if (!('dailyAt' in body)) return sendError(res, 400, 'Send dailyAt.');
+    if (body.dailyAt !== null && (typeof body.dailyAt !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(body.dailyAt))) {
+      return sendError(res, 400, 'dailyAt must be HH:MM or null.');
+    }
+    myApps.todoSettings.dailyAt = body.dailyAt;
+    myAppsTouch();
+    return sendJson(res, 200, { ok: true, dailyAt: myApps.todoSettings.dailyAt, revision: myApps.revision });
+  }
+
+  // The real service answers and reads the flat form { revision, tabs, hidden }.
+  if (method === 'GET' && subPath === '/layout') {
+    const newPhone = requestUrl.searchParams.get('builtins') === '2';
+    const tabs = newPhone ? myApps.layout.tabs : myApps.layout.tabs.filter((entry) => entry !== 'todo');
+    return sendJson(res, 200, { revision: myApps.layoutRevision, tabs, hidden: myApps.layout.hidden });
+  }
+
+  if (method === 'PUT' && subPath === '/layout') {
+    const newPhone = requestUrl.searchParams.get('builtins') === '2';
+    const body = await readJson(req);
+    if (typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 0) {
+      return sendError(res, 400, 'revision is required. Read the layout first with GET /api/layout.');
+    }
+    if (!Array.isArray(body.tabs)) return sendError(res, 400, 'tabs is required.');
+    if (!Array.isArray(body.hidden)) return sendError(res, 400, 'hidden is required.');
+    const builtins = ['feed', 'todo', 'ideas', 'goals', 'library'];
+    const isEntry = (entry) =>
+      typeof entry === 'string' &&
+      (builtins.includes(entry) || /^app:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(entry));
+    if (!body.tabs.every(isEntry) || new Set(body.tabs).size !== body.tabs.length || body.tabs.filter((entry) => entry !== 'todo').length > 12) {
+      return sendError(res, 400, 'Each tab must be feed, todo, ideas, goals, library or app:<uuid>.');
+    }
+    if (!body.hidden.every((id) => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) {
+      return sendError(res, 400, 'hidden must be a list of app ids.');
+    }
+    if (body.tabs.some((entry) => body.hidden.includes(entry.slice(4)))) {
+      return sendError(res, 400, 'An app cannot be in both tabs and hidden.');
+    }
+    if (newPhone) {
+      const missing = builtins.filter((entry) => !body.tabs.includes(entry));
+      if (missing.length > 0) {
+        return sendError(res, 400, `tabs must name every built-in entry once: ${builtins.join(', ')}.`);
+      }
+    } else if (body.tabs.includes('todo')) {
+      return sendError(res, 400, 'Each tab must be feed, ideas, goals, library or app:<uuid>.');
+    }
+    if (body.revision !== myApps.layoutRevision) {
+      return sendError(res, 409, 'The layout changed somewhere else. Reload and try again.');
+    }
+    for (const entry of body.tabs) {
+      if (entry.startsWith('app:') && !findMyApp(entry.slice(4))) {
+        return sendError(res, 404, 'App not found.');
+      }
+    }
+    let storedTabs = [...body.tabs];
+    let responseTabs = [...body.tabs];
+    if (!newPhone) {
+      if (!storedTabs.includes('todo')) storedTabs = [...storedTabs, 'todo'];
+      responseTabs = storedTabs.filter((entry) => entry !== 'todo');
+    }
+    myApps.layout = { tabs: storedTabs, hidden: [...body.hidden] };
+    myApps.layoutRevision += 1;
+    myAppsTouch();
+    return sendJson(res, 200, { revision: myApps.layoutRevision, tabs: responseTabs, hidden: myApps.layout.hidden });
+  }
+
+  const appMatch = /^\/apps\/([^/]+)$/.exec(subPath);
+  if (appMatch) {
+    const app = findMyApp(decodeURIComponent(appMatch[1]));
+    if (!app) return sendError(res, 404, 'This app was not found.');
+    if (method === 'GET') return sendJson(res, 200, myAppsDetail(app));
+    if (method === 'PATCH') {
+      const body = await readJson(req);
+      if (!('appears' in body)) return sendError(res, 400, 'Send appears.');
+      app.appears = body.appears;
+      app.updatedAt = nowIso();
+      app.lastChange = 'updated';
+      myAppsTouch();
+      return sendJson(res, 200, { ...myAppsSummary(app), revision: myApps.revision });
+    }
+    if (method === 'DELETE') {
+      myApps.apps = myApps.apps.filter((entry) => entry.id !== app.id);
+      myApps.items.delete(app.id);
+      myApps.reminders = myApps.reminders.filter((reminder) => reminder.appId !== app.id);
+      const nextTabs = myApps.layout.tabs.filter((entry) => entry !== `app:${app.id}`);
+      const nextHidden = myApps.layout.hidden.filter((id) => id !== app.id);
+      if (nextTabs.length !== myApps.layout.tabs.length || nextHidden.length !== myApps.layout.hidden.length) {
+        myApps.layout = { tabs: nextTabs, hidden: nextHidden };
+        myApps.layoutRevision += 1;
+      }
+      myAppsTouch();
+      return sendJson(res, 200, { ok: true, revision: myApps.revision });
+    }
+  }
+
+  const itemsMatch = /^\/apps\/([^/]+)\/items$/.exec(subPath);
+  if (itemsMatch) {
+    const app = findMyApp(decodeURIComponent(itemsMatch[1]));
+    if (!app) return sendError(res, 404, 'This app was not found.');
+    const rows = myApps.items.get(app.id) ?? [];
+    if (method === 'GET') {
+      return sendJson(res, 200, {
+        revision: myApps.revision,
+        items: rows.map((row) => publicItem(app.id, row)),
+      });
+    }
+    if (method === 'POST') {
+      const body = await readJson(req);
+      if (typeof body.collection !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/.test(body.collection)) {
+        return sendError(res, 400, 'Send a collection name.');
+      }
+      const fieldError = checkMyAppFields(body.fields);
+      if (fieldError) return sendError(res, 400, fieldError);
+      if (rows.length >= 5000) return sendError(res, 409, 'This app has too many items.');
+      if (typeof body.id === 'string' && body.id) {
+        const existing = rows.find((row) => row.id === body.id);
+        if (existing) return sendJson(res, 200, { item: publicItem(app.id, existing), revision: myApps.revision });
+      }
+      const row = {
+        id: typeof body.id === 'string' && body.id ? body.id : randomUUID(),
+        appId: app.id,
+        collection: body.collection,
+        fields: { ...body.fields },
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      rows.push(row);
+      myApps.items.set(app.id, rows);
+      app.updatedAt = nowIso();
+      myAppsTouch();
+      return sendJson(res, 201, { item: publicItem(app.id, row), revision: myApps.revision });
+    }
+  }
+
+  const itemMatch = /^\/apps\/([^/]+)\/items\/([^/]+)$/.exec(subPath);
+  if (itemMatch) {
+    const app = findMyApp(decodeURIComponent(itemMatch[1]));
+    if (!app) return sendError(res, 404, 'This app was not found.');
+    const itemId = decodeURIComponent(itemMatch[2]);
+    const rows = myApps.items.get(app.id) ?? [];
+    const row = rows.find((entry) => entry.id === itemId);
+    if (method === 'PATCH') {
+      if (!row) return sendError(res, 404, 'This item was not found.');
+      const body = await readJson(req);
+      const fieldError = checkMyAppFields(body.fields);
+      if (fieldError) return sendError(res, 400, fieldError);
+      for (const [key, value] of Object.entries(body.fields)) {
+        if (value === null) delete row.fields[key];
+        else row.fields[key] = value;
+      }
+      row.updatedAt = nowIso();
+      app.updatedAt = nowIso();
+      myAppsTouch();
+      return sendJson(res, 200, { item: publicItem(app.id, row), revision: myApps.revision });
+    }
+    if (method === 'DELETE') {
+      myApps.items.set(app.id, rows.filter((entry) => entry.id !== itemId));
+      app.updatedAt = nowIso();
+      myAppsTouch();
+      return sendJson(res, 200, { ok: true, revision: myApps.revision });
+    }
+  }
+
+  const picturesMatch = /^\/apps\/([^/]+)\/pictures$/.exec(subPath);
+  if (picturesMatch && method === 'POST') {
+    const app = findMyApp(decodeURIComponent(picturesMatch[1]));
+    if (!app) return sendError(res, 404, 'This app was not found.');
+    const buffer = await readBody(req);
+    if (buffer.length === 0 || buffer.length > 1.5 * 1024 * 1024) return sendError(res, 413, 'The picture is too large.');
+    const type = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!checkPictureBytes(buffer, type)) return sendError(res, 400, 'Send a JPEG, PNG or WebP picture.');
+    const id = randomUUID();
+    myApps.pictures.set(`${app.id}:${id}`, { buffer, type });
+    myAppsTouch();
+    return sendJson(res, 201, {
+      picture: { id, appId: app.id, type, size: buffer.length, createdAt: nowIso() },
+      reference: `picture:${id}`,
+      revision: myApps.revision,
+    });
+  }
+
+  const pictureMatch = /^\/apps\/([^/]+)\/pictures\/([^/]+)$/.exec(subPath);
+  if (pictureMatch && method === 'GET') {
+    const app = findMyApp(decodeURIComponent(pictureMatch[1]));
+    if (!app) return sendError(res, 404, 'This app was not found.');
+    const picture = myApps.pictures.get(`${app.id}:${decodeURIComponent(pictureMatch[2])}`);
+    if (!picture) return sendError(res, 404, 'This picture was not found.');
+    res.writeHead(200, { 'Content-Type': picture.type, 'Content-Length': picture.buffer.length });
+    return res.end(picture.buffer);
+  }
+
+  return sendError(res, 404, 'Not found.');
+}
+
+// ---------------------------------------------------------------------------
+// The agent's browser (TASK-18C B)
+// ---------------------------------------------------------------------------
+
+function browserCurrent() {
+  const handoff = state.browserHandoff;
+  if (handoff && !handoff.closed) {
+    return {
+      browserId: handoff.browserId,
+      title: 'Mock page — example.com',
+      status: 'waiting',
+      lastActivityAt: handoff.openedAt,
+    };
+  }
+  return state.currentBrowser;
+}
+
+function validateBrowserInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  if (input.type === 'mouse') {
+    if (!['move', 'down', 'up'].includes(input.event)) return false;
+    if (!Number.isFinite(input.x) || !Number.isFinite(input.y)) return false;
+    if (input.x < 0 || input.x > 1 || input.y < 0 || input.y > 1) return false;
+    if (input.button !== undefined && !['left', 'middle', 'right'].includes(input.button)) return false;
+    return true;
+  }
+  if (input.type === 'wheel') {
+    return (
+      Number.isInteger(input.deltaX) &&
+      Number.isInteger(input.deltaY) &&
+      Math.abs(input.deltaX) <= 5000 &&
+      Math.abs(input.deltaY) <= 5000
+    );
+  }
+  if (input.type === 'text') {
+    return typeof input.text === 'string' && input.text.length >= 1 && input.text.length <= 2000;
+  }
+  if (input.type === 'copy') return true;
+  if (input.type === 'key') {
+    return typeof input.key === 'string' && input.key.length <= 32 && /^[A-Za-z0-9+]+$/.test(input.key);
+  }
+  return false;
+}
+
+function browserDebugPayload() {
+  const handoff = state.browserHandoff;
+  return {
+    currentBrowser: browserCurrent(),
+    handoff: handoff
+      ? {
+          turnId: handoff.turnId,
+          messageId: handoff.messageId,
+          taskId: handoff.taskId,
+          closed: handoff.closed,
+          frames: handoff.frames,
+          acked: state.browserAcked,
+          loginSaved: handoff.loginSaved,
+          navigation: handoff.navigation,
+        }
+      : null,
+    inputs: state.browserInputs,
+  };
+}
+
+async function handleBrowser(req, res, method, path, requestUrl) {
+  if (NO_BROWSER) {
+    return sendError(res, 404, 'This server has no browser. Update My Agent on your PC to use it.');
+  }
+
+  if (method === 'GET' && path === '/api/browser') {
+    return sendJson(res, 200, { currentBrowser: browserCurrent() });
+  }
+
+  if (method === 'GET' && path === '/api/browser/screen') {
+    const handoff = state.browserHandoff;
+    if (handoff && !handoff.closed) {
+      return sendError(res, 423, 'The browser handoff has the page now.');
+    }
+    if (!state.currentBrowser) {
+      return sendError(res, 404, 'No browser page is open.');
+    }
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Content-Length': MOCK_BROWSER_PNG.length,
+      'Cache-Control': 'no-store',
+      'X-Screen-Captured-At': nowIso(),
+      'X-Screen-State': 'active',
+    });
+    return res.end(MOCK_BROWSER_PNG);
+  }
+
+  if (method === 'GET' && path === '/api/browser-handoff/stream') {
+    const turnId = requestUrl.searchParams.get('turnId') || '';
+    const handoff = state.browserHandoff;
+    if (!turnId) return sendError(res, 400, 'Send the turnId of the handoff.');
+    if (!handoff || handoff.turnId !== turnId || handoff.closed) {
+      return sendError(res, 423, 'The browser handoff has ended. Go back to the chat.');
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders?.();
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(MOCK_BROWSER_PNG.length, 0);
+    const zeroFrame = Buffer.alloc(4);
+    let tick = 0;
+    const sendFrame = () => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(header);
+      res.write(MOCK_BROWSER_PNG);
+      handoff.frames += 1;
+    };
+    sendFrame();
+    const timer = setInterval(() => {
+      if (res.writableEnded || res.destroyed || handoff.closed) {
+        cleanup();
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      tick += 1;
+      // Every fourth frame is a zero-length keep-alive nudge.
+      if (tick % 4 === 3) res.write(zeroFrame);
+      else sendFrame();
+    }, 250);
+    timer.unref?.();
+    const cleanup = () => clearInterval(timer);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/browser-handoff/frame-ack') {
+    const body = await readJson(req);
+    const handoff = state.browserHandoff;
+    if (!handoff || handoff.closed || handoff.turnId !== body.turnId) {
+      return sendError(res, 423, 'The browser handoff has ended. Go back to the chat.');
+    }
+    state.browserAcked += 1;
+    return sendJson(res, 200, { ok: true, origin: 'https://example.com/inbox' });
+  }
+
+  if (method === 'POST' && path === '/api/browser-handoff') {
+    const body = await readJson(req);
+    const handoff = state.browserHandoff;
+    if (!handoff || handoff.closed || handoff.turnId !== body.turnId) {
+      return sendError(res, 423, 'The browser handoff has ended. Go back to the chat.');
+    }
+    if (!Array.isArray(body.inputs) || body.inputs.length === 0 || body.inputs.length > 64) {
+      return sendError(res, 400, 'Send one or more browser inputs.');
+    }
+    if (!body.inputs.every(validateBrowserInput)) {
+      return sendError(res, 400, 'Invalid browser input.', 'invalid_input');
+    }
+    state.browserInputs.push({ at: nowIso(), inputs: body.inputs });
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (method === 'POST' && path === '/api/browser-handoff/done') {
+    const body = await readJson(req);
+    const handoff = state.browserHandoff;
+    if (!handoff || handoff.closed || handoff.turnId !== body.turnId) {
+      return sendError(res, 423, 'The browser handoff has ended. Go back to the chat.');
+    }
+    handoff.closed = true;
+    handoff.closedAt = nowIso();
+    const turn = state.turns.find((row) => row.id === handoff.turnId);
+    if (turn) {
+      turn.handoffMessageId = null;
+      setTurn(turn.id, { status: 'succeeded' });
+    }
+    const task = findTask(handoff.taskId);
+    if (task) {
+      task.status = 'done';
+      task.result = 'The owner signed in and returned control.';
+      task.updatedAt = nowIso();
+      task.closedAt = nowIso();
+    }
+    broadcast({ type: 'refresh' });
+    return sendJson(res, 200, { ok: true, savableLogin: { host: handoff.savableHost } });
+  }
+
+  if (method === 'POST' && path === '/api/browser-handoff/save-login') {
+    const body = await readJson(req);
+    const handoff = state.browserHandoff;
+    if (!handoff || handoff.turnId !== body.turnId) {
+      return sendError(res, 423, 'The browser handoff has ended. Go back to the chat.');
+    }
+    if (!handoff.closed) return sendError(res, 409, 'Give control back before saving the login.');
+    if (!handoff.savableHost) return sendError(res, 409, 'There is no login to save.');
+    handoff.loginSaved = true;
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (method === 'POST' && path === '/api/browser-handoff/navigate') {
+    const body = await readJson(req);
+    if (body.action !== 'back' && body.action !== 'reload') {
+      return sendError(res, 400, 'Use back or reload.');
+    }
+    const handoff = state.browserHandoff;
+    if (!handoff || handoff.closed || handoff.turnId !== body.turnId) {
+      return sendError(res, 423, 'The browser handoff has ended. Go back to the chat.');
+    }
+    handoff.navigation.push(body.action);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  return sendError(res, 404, 'Not found.');
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
+
+const server = http.createServer(async (req, res) => {
+  const requestUrl = new URL(req.url, `http://${req.headers.host || `localhost:${PORT}`}`);
+  const path = requestUrl.pathname;
+  const method = req.method || 'GET';
+
+  res.setHeader('Access-Control-Allow-Origin', '');
+  res.removeHeader('Access-Control-Allow-Origin');
+
+  // Pretend OpenRouter page and callback for the one-tap mock flow. They are
+  // opened by the browser without the app's bearer token.
+  if (method === 'GET' && path === '/openrouter/auth') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(
+      '<!doctype html><html><head><meta charset="utf-8"><title>OpenRouter</title></head><body><h1>OpenRouter (mock)</h1><p>This is the pretend OpenRouter page.</p><a href="/my-apps/openrouter/callback?code=mock">Connect</a></body></html>',
+    );
+  }
+  if (method === 'GET' && path === '/my-apps/openrouter/callback') {
+    const code = requestUrl.searchParams.get('code');
+    const failed = requestUrl.searchParams.get('error') || !code;
+    if (!failed) {
+      myApps.media.key = 'sk-or-mock-connected-key';
+      myApps.media.keyMeta = { checkedAt: nowIso(), limit: 50, remaining: 46.5 };
+      myApps.media.revision += 1;
+      myAppsTouch();
+    }
+    res.writeHead(302, {
+      Location: `myagent:///media-settings?openrouter=${failed ? 'failed' : 'connected'}`,
+      'Cache-Control': 'no-store',
+    });
+    return res.end();
+  }
+
+  // Every request needs the bearer token.
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (token !== activeToken) {
+    if (wrongKeysPaused) {
+      return sendError(res, 429, 'Too many wrong keys. Wait a moment and try again.');
+    }
+    return sendError(res, 401, 'Wrong access token.');
+  }
+
+  try {
+    // My apps (miniapps) under /my-apps
+    if (method === 'GET' && path === '/my-apps/health') {
+      return sendJson(res, 200, { ok: true });
+    }
+    if (path.startsWith('/my-apps/api/')) {
+      return await handleMyAppsApi(req, res, method, path.slice('/my-apps/api'.length), requestUrl);
+    }
+    if (method === 'POST' && path === '/mock/my-apps/add-item') {
+      const body = await readJson(req);
+      const name =
+        typeof body.name === 'string' && body.name.trim()
+          ? body.name.trim()
+          : typeof body.text === 'string' && body.text.trim()
+            ? body.text.trim()
+            : 'Apples';
+      const app = myApps.apps.find((entry) => entry.id === SHOPPING_APP_ID) ?? myApps.apps[0];
+      if (!app) return sendError(res, 409, 'There is no app to add to.');
+      const rows = myApps.items.get(app.id) ?? [];
+      const row = {
+        id: randomUUID(),
+        appId: app.id,
+        collection: typeof body.collection === 'string' && body.collection ? body.collection : 'shopping',
+        fields: { name, done: false },
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      rows.push(row);
+      myApps.items.set(app.id, rows);
+      app.updatedAt = nowIso();
+      app.refreshedAt = nowIso();
+      myAppsTouch();
+      return sendJson(res, 201, { item: publicItem(app.id, row), revision: myApps.revision });
+    }
+
+    // Live updates
+    if (method === 'GET' && path === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      sseClients.add(res);
+      res.write(': connected\n\n');
+      // Give the client the current state right away.
+      res.write(`data: ${JSON.stringify({ type: 'refresh' })}\n\n`);
+      const activity = [...activeActivity.values()];
+      if (activity.length) res.write(`data: ${JSON.stringify({ type: 'activity', items: activity })}\n\n`);
+      const cleanup = () => sseClients.delete(res);
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      return;
+    }
+
+    if (method === 'GET' && path === '/api/state') {
+      return sendJson(res, 200, statePayload());
+    }
+
+    if (method === 'GET' && path === '/mock/browser') {
+      return sendJson(res, 200, browserDebugPayload());
+    }
+
+    // Changes the active key while clients are connected. The next call with the
+    // old key answers 401, or 429 "Too many wrong keys..." when the body has
+    // "paused": true (TASK-18E). Uses the current key like every other route.
+    if (method === 'POST' && path === '/mock/key') {
+      const body = await readJson(req);
+      const next = typeof body?.token === 'string' ? body.token.trim() : '';
+      if (!next) return sendError(res, 400, 'Send the new token.');
+      wrongKeysPaused = body?.paused === true;
+      activeToken = next;
+      dropAllStreams();
+      return sendJson(res, 200, { ok: true, paused: wrongKeysPaused });
+    }
+
+    // Imitates a PC with or without speech to text (TASK-19A 4).
+    if (method === 'POST' && path === '/mock/speech') {
+      const body = await readJson(req);
+      state.speechReady = body?.ready !== false;
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true, speechReady: state.speechReady });
+    }
+
+    if (
+      path === '/api/browser' ||
+      path.startsWith('/api/browser/') ||
+      path === '/api/browser-handoff' ||
+      path.startsWith('/api/browser-handoff/')
+    ) {
+      return await handleBrowser(req, res, method, path, requestUrl);
+    }
+
+    if (method === 'GET' && path === '/api/channels') {
+      // The engine's real shape (../nod/src/server/channels.ts): channels inside channels.
+      return sendJson(res, 200, {
+        channels: {
+          ready: true,
+          channels: [
+            { provider: 'telegram', status: 'configured', available: true, ownerLinked: true, lastMessageAt: null },
+            { provider: 'whatsapp', status: 'disabled', available: true, ownerLinked: false, lastMessageAt: null },
+          ],
+        },
+        error: null,
+        inbox: [],
+        deliveries: [],
+      });
+    }
+
+    if (method === 'POST' && path === '/api/bots') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendError(res, 400, 'Send a chat name.');
+      }
+      const fields = Object.keys(body);
+      const allowed = new Set(['name', 'model', 'source', 'job']);
+      if (!fields.every((field) => allowed.has(field)) || !('name' in body)) {
+        return sendError(res, 400, 'Send only the chat name and an optional model.');
+      }
+      if (body.job !== undefined && (typeof body.job !== 'string' || body.job.trim().length > 80)) {
+        return sendError(res, 400, 'Use 80 characters or fewer for the job.');
+      }
+      const name = checkBotName(body.name);
+      if (!name) {
+        return sendError(res, 400, `Use letters or numbers in the name, up to ${BOT_NAME_LIMIT} characters.`);
+      }
+      if (!state.models.selection) {
+        return sendError(res, 409, 'No model is connected. Open Model to sign in or add a key.');
+      }
+      let model = state.models.selection;
+      if (body.model !== undefined) {
+        const checked = checkBotModel(body.model);
+        if (!checked.ok) return sendError(res, checked.status, checked.error);
+        model = body.model;
+      }
+      const taken = name.toLowerCase();
+      if (taken === 'nod' || state.bots.some((bot) => bot.name.trim().toLowerCase() === taken)) {
+        return sendError(res, 409, 'That name is taken. Choose another name.');
+      }
+      const bot = {
+        id: `bot-${randomUUID()}`,
+        name,
+        job: typeof body.job === 'string' ? body.job.trim() : '',
+        instructions: '',
+        avatar: '',
+        model,
+        createdAt: nowIso(),
+        status: 'idle',
+        question: null,
+        lastMessage: null,
+        latestReply: null,
+      };
+      state.bots.push(bot);
+      addBotMessage(bot.id, 'assistant', `Hi, I am ${name}. What would you like to do?`);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, bot);
+    }
+
+    const botPatchMatch = /^\/api\/bots\/([^/]+)$/.exec(path);
+    if (method === 'PATCH' && botPatchMatch) {
+      const botId = decodeURIComponent(botPatchMatch[1]);
+      const bot = state.bots.find((entry) => entry.id === botId);
+      if (!bot) return sendError(res, 404, 'This chat was removed.');
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendError(res, 400, 'Send the fields to change.');
+      }
+      const allowed = new Set(['name', 'instructions', 'avatar', 'model', 'job']);
+      const fields = Object.keys(body);
+      if (fields.length === 0 || !fields.every((field) => allowed.has(field))) {
+        return sendError(res, 400, 'Send only name, instructions, avatar or model.');
+      }
+      if (body.name !== undefined) {
+        const name = checkBotName(body.name);
+        if (!name) {
+          return sendError(res, 400, `Use letters or numbers in the name, up to ${BOT_NAME_LIMIT} characters.`);
+        }
+        const taken = name.toLowerCase();
+        if (
+          taken === 'nod' ||
+          state.bots.some((entry) => entry.id !== bot.id && entry.name.trim().toLowerCase() === taken)
+        ) {
+          return sendError(res, 409, 'That name is taken. Choose another name.');
+        }
+      }
+      if (body.instructions !== undefined) {
+        const checked = checkBotInstructions(body.instructions);
+        if (!checked.ok) return sendError(res, 400, checked.error);
+      }
+      if (body.job !== undefined && (typeof body.job !== 'string' || body.job.trim().length > 80)) {
+        return sendError(res, 400, 'Use 80 characters or fewer for the job.');
+      }
+      if (body.avatar !== undefined) {
+        const checked = checkBotAvatar(body.avatar);
+        if (!checked.ok) return sendError(res, 400, checked.error);
+      }
+      if (body.model !== undefined) {
+        const checked = checkBotModel(body.model);
+        if (!checked.ok) return sendError(res, checked.status, checked.error);
+      }
+      if (body.name !== undefined) bot.name = checkBotName(body.name);
+      if (body.instructions !== undefined) bot.instructions = body.instructions.trim();
+      if (body.job !== undefined) bot.job = body.job.trim();
+      if (body.avatar !== undefined) bot.avatar = body.avatar;
+      if (body.model !== undefined) bot.model = body.model;
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ...bot });
+    }
+
+    if (method === 'DELETE' && botPatchMatch) {
+      const botId = decodeURIComponent(botPatchMatch[1]);
+      const index = state.bots.findIndex((entry) => entry.id === botId);
+      if (index === -1) return sendError(res, 404, 'This chat was removed.');
+      state.bots.splice(index, 1);
+      state.botMessages.delete(botId);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const botMessagesMatch = /^\/api\/bots\/([^/]+)\/messages$/.exec(path);
+    if (method === 'GET' && botMessagesMatch) {
+      const botId = decodeURIComponent(botMessagesMatch[1]);
+      if (!state.bots.some((bot) => bot.id === botId)) {
+        return sendError(res, 404, 'This chat was not found.');
+      }
+      const list = botMessagesFor(botId);
+      const before = requestUrl.searchParams.get('before');
+      const beforeId = requestUrl.searchParams.get('beforeId');
+      const pageSize = 60;
+      let matching = list;
+      if (before) {
+        const index = list.findIndex(
+          (message) => message.createdAt === before && (!beforeId || message.id === beforeId),
+        );
+        matching = index === -1 ? [] : list.slice(0, index);
+      } else if (list.length > pageSize) {
+        matching = list.slice(0, list.length - pageSize);
+      }
+      const page = matching.slice(-pageSize);
+      const hasMore = matching.length > page.length;
+      return sendJson(res, 200, { messages: page, hasMore });
+    }
+
+    if (method === 'GET' && path === '/api/messages/search') {
+      const rawQuery = requestUrl.searchParams.get('q');
+      const q = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+      if (!q || q.length > 200) {
+        return sendError(res, 400, 'Type one or more words to search for.');
+      }
+      const botId = requestUrl.searchParams.get('botId');
+      const list = botId ? botMessagesFor(botId) : state.messages;
+      const lowered = q.toLowerCase();
+      const hits = list
+        .filter((message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lowered))
+        .slice()
+        .sort((a, b) => {
+          if (a.createdAt === b.createdAt) return a.id < b.id ? 1 : -1;
+          return a.createdAt < b.createdAt ? 1 : -1;
+        })
+        .slice(0, 50)
+        .map((message) => ({ ...message, snippet: mockSnippet(message.text, q) }));
+      return sendJson(res, 200, hits);
+    }
+
+    const aroundMatch = /^\/api\/messages\/around\/([^/]+)$/.exec(path);
+    if (method === 'GET' && aroundMatch) {
+      const id = decodeURIComponent(aroundMatch[1]);
+      const botId = requestUrl.searchParams.get('botId');
+      const limitRaw = requestUrl.searchParams.get('limit');
+      const limit = limitRaw === null ? 60 : Number(limitRaw);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 60) {
+        return sendError(res, 400, 'Use a limit between 1 and 60.');
+      }
+      const list = botId ? botMessagesFor(botId) : state.messages;
+      const hit = list.find((message) => message.id === id);
+      if (!hit) return sendError(res, 404, 'Message not found.');
+      if (limit === 1) return sendJson(res, 200, [hit]);
+      const center = Date.parse(hit.createdAt) || 0;
+      const window = 24 * 3600_000;
+      const nearest = list
+        .filter((message) => Math.abs((Date.parse(message.createdAt) || 0) - center) <= window)
+        .slice()
+        .sort((a, b) => {
+          const da = Math.abs((Date.parse(a.createdAt) || 0) - center);
+          const db = Math.abs((Date.parse(b.createdAt) || 0) - center);
+          if (da !== db) return da - db;
+          return a.id < b.id ? 1 : -1;
+        })
+        .slice(0, limit)
+        .sort((a, b) => {
+          if (a.createdAt === b.createdAt) return a.id < b.id ? -1 : 1;
+          return a.createdAt < b.createdAt ? -1 : 1;
+        });
+      return sendJson(res, 200, nearest);
+    }
+
+    const reactionMatch = /^\/api\/messages\/([^/]+)\/reaction$/.exec(path);
+    if (method === 'POST' && reactionMatch) {
+      const id = decodeURIComponent(reactionMatch[1]);
+      const body = await readJson(req);
+      const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (fields.length !== 1 || fields[0] !== 'reaction') {
+        return sendError(res, 400, 'Send only the reaction.');
+      }
+      const reaction = body.reaction;
+      if (reaction !== null && !isMockReaction(reaction)) {
+        return sendError(res, 400, 'Choose one emoji reaction.');
+      }
+      const message = findMessageById(id);
+      if (!message) return sendError(res, 404, 'Message not found.');
+      if (reaction === null) message.reaction = null;
+      else message.reaction = reaction;
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true, reaction });
+    }
+
+    const dismissMessageMatch = /^\/api\/messages\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && dismissMessageMatch) {
+      await readBody(req).catch(() => undefined);
+      const id = decodeURIComponent(dismissMessageMatch[1]);
+      const message = findMessageById(id);
+      if (!message || !message.answerChoices) {
+        return sendError(res, 404, 'Question not found.', 'question_not_found', { code: 'question_not_found' });
+      }
+      const interaction = message.interaction ? state.interactions.get(message.interaction.id) : null;
+      const open =
+        message.answerChoicesPending === true &&
+        !message.choiceAnswer &&
+        (!message.interaction || (interaction ? interaction.status === 'open' : message.interaction.status === 'open'));
+      if (!open) {
+        return sendError(res, 409, 'This question is no longer open.', 'question_unavailable', {
+          code: 'question_unavailable',
+        });
+      }
+      message.answerChoicesPending = false;
+      if (message.interaction) {
+        message.interaction = { ...message.interaction, status: 'cancelled' };
+        if (interaction) interaction.status = 'cancelled';
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { messageId: id, status: 'cancelled' });
+    }
+
+    const passMatch = /^\/api\/messages\/([^/]+)\/pass$/.exec(path);
+    if (method === 'POST' && passMatch) {
+      await readBody(req).catch(() => undefined);
+      const id = decodeURIComponent(passMatch[1]);
+      const message = findMessageById(id);
+      if (!message || message.role !== 'assistant' || message.presentation?.type !== 'pass') {
+        return sendError(res, 404, 'Message not found.', 'pass_not_found', { code: 'pass_not_found' });
+      }
+      const targetId = message.presentation.botId;
+      const target = state.bots.find((bot) => bot.id === targetId);
+      if (!target) {
+        return sendError(res, 404, 'This bot was removed.', 'bot_removed', { code: 'bot_removed' });
+      }
+      const prior = state.passed.get(id);
+      if (prior) {
+        return sendJson(res, 200, { botId: targetId, alreadySent: true, submitted: prior });
+      }
+      const passedMessage = addBotMessage(targetId, 'user', message.presentation.body || '', { passed: true });
+      const turn = addTurn('user', targetId);
+      passedMessage.turnId = turn.id;
+      setTurn(turn.id, { status: 'succeeded' });
+      const submitted = { threadId: state.threadId, turnId: turn.id, messageId: passedMessage.id };
+      state.passed.set(id, submitted);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { botId: targetId, alreadySent: false, submitted });
+    }
+
+    const selectInteractionMatch = /^\/api\/interactions\/([^/]+)\/select$/.exec(path);
+    if (method === 'POST' && selectInteractionMatch) {
+      const id = decodeURIComponent(selectInteractionMatch[1]);
+      const body = await readJson(req);
+      const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (
+        fields.length !== 1 ||
+        fields[0] !== 'optionIds' ||
+        !Array.isArray(body.optionIds) ||
+        body.optionIds.length < 1 ||
+        body.optionIds.length > 6 ||
+        !body.optionIds.every((entry) => typeof entry === 'string' && entry.length > 0)
+      ) {
+        return sendError(res, 400, 'Choose one or more available options.');
+      }
+      const record = state.interactions.get(id);
+      if (!record) {
+        return sendError(res, 404, 'Interaction not found.', 'interaction_not_found', { code: 'interaction_not_found', status: 'not_found' });
+      }
+      const optionIds = body.optionIds;
+      if (
+        record.status === 'selected' &&
+        Array.isArray(record.selectedOptionIds) &&
+        record.selectedOptionIds.length === optionIds.length &&
+        optionIds.every((entry) => record.selectedOptionIds.includes(entry))
+      ) {
+        return sendJson(res, 200, {
+          interactionId: record.id,
+          status: 'selected',
+          selectedOptionIds: record.selectedOptionIds,
+          alreadySelected: true,
+        });
+      }
+      if (record.status !== 'open') {
+        return sendError(res, 409, 'This card is no longer open for selection.', 'interaction_closed', {
+          code: 'interaction_closed',
+          status: record.status,
+        });
+      }
+      if (record.validUntil && Date.parse(record.validUntil) < Date.now()) {
+        record.status = 'expired';
+        const expiredMessage = findMessageById(record.messageId);
+        if (expiredMessage?.interaction) expiredMessage.interaction = { ...expiredMessage.interaction, status: 'expired' };
+        return sendError(res, 409, 'This card option has expired.', 'interaction_expired', {
+          code: 'interaction_expired',
+          status: 'expired',
+        });
+      }
+      const unique = [...new Set(optionIds)];
+      const selected = record.options.filter((option) => unique.includes(option.id));
+      if (
+        unique.length !== optionIds.length ||
+        selected.length !== unique.length ||
+        (!record.multiple && selected.length !== 1)
+      ) {
+        return sendError(res, 400, 'Choose an available option.', 'interaction_invalid_option', {
+          code: 'interaction_invalid_option',
+          status: record.status,
+        });
+      }
+      record.status = 'selected';
+      record.selectedOptionIds = unique;
+      const message = findMessageById(record.messageId);
+      if (message) {
+        message.answerChoicesPending = false;
+        message.choiceAnswer = { choiceIds: unique, text: selected.map((option) => option.label).join('\n') };
+        if (message.interaction) {
+          message.interaction = { ...message.interaction, status: 'selected', selectedOptionIds: unique };
+        }
+      }
+      const answerText = selected
+        .map((option) => (option.description ? `${option.label}: ${option.description}` : option.label))
+        .join('\n');
+      const answerMessage = addChatMessage(record.botId ?? null, 'user', answerText, {
+        replyToMessageId: record.messageId,
+        cardAnswer: true,
+        ...(message?.interaction ? { replyTo: { id: message.id, role: 'assistant', text: message.text, isQuote: true } } : {}),
+      });
+      const turn = addTurn('user', record.botId ?? null);
+      answerMessage.turnId = turn.id;
+      setTurn(turn.id, { status: 'succeeded' });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, {
+        interactionId: record.id,
+        status: 'selected',
+        selectedOptionIds: unique,
+        alreadySelected: false,
+        submitted: { threadId: state.threadId, turnId: turn.id, messageId: answerMessage.id },
+      });
+    }
+
+    const dismissInteractionMatch = /^\/api\/interactions\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && dismissInteractionMatch) {
+      await readBody(req).catch(() => undefined);
+      const id = decodeURIComponent(dismissInteractionMatch[1]);
+      const record = state.interactions.get(id);
+      if (!record) {
+        return sendError(res, 404, 'Interaction not found.', 'interaction_not_found', { code: 'interaction_not_found', status: 'not_found' });
+      }
+      if (record.status === 'cancelled') {
+        return sendJson(res, 200, { interactionId: record.id, status: 'cancelled', alreadyCancelled: true });
+      }
+      if (record.status !== 'open') {
+        return sendError(res, 409, 'This card is no longer open.', 'interaction_closed', {
+          code: 'interaction_closed',
+          status: record.status,
+        });
+      }
+      record.status = 'cancelled';
+      const message = findMessageById(record.messageId);
+      if (message) {
+        message.answerChoicesPending = false;
+        if (message.interaction) message.interaction = { ...message.interaction, status: 'cancelled' };
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { interactionId: record.id, status: 'cancelled', alreadyCancelled: false });
+    }
+
+    if (method === 'POST' && path === '/api/conversation/restart-context') {
+      const body = await readJson(req);
+      const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).sort() : [];
+      if (
+        fields.join(',') !== 'threadId,turnId' ||
+        typeof body.threadId !== 'string' ||
+        typeof body.turnId !== 'string'
+      ) {
+        return sendError(res, 400, 'Send threadId and turnId.');
+      }
+      if (body.threadId !== state.threadId) {
+        return sendError(res, 409, 'This conversation has been reset. Reload it before continuing.');
+      }
+      if (!state.turns.some((turn) => turn.id === body.turnId)) {
+        return sendError(res, 409, 'This conversation has moved on. Try again.');
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && path === '/api/conversation/reset') {
+      const body = await readJson(req);
+      const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const allowed = new Set(['threadId', 'forget']);
+      if (
+        !fields.length ||
+        !fields.every((field) => allowed.has(field)) ||
+        typeof body.threadId !== 'string' ||
+        (body.forget !== undefined && typeof body.forget !== 'boolean')
+      ) {
+        return sendError(res, 400, 'Send threadId and an optional forget flag.');
+      }
+      if (body.threadId !== state.threadId) {
+        return sendError(res, 409, 'This conversation has been reset. Reload it before continuing.');
+      }
+      const previousThreadId = state.threadId;
+      const threadId = randomUUID();
+      state.threadId = threadId;
+      state.messages = [];
+      state.turns = [];
+      state.interactions.clear();
+      state.passed.clear();
+      for (const bot of state.bots) {
+        if (bot.status === 'working' || bot.status === 'needs_you') {
+          bot.status = 'idle';
+          bot.question = null;
+        }
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true, threadId, previousThreadId });
+    }
+
+    if (method === 'POST' && path === '/api/link-preview/opened') {
+      const body = await readJson(req);
+      const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const allowed = new Set(['url', 'source', 'position']);
+      if (
+        !fields.length ||
+        !fields.every((field) => allowed.has(field)) ||
+        typeof body.url !== 'string' ||
+        body.url.length > 2048 ||
+        !['text', 'preview', 'tooltip', 'player'].includes(body.source) ||
+        (body.position !== undefined &&
+          (typeof body.position !== 'number' || !Number.isInteger(body.position) || body.position < 1 || body.position > 100))
+      ) {
+        return sendError(res, 400, 'Send a link and where it was opened.');
+      }
+      res.writeHead(204);
+      return res.end();
+    }
+
+    if (method === 'GET' && path === '/api/messages') {
+      const before = requestUrl.searchParams.get('before');
+      const beforeId = requestUrl.searchParams.get('beforeId');
+      const pageSize = 10;
+      let list = state.messages;
+      if (before) {
+        const index = state.messages.findIndex(
+          (message) => message.createdAt === before && (!beforeId || message.id === beforeId),
+        );
+        list = index === -1 ? [] : state.messages.slice(0, index);
+      } else if (state.messages.length > pageSize) {
+        list = state.messages.slice(0, state.messages.length - pageSize);
+      }
+      const page = list.slice(-pageSize);
+      const hasMore = list.length > page.length;
+      return sendJson(res, 200, { messages: page, hasMore });
+    }
+
+    if (method === 'POST' && path === '/api/messages') {
+      return await handleMessage(req, res, res);
+    }
+
+    if (method === 'POST' && path === '/api/messages/audio') {
+      return await handleAudio(req, res, res);
+    }
+
+    if (method === 'POST' && path === '/api/thread/stop') {
+      const body = await readJson(req).catch(() => ({}));
+      const stopBotId = typeof body.botId === 'string' && body.botId ? body.botId : null;
+      const stopAll = body.all === true;
+      if (stopBotId && !state.bots.some((bot) => bot.id === stopBotId)) {
+        return sendError(res, 404, 'This chat was not found.');
+      }
+      const matches = (botId) => (stopAll ? true : stopBotId ? botId === stopBotId : !botId);
+      for (const turn of state.turns) {
+        if (!matches(turn.botId ?? null)) continue;
+        if (turn.status === 'queued' || turn.status === 'running') {
+          turn.status = 'cancelled';
+          turn.finishedAt = nowIso();
+          turn.error = 'Stopped by you.';
+        }
+      }
+      for (const task of state.tasks) {
+        if (!matches(task.botId ?? null)) continue;
+        if (task.status === 'working' || task.status === 'queued') {
+          task.status = 'cancelled';
+          task.cancelReason = 'owner_stopped';
+          task.closedAt = nowIso();
+          task.updatedAt = nowIso();
+        }
+      }
+      for (const schedule of state.schedules) {
+        if (schedule.activeRun && (stopAll || (stopBotId && schedule.botId === stopBotId))) {
+          schedule.activeRun = null;
+        }
+      }
+      for (const bot of state.bots) {
+        if (matches(bot.id) && bot.status === 'working') bot.status = 'idle';
+      }
+      for (const [turnId, item] of [...activeActivity.entries()]) {
+        if (matches(item.botId ?? null)) activeActivity.delete(turnId);
+      }
+      const remaining = [...activeActivity.values()];
+      broadcast({ type: 'activity', items: remaining });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && path === '/api/uploads') {
+      return await handleUpload(req, res);
+    }
+
+    const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
+    if (method === 'GET' && taskMatch) {
+      const task = findTask(decodeURIComponent(taskMatch[1]));
+      if (!task) return sendError(res, 404, 'This goal was not found.');
+      const events = (task.steps ?? []).slice(0, task.stepIndex ?? 0).map((summary, index) => ({
+        id: `${task.id}-ev-${index}`,
+        type: 'step',
+        summary,
+        site: null,
+        runId: null,
+        parentRunId: null,
+        createdAt: nowIso(-(task.steps.length - index) * 60_000),
+      }));
+      if (task.result) {
+        events.push({
+          id: `${task.id}-ev-result`,
+          type: 'result',
+          summary: task.result,
+          site: null,
+          runId: null,
+          parentRunId: null,
+          createdAt: task.closedAt || task.updatedAt,
+        });
+      }
+      return sendJson(res, 200, { task, events });
+    }
+
+    const taskStopMatch = /^\/api\/tasks\/([^/]+)\/stop$/.exec(path);
+    if (method === 'POST' && taskStopMatch) {
+      await readBody(req).catch(() => undefined);
+      const task = findTask(decodeURIComponent(taskStopMatch[1]));
+      if (!task) return sendError(res, 404, 'This goal was not found.');
+      task.status = 'cancelled';
+      task.cancelReason = 'owner_stopped';
+      task.closedAt = nowIso();
+      task.updatedAt = nowIso();
+      task.now = 'Stopped by you.';
+      for (const turn of state.turns) {
+        if ((turn.status === 'queued' || turn.status === 'running') && task.messageId) {
+          turn.status = 'cancelled';
+          turn.finishedAt = nowIso();
+        }
+      }
+      setActiveActivity([]);
+      broadcast({ type: 'activity', items: [] });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && path === '/api/schedules') {
+      promoteConnections();
+      return sendJson(res, 200, state.schedules);
+    }
+
+    if (method === 'GET' && path === '/api/schedules/ideas') {
+      return sendJson(res, 200, {
+        ideas: [
+          { title: 'Plan my week', when: 'Every Monday at 8:00', app: 'Google Calendar' },
+          { title: 'Tidy my inbox', when: 'Every weekday at 17:00', app: 'Gmail' },
+          { title: 'Summarize my unread email', when: 'Every morning at 7:30', app: 'Gmail' },
+        ],
+      });
+    }
+
+    const scheduleMatch = /^\/api\/schedules\/([^/]+)$/.exec(path);
+    if (scheduleMatch && method === 'PATCH') {
+      const body = await readJson(req);
+      const schedule = scheduleDetail(decodeURIComponent(scheduleMatch[1]));
+      if (!schedule) return sendError(res, 404, 'This schedule was not found.');
+      if (typeof body.enabled !== 'boolean' || typeof body.expectedRevision !== 'number') {
+        return sendError(res, 400, 'Send enabled and expectedRevision.');
+      }
+      if (body.expectedRevision !== schedule.revision) {
+        return sendError(res, 409, 'This schedule changed somewhere else. Reload and try again.');
+      }
+      if (schedule.failsPause && body.enabled === false) {
+        return sendError(res, 503, 'This schedule could not be paused. Try again.');
+      }
+      schedule.enabled = body.enabled;
+      schedule.revision += 1;
+      schedule.nextRun = schedule.enabled ? schedule.nextRun || nowIso(24 * 3600_000) : null;
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, schedule);
+    }
+    if (scheduleMatch && method === 'DELETE') {
+      const index = state.schedules.findIndex((row) => row.id === decodeURIComponent(scheduleMatch[1]));
+      if (index === -1) return sendError(res, 404, 'This schedule was not found.');
+      state.schedules.splice(index, 1);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const scheduleRunMatch = /^\/api\/schedules\/([^/]+)\/run$/.exec(path);
+    if (method === 'POST' && scheduleRunMatch) {
+      await readBody(req).catch(() => undefined);
+      const schedule = scheduleDetail(decodeURIComponent(scheduleRunMatch[1]));
+      if (!schedule) return sendError(res, 404, 'This schedule was not found.');
+      if (schedule.activeRun) return sendError(res, 409, 'This schedule is already running.');
+      schedule.activeRun = {
+        runId: randomUUID(),
+        turnId: randomUUID(),
+        status: 'running',
+        questionMessageId: null,
+      };
+      broadcast({ type: 'refresh' });
+      setTimeout(() => {
+        if (schedule.activeRun) schedule.activeRun = null;
+        appendRun(schedule, 'succeeded');
+        broadcast({ type: 'refresh' });
+      }, 1200);
+      return sendJson(res, 200, { started: true });
+    }
+
+    if (method === 'GET' && path === '/api/schedule-runs') {
+      return sendJson(res, 200, { runs: state.scheduleRuns, nextCursor: null });
+    }
+
+    const artifactVersionsMatch = /^\/api\/artifacts\/([^/]+)\/versions$/.exec(path);
+    if (method === 'GET' && artifactVersionsMatch) {
+      const id = decodeURIComponent(artifactVersionsMatch[1]);
+      const record = state.artifactStore.get(id);
+      if (!record || record.deleted) return sendError(res, 404, 'Artifact not found.');
+      if (!record.groupId) return sendJson(res, 200, { versions: [] });
+      const versions = [...state.artifactStore.values()]
+        .filter((entry) => entry.groupId === record.groupId && !entry.deleted)
+        .sort((a, b) => (b.version ?? 0) - (a.version ?? 0))
+        .map((entry) => ({
+          version: entry.version ?? 1,
+          createdAt: entry.createdAt,
+          artifact: artifactViewRecord(entry),
+        }));
+      return sendJson(res, 200, { versions });
+    }
+
+    const artifactMetadataMatch = /^\/api\/artifacts\/([^/]+)\/metadata$/.exec(path);
+    if (method === 'GET' && artifactMetadataMatch) {
+      const id = decodeURIComponent(artifactMetadataMatch[1]);
+      const record = state.artifactStore.get(id);
+      if (!record || record.deleted) return sendError(res, 404, 'File not found.');
+      return sendJson(res, 200, artifactViewRecord(record));
+    }
+
+    const artifactEditMatch = /^\/api\/artifacts\/([^/]+)$/.exec(path);
+    if (method === 'PUT' && artifactEditMatch) {
+      const id = decodeURIComponent(artifactEditMatch[1]);
+      const record = state.artifactStore.get(id);
+      if (!record || record.deleted) return sendError(res, 404, 'File not found.');
+      const body = await readBody(req);
+      const parts = parseMultipart(body, req.headers['content-type']);
+      if (!parts || parts.length !== 1 || parts[0].name !== 'file') {
+        return sendError(res, 400, 'Choose a file to save.');
+      }
+      const file = parts[0];
+      if (!file.data.length) return sendError(res, 400, 'The file is empty.');
+      const uploadedName = typeof file.filename === 'string' && file.filename.trim() ? file.filename.trim() : record.name;
+      if (!record.groupId) {
+        record.groupId = randomUUID();
+        record.version = 1;
+        record.name = uploadedName;
+        record.type = loggedArtifactType(record.mimeType, record.name);
+        record.title = record.title || artifactTypeTitle(record.name);
+        if (file.data.length !== record.buffer.length) {
+          record.buffer = file.data;
+          record.artifact = { ...record.artifact, size: file.data.length };
+        }
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, artifactViewRecord(record));
+      }
+      const group = [...state.artifactStore.values()].filter(
+        (entry) => entry.groupId === record.groupId && !entry.deleted,
+      );
+      const latest = group.sort((a, b) => (b.version ?? 0) - (a.version ?? 0))[0];
+      if (!latest) return sendError(res, 404, 'File not found.');
+      if (latest.artifact.id !== record.artifact.id) {
+        return sendError(res, 409, 'A newer version of this file exists. Open the latest version before saving.');
+      }
+      const newId = randomUUID();
+      const artifact = {
+        id: newId,
+        name: uploadedName,
+        mimeType: record.mimeType,
+        size: file.data.length,
+        url: `/api/artifacts/${newId}`,
+      };
+      const next = {
+        artifact,
+        buffer: file.data,
+        mimeType: record.mimeType,
+        name: uploadedName,
+        createdAt: nowIso(),
+        groupId: record.groupId,
+        version: (latest.version ?? 1) + 1,
+        title: record.title || artifactTypeTitle(uploadedName),
+        type: loggedArtifactType(record.mimeType, uploadedName),
+        deleted: false,
+      };
+      state.artifactStore.set(newId, next);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, artifactViewRecord(next));
+    }
+
+    if (method === 'DELETE' && artifactEditMatch) {
+      const id = decodeURIComponent(artifactEditMatch[1]);
+      const record = state.artifactStore.get(id);
+      if (!record || record.deleted) return sendError(res, 404, 'Artifact not found.');
+      if (record.groupId) {
+        for (const entry of state.artifactStore.values()) {
+          if (entry.groupId === record.groupId) entry.deleted = true;
+        }
+      } else {
+        record.deleted = true;
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const artifactFileMatch = /^\/api\/artifacts\/([^/]+)$/.exec(path);
+    if (method === 'GET' && artifactFileMatch) {
+      const id = decodeURIComponent(artifactFileMatch[1]);
+      const record = state.artifactStore.get(id);
+      if (record) {
+        if (record.deleted) return sendError(res, 404, 'This file was not found.');
+        res.writeHead(200, {
+          'Content-Type': record.mimeType,
+          'Content-Length': record.buffer.length,
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(record.buffer);
+      }
+      const file = state.artifactFiles.get(id);
+      if (file && /^image\//i.test(file.mimeType)) {
+        res.writeHead(200, {
+          'Content-Type': file.mimeType,
+          'Content-Length': file.buffer.length,
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(file.buffer);
+      }
+      const entry = state.artifacts.find((row) => row.id === id);
+      if (entry) {
+        const contentId = /\/api\/artifacts\/([^/]+)\/content$/.exec(entry.artifact.url)?.[1];
+        const content = contentId ? state.artifactFiles.get(contentId) : null;
+        if (content) {
+          res.writeHead(200, {
+            'Content-Type': content.mimeType,
+            'Content-Length': content.buffer.length,
+          });
+          return res.end(content.buffer);
+        }
+      }
+      return sendError(res, 404, 'This file was not found.');
+    }
+
+    const artifactContentMatch = /^\/api\/artifacts\/([^/]+)\/content$/.exec(path);
+    if (method === 'GET' && artifactContentMatch) {
+      const file = state.artifactFiles.get(decodeURIComponent(artifactContentMatch[1]));
+      if (!file) return sendError(res, 404, 'This file was not found.');
+      res.writeHead(200, {
+        'Content-Type': file.mimeType,
+        'Content-Length': file.buffer.length,
+        'Content-Disposition': `inline; filename="${file.name.replace(/"/g, '')}"`,
+      });
+      return res.end(file.buffer);
+    }
+
+    if (method === 'GET' && path === '/api/artifacts') {
+      const q = (requestUrl.searchParams.get('q') || '').trim().toLowerCase();
+      const type = requestUrl.searchParams.get('type') || '';
+      const sort = requestUrl.searchParams.get('sort') || 'newest';
+      const before = requestUrl.searchParams.get('before') || '';
+      let list = [...state.artifacts];
+      if (q) {
+        list = list.filter(
+          (entry) =>
+            entry.title.toLowerCase().includes(q) ||
+            entry.artifact.name.toLowerCase().includes(q) ||
+            entry.type.includes(q),
+        );
+      }
+      if (type) list = list.filter((entry) => entry.type === type);
+      list.sort((a, b) => {
+        if (sort === 'title') return a.title.localeCompare(b.title);
+        if (sort === 'oldest') return a.createdAt.localeCompare(b.createdAt);
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+      if (before) {
+        const [createdAt, id] = before.split('_');
+        if (sort === 'title') {
+          list = list.filter((entry) => entry.title.localeCompare(createdAt) > 0 || (entry.title === createdAt && entry.id > (id || '')));
+        } else {
+          const compare = sort === 'oldest' ? 1 : -1;
+          list = list.filter((entry) => {
+            const diff = entry.createdAt.localeCompare(createdAt);
+            return diff * compare > 0 || (diff === 0 && entry.id > (id || ''));
+          });
+        }
+      }
+      const page = list.slice(0, 50);
+      return sendJson(res, 200, { artifacts: page });
+    }
+
+    if (method === 'GET' && path === '/api/apps') {
+      promoteConnections();
+      return sendJson(res, 200, state.connections);
+    }
+
+    if (method === 'GET' && path === '/api/apps/catalog') {
+      return sendJson(res, 200, appCatalog);
+    }
+
+    const logoMatch = /^\/api\/apps\/([^/]+)\/logo$/.exec(path);
+    if (method === 'GET' && logoMatch) {
+      const slug = decodeURIComponent(logoMatch[1]);
+      if (process.env.MOCK_VERBOSE === '1') console.log(`logo request: ${slug} auth=${req.headers.authorization ? 'yes' : 'no'}`);
+      const png = mockAppLogoPng(slug);
+      if (!png) return sendError(res, 404, 'This app has no logo.');
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': png.length });
+      return res.end(png);
+    }
+
+    const connectMatch = /^\/api\/apps\/([^/]+)\/connect$/.exec(path);
+    if (method === 'POST' && connectMatch) {
+      const body = await readJson(req);
+      const slug = decodeURIComponent(connectMatch[1]);
+      const info = appCatalog.find((app) => app.slug === slug);
+      if (!info) return sendError(res, 404, 'This app was not found.');
+      if (slug === 'n8n' || slug === 'notion') {
+        return sendError(res, 400, `${info.name} needs your workspace address or token. Ask in chat to connect it.`);
+      }
+      if (body.returnTo !== 'window') return sendError(res, 400, 'Send returnTo: "window".');
+      state.connecting.set(slug, Date.now() + 4000);
+      return sendJson(res, 200, { url: `/mock-signin/${encodeURIComponent(slug)}` });
+    }
+
+    const disconnectMatch = /^\/api\/apps\/([^/]+)\/accounts\/([^/]+)\/disconnect$/.exec(path);
+    if (method === 'POST' && disconnectMatch) {
+      await readBody(req).catch(() => undefined);
+      const slug = decodeURIComponent(disconnectMatch[1]);
+      const existing = state.connections.find((c) => c.slug === slug);
+      if (!existing) return sendError(res, 404, 'This app is not connected.');
+      existing.status = 'disconnected';
+      existing.connectionId = undefined;
+      existing.accountId = undefined;
+      existing.accountName = undefined;
+      existing.triggersEnabled = false;
+      state.connecting.delete(slug);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // The sign-in page opened in the browser. It tells the owner to come back.
+    const signinMatch = /^\/mock-signin\/([^/]+)$/.exec(path);
+    if (method === 'GET' && signinMatch) {
+      const slug = decodeURIComponent(signinMatch[1]);
+      const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mock sign-in</title></head><body style="font-family:sans-serif;padding:24px;background:#F7F6F1;color:#252821"><h1 style="font-size:24px">Mock sign-in</h1><p>This is the mock sign-in page for <strong>${slug}</strong>.</p><p>Go back to My Agent. The app will finish the connection by itself.</p></body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(html);
+    }
+
+    if (method === 'GET' && path === '/api/memory') {
+      return sendJson(res, 200, memoryPayload());
+    }
+
+    if (method === 'POST' && path === '/api/memory/notes') {
+      const body = await readJson(req);
+      const areas = ['about', 'preferences', 'people', 'routines', 'lessons'];
+      if (!areas.includes(body.area) || typeof body.text !== 'string' || !body.text.trim()) {
+        return sendError(res, 400, 'Send an area and some text.');
+      }
+      const slugBase = body.text
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24);
+      let slug = slugBase || `note-${Date.now()}`;
+      while (state.memoryNotes.some((note) => note.path === `${body.area}/${slug}`)) {
+        slug = `${slugBase || 'note'}-${Math.floor(Math.random() * 1000)}`;
+      }
+      const path = `${body.area}/${slug}`;
+      state.memoryNotes.push({
+        path,
+        area: body.area,
+        text: body.text.trim(),
+        status: 'stated',
+        updated: nowIso(),
+        edited: nowIso(),
+        expires: null,
+        learnedFrom: null,
+        sources: [],
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(path));
+    }
+
+    const noteMatch = /^\/api\/memory\/notes\/([^/]+)\/([^/]+)$/.exec(path);
+    if (noteMatch && method === 'PATCH') {
+      const area = decodeURIComponent(noteMatch[1]);
+      const slug = decodeURIComponent(noteMatch[2]);
+      const body = await readJson(req);
+      if (typeof body.text !== 'string' || !body.text.trim()) {
+        return sendError(res, 400, 'A note needs some text.');
+      }
+      const note = state.memoryNotes.find((row) => row.path === `${area}/${slug}`);
+      if (!note) return sendError(res, 404, 'This note was not found.');
+      note.text = body.text.trim();
+      note.edited = nowIso();
+      note.updated = nowIso();
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(note.path));
+    }
+    if (noteMatch && method === 'DELETE') {
+      const area = decodeURIComponent(noteMatch[1]);
+      const slug = decodeURIComponent(noteMatch[2]);
+      const index = state.memoryNotes.findIndex((row) => row.path === `${area}/${slug}`);
+      if (index === -1) return sendError(res, 404, 'This note was not found.');
+      const [note] = state.memoryNotes.splice(index, 1);
+      state.memoryArchive.unshift({
+        path: note.path,
+        area: note.area,
+        text: note.text,
+        reason: 'manual',
+        by: 'You',
+        archived: nowIso(),
+        sources: note.sources,
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(note.path));
+    }
+
+    if (method === 'GET' && path === '/api/models') {
+      return sendJson(res, 200, {
+        connections: state.models.connections,
+        selection: state.models.selection,
+        routes: {},
+        backups: [],
+        light: null,
+      });
+    }
+
+    if (method === 'POST' && path === '/api/models/oauth') {
+      const body = await readJson(req);
+      if (body.provider !== 'openrouter') {
+        return sendError(res, 400, 'Only OpenRouter sign-in is available from the app.');
+      }
+      const attempt = randomUUID();
+      state.oauth.set(attempt, { polls: 0 });
+      return sendJson(res, 200, {
+        url: '/mock-signin/openrouter',
+        attempt,
+      });
+    }
+
+    const oauthStatusMatch = /^\/api\/models\/oauth\/status\/([^/]+)$/.exec(path);
+    if (method === 'GET' && oauthStatusMatch) {
+      const attempt = decodeURIComponent(oauthStatusMatch[1]);
+      const record = state.oauth.get(attempt);
+      if (!record) return sendError(res, 404, 'This sign-in attempt has ended. Start again.');
+      record.polls += 1;
+      if (record.polls >= 3) {
+        state.oauth.delete(attempt);
+        // Finish the OpenRouter connection with a small model list.
+        const openrouter = state.models.connections.find((c) => c.provider === 'openrouter');
+        if (openrouter) {
+          openrouter.status = 'connected';
+          openrouter.models = [
+            {
+              id: 'openai/gpt-5-mini',
+              name: 'GPT-5 mini',
+              efforts: ['low', 'medium', 'high'],
+              images: true,
+              contextWindow: 128000,
+              pricing: { input: 0.25, output: 2 },
+            },
+            {
+              id: 'anthropic/claude-sonnet-4',
+              name: 'Claude Sonnet 4',
+              efforts: ['off', 'low', 'medium', 'high'],
+              images: true,
+              contextWindow: 200000,
+              pricing: { input: 3, output: 15 },
+            },
+            {
+              id: 'google/gemini-2.5-flash',
+              name: 'Gemini 2.5 Flash',
+              efforts: ['low', 'medium', 'high'],
+              images: true,
+              contextWindow: 1000000,
+              pricing: { input: 0.3, output: 2.5 },
+            },
+            {
+              id: 'meta/llama-4-free',
+              name: 'Llama 4 (free)',
+              efforts: ['medium'],
+              images: false,
+              contextWindow: 131072,
+              pricing: { input: 0, output: 0 },
+            },
+          ];
+        }
+        if (!state.models.selection && openrouter) {
+          state.models.selection = {
+            connectionId: openrouter.id,
+            modelId: openrouter.models[0].id,
+            effort: 'medium',
+          };
+        }
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, { status: 'finished' });
+      }
+      return sendJson(res, 200, { status: 'waiting' });
+    }
+
+    const oauthCancelMatch = /^\/api\/models\/oauth\/([^/]+)$/.exec(path);
+    if (method === 'DELETE' && oauthCancelMatch) {
+      const attempt = decodeURIComponent(oauthCancelMatch[1]);
+      state.oauth.delete(attempt);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'PUT' && path === '/api/models/selection') {
+      const body = await readJson(req);
+      const connection = state.models.connections.find((c) => c.id === body.connectionId);
+      if (!connection) return sendError(res, 404, 'That model connection was not found.');
+      if (connection.status !== 'connected') {
+        return sendError(res, 409, `${connection.label} is not connected yet.`);
+      }
+      const model = connection.models.find((m) => m.id === body.modelId);
+      if (!model) return sendError(res, 404, 'That model was not found on this connection.');
+      if (!model.efforts.includes(body.effort)) {
+        return sendError(res, 400, 'Choose one of the effort levels this model supports.');
+      }
+      state.models.selection = {
+        connectionId: body.connectionId,
+        modelId: body.modelId,
+        effort: body.effort,
+      };
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && path === '/api/trust/entries') {
+      const before = requestUrl.searchParams.get('before') || '';
+      const beforeId = requestUrl.searchParams.get('beforeId') || '';
+      let list = state.trustEntries;
+      if (before) {
+        const index = list.findIndex((entry) => entry.at === before && (!beforeId || entry.id === beforeId));
+        list = index === -1 ? [] : list.slice(index + 1);
+      }
+      const page = list.slice(0, 20);
+      const last = page[page.length - 1];
+      const next = list.length > page.length && last ? { at: last.at, id: last.id } : null;
+      return sendJson(res, 200, { entries: page, next });
+    }
+
+    if (method === 'GET' && path === '/api/usage/work') {
+      return sendJson(res, 200, state.usage);
+    }
+
+    return sendError(res, 404, 'Not found.');
+  } catch (error) {
+    if (error?.status === 400) return sendError(res, 400, error.message);
+    console.error('Request failed:', error);
+    if (!res.headersSent) return sendError(res, 500, 'The mock server hit an unexpected error.');
+    res.end();
+  }
+});
+
+// Keep the activity list in sync with the broadcasts that scenarios send.
+const originalBroadcast = broadcast;
+function broadcastWithActivity(event) {
+  if (event.type === 'activity') setActiveActivity(event.items);
+  originalBroadcast(event);
+}
+// Replace the broadcast binding used by scenarios.
+// eslint-disable-next-line no-func-assign
+broadcast = broadcastWithActivity;
+
+function memoryPayload(path) {
+  return {
+    saving: false,
+    sensitive: false,
+    notes: state.memoryNotes,
+    archive: state.memoryArchive,
+    skills: [],
+    skillArchive: [],
+    addedSkills: [],
+    ...(path ? { path } : {}),
+  };
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Mock Nod server listening on http://localhost:${PORT}`);
+  console.log(`Access token: ${TOKEN}`);
+  console.log('Android emulator: http://10.0.2.2:' + PORT + ' (use adb reverse tcp:' + PORT + ' tcp:' + PORT + ' and http://localhost:' + PORT + ')');
+  console.log('Send text with: stream words (default), "work", "slow", "approve", "question", "question multiple", "signin", "error", "card", "drop", "no model", "browser" (handoff), "browse" (agent using the browser).');
+});

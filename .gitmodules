@@ -1,0 +1,4 @@
+[submodule "nod"]
+	path = nod
+	url = https://github.com/n8n-io/nod.git
+	ignore = untracked

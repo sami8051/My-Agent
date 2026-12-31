@@ -1,0 +1,8 @@
+The files are in place. The next step sets up and starts My Agent in its own window.
+
+- My Agent runs inside Docker Desktop. If this PC does not have it, setup asks before it installs it. Docker Desktop is free for personal use and small companies; you accept Docker's own terms.
+- The first start downloads several gigabytes. Later starts take under a minute.
+- It checks for a new version every day at 04:00, or at the next start if the PC was off. It copies your data first and goes back by itself if the new version does not work.
+- This PC gets its own access key. "Copy access key" in the Start menu copies it. Treat it like a password.
+
+Uninstalling stops My Agent but keeps its data in Docker and its key file in the program folder, so a later install continues where you left off.

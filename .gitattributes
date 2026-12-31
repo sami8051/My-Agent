@@ -1,0 +1,7 @@
+* text=auto
+*.patch -text
+*.png binary
+*.ico binary
+*.a binary
+*.tzf binary
+*.onnx binary

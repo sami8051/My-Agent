@@ -1,0 +1,2427 @@
+# Why: Library page (All, Apps, Files, Media), one-click New chat (Ctrl+N, named from first words, no engine greeting), Delete chat wording, app cards in chat, brand fixes (dark logo, warning colours for info notices, phone steps) and My Agent name check
+diff --git a/src/web/access.ts b/src/web/access.ts
+index 6661a02..91386b3 100644
+--- a/src/web/access.ts
++++ b/src/web/access.ts
+@@ -143,7 +143,7 @@ void accessReady.then(() => {
+     void import('./main').catch(() => {
+       const retry = document.createElement('button');
+       retry.className = 'access-loading button button-primary button-default';
+-      retry.textContent = 'My Agent could not load. Reload Nod.';
++      retry.textContent = 'My Agent could not load. Reload My Agent.';
+       retry.onclick = () => location.reload();
+       root.replaceChildren(retry);
+     });
+diff --git a/src/web/app.tsx b/src/web/app.tsx
+index 325154e..13acd2b 100644
+--- a/src/web/app.tsx
++++ b/src/web/app.tsx
+@@ -247,7 +247,8 @@ function AuthenticatedApp({
+     }).myAgentDesktop;
+     if (!bridge?.onPage) return;
+     return bridge.onPage((page) => {
+-      if (page === '/phones' || page === '/my-apps') navigate(page);
++      if (page === '/phones') navigate(page);
++      else if (page === '/my-apps' || page === '/library') navigate('/library');
+     });
+   }, []);
+   const pendingDesktopPage = useRef<string | null>(null);
+@@ -292,6 +293,15 @@ function AuthenticatedApp({
+         navigate(url.pathname);
+         return;
+       }
++      if (
++        url.pathname === '/new' ||
++        url.pathname === '/library' ||
++        sidebarItems.some((item) => item.path === url.pathname)
++      ) {
++        event.preventDefault();
++        navigate(url.pathname);
++        return;
++      }
+       const destination = appPagePath(url.pathname);
+       if (!destination) return;
+       event.preventDefault();
+diff --git a/src/web/components/app-card.css b/src/web/components/app-card.css
+new file mode 100644
+index 0000000..fc1cb34
+--- /dev/null
++++ b/src/web/components/app-card.css
+@@ -0,0 +1,82 @@
++.message-app-card-wrap {
++  display: grid;
++  gap: 4px;
++  margin: 6px 0 10px;
++  max-width: 520px;
++}
++.message-app-card {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  width: 100%;
++  min-height: 64px;
++  padding: 10px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++  color: var(--color-text);
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++.message-app-card:hover:not(:disabled) {
++  border-color: var(--accent-border);
++  background: var(--color-bg-subtle);
++}
++.message-app-card:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++.message-app-card:disabled {
++  cursor: default;
++  opacity: 0.8;
++}
++.message-app-card-icon {
++  display: grid;
++  place-items: center;
++  flex: none;
++  width: 44px;
++  height: 44px;
++  border-radius: 12px;
++  background: var(--accent-soft);
++  font-size: 22px;
++  line-height: 1;
++}
++.message-app-card-info {
++  display: grid;
++  gap: 2px;
++  flex: 1;
++  min-width: 0;
++}
++.message-app-card-name {
++  overflow: hidden;
++  font-weight: 600;
++  font-size: 14px;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++}
++.message-app-card-desc {
++  overflow: hidden;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++}
++.message-app-card-note {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++}
++.message-app-card-open {
++  display: inline-flex;
++  align-items: center;
++  gap: 2px;
++  flex: none;
++  color: var(--accent);
++  font-size: 13px;
++  font-weight: 600;
++}
++.message-app-card-error {
++  margin: 0;
++  color: var(--error);
++  font-size: 12px;
++}
+diff --git a/src/web/components/app-card.tsx b/src/web/components/app-card.tsx
+new file mode 100644
+index 0000000..81da5f8
+--- /dev/null
++++ b/src/web/components/app-card.tsx
+@@ -0,0 +1,63 @@
++import { useState } from 'react';
++import { Blocks, ChevronRight } from '../ui/common-icons';
++import { openMyApp } from '../lib/my-apps';
++import type { AppCard } from '../lib/app-cards';
++import './app-card.css';
++
++/** One app card in the chat: icon, name, one line, Created or Updated. */
++export function AppCardView({ card }: { card: AppCard }) {
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++  const changeLabel = card.change === 'created' ? 'Created' : 'Updated';
++  const open = async () => {
++    if (card.deleted || busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      await openMyApp(card.appId);
++    } catch {
++      setError('The app could not be opened. Try again.');
++    } finally {
++      setBusy(false);
++    }
++  };
++  return (
++    <div className="message-app-card-wrap">
++      <button
++        type="button"
++        className="message-app-card"
++        disabled={card.deleted || busy}
++        aria-label={card.deleted ? `${card.name}. This app was deleted` : `Open ${card.name}, app`}
++        onClick={() => void open()}
++      >
++        <span className="message-app-card-icon" aria-hidden="true">
++          {card.icon && !card.deleted ? card.icon : <Blocks size={22} />}
++        </span>
++        <span className="message-app-card-info">
++          <span className="message-app-card-name">{card.name}</span>
++          {card.deleted ? (
++            <span className="message-app-card-note">This app was deleted</span>
++          ) : (
++            <>
++              {card.description && (
++                <span className="message-app-card-desc">{card.description}</span>
++              )}
++              <span className="message-app-card-note">{changeLabel}</span>
++            </>
++          )}
++        </span>
++        {!card.deleted && (
++          <span className="message-app-card-open" aria-hidden="true">
++            Open
++            <ChevronRight size={18} />
++          </span>
++        )}
++      </button>
++      {error && (
++        <p className="message-app-card-error" role="alert">
++          {error}
++        </p>
++      )}
++    </div>
++  );
++}
+diff --git a/src/web/components/bot-settings.css b/src/web/components/bot-settings.css
+index 79d001c..29b2d21 100644
+--- a/src/web/components/bot-settings.css
++++ b/src/web/components/bot-settings.css
+@@ -177,6 +177,12 @@ button.panel-row-head {
+   white-space: nowrap;
+   text-overflow: ellipsis;
+ }
++.panel-remove-note {
++  margin: 16px 0 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
+ .panel-remove {
+   align-self: center;
+   padding: 4px 8px;
+diff --git a/src/web/components/bot-settings.tsx b/src/web/components/bot-settings.tsx
+index e2288af..e60761f 100644
+--- a/src/web/components/bot-settings.tsx
++++ b/src/web/components/bot-settings.tsx
+@@ -23,6 +23,7 @@ import {
+ import { Tabs } from '../ui/tabs';
+ import { PanelWork, type WorkView } from './bot-work';
+ import { RemoveBotDialog } from './remove-bot-dialog';
++import { MAIN_CHAT_DELETE_LINE } from '../lib/chat-delete';
+ import './bot-settings.css';
+ import './emoji-picker.css';
+ 
+@@ -635,7 +636,7 @@ function RemoveBotLink({ bot }: { bot: Bot }) {
+   return (
+     <>
+       <button type="button" className="panel-remove" onClick={() => setOpen(true)}>
+-        Remove {bot.name}
++        Delete chat
+       </button>
+       {open && <RemoveBotDialog bot={bot} onClose={() => setOpen(false)} />}
+     </>
+@@ -752,6 +753,7 @@ export function BotPanelContent({
+                   <span className="panel-row-value">Yours</span>
+                 </div>
+               </div>
++              <p className="panel-remove-note">{MAIN_CHAT_DELETE_LINE}</p>
+             </div>
+           </>
+         )}
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index 84254f2..49d5f43 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -26,7 +26,6 @@ import {
+   Send,
+   Settings,
+   Smartphone,
+-  Workflow,
+   X,
+   type IconComponent,
+ } from '../ui/common-icons';
+@@ -163,7 +162,7 @@ function ContextMenu({
+           onEdit();
+         }}
+       >
+-        Edit nod
++        Chat settings
+       </button>
+       <button
+         type="button"
+@@ -174,7 +173,7 @@ function ContextMenu({
+           onRemove();
+         }}
+       >
+-        Remove {bot.name}
++        Delete {bot.name}
+       </button>
+     </div>,
+     document.body,
+@@ -265,9 +264,8 @@ function BotScroll({ children }: { children: ReactNode }) {
+ const sidebarIcons: Partial<Record<(typeof sidebarItems)[number]['path'], IconComponent>> = {
+   '/apps': Blocks,
+   '/phones': Smartphone,
+-  '/my-apps': Workflow,
+   '/channels': Send,
+-  '/artifacts': FileText,
++  '/library': FileText,
+ };
+ const sidebarFootItems = sidebarItems.flatMap((item) => {
+   const icon = sidebarIcons[item.path];
+@@ -360,7 +358,12 @@ export function BotNav({
+   return (
+     <nav className="bot-nav" aria-label="Chats">
+       <div className="bot-top">
+-        <Button variant="ghost" size="icon" aria-label="New nod" onClick={() => newBot('sidebar')}>
++        <Button
++          variant="ghost"
++          size="icon"
++          aria-label="New chat"
++          onClick={() => onNavigate('/new')}
++        >
+           <Plus size={16} aria-hidden="true" />
+         </Button>
+       </div>
+diff --git a/src/web/components/brand.css b/src/web/components/brand.css
+index bd0d4de..aedb0a8 100644
+--- a/src/web/components/brand.css
++++ b/src/web/components/brand.css
+@@ -10,3 +10,6 @@
+ .chat-bottom .model-setup > .brand-glyph {
+   display: none;
+ }
++/* Light theme: the dark mark. Dark theme: the light mark. */
++.brand-glyph-light, :root[data-theme='dark'] .brand-glyph-dark { display: none; }
++:root[data-theme='dark'] .brand-glyph-light { display: block; }
+diff --git a/src/web/components/brand.tsx b/src/web/components/brand.tsx
+index b111c83..692f77d 100644
+--- a/src/web/components/brand.tsx
++++ b/src/web/components/brand.tsx
+@@ -2,7 +2,8 @@ import './brand.css';
+ export function BrandMark({ small = false }: { small?: boolean }) {
+   return (
+     <span className={`brand-glyph ${small ? 'brand-glyph-small' : ''}`} aria-hidden="true">
+-      <img src="/nod-character.png" alt="" draggable={false} />
++      <img className="brand-glyph-light" src="/nod-character.png" alt="" draggable={false} />
++      <img className="brand-glyph-dark" src="/nod-character-dark.png" alt="" draggable={false} />
+     </span>
+   );
+ }
+diff --git a/src/web/components/browser-handoff.tsx b/src/web/components/browser-handoff.tsx
+index 3d87113..8eb9bb6 100644
+--- a/src/web/components/browser-handoff.tsx
++++ b/src/web/components/browser-handoff.tsx
+@@ -663,7 +663,7 @@ export function BrowserHandoff({
+       <div className="browser-handoff-feedback">
+         <p role="status">
+           {returned
+-            ? 'Control returned to Nod. It will check the page and continue.'
++            ? 'Control returned to My Agent. It will check the page and continue.'
+             : 'This browser handoff has ended. Continue in chat.'}
+         </p>
+         {returned &&
+diff --git a/src/web/components/chat-search.tsx b/src/web/components/chat-search.tsx
+index 19f84f9..e9c0830 100644
+--- a/src/web/components/chat-search.tsx
++++ b/src/web/components/chat-search.tsx
+@@ -124,8 +124,8 @@ export default function ChatSearch({
+       : []),
+     {
+       id: 'new-bot',
+-      label: 'New nod',
+-      action: () => newBot('commands'),
++      label: 'New chat',
++      action: () => navigate('/new'),
+     },
+     ...bots
+       .filter((bot) => bot.id !== botId)
+diff --git a/src/web/components/computer-use-settings.tsx b/src/web/components/computer-use-settings.tsx
+index f54b934..6f93e80 100644
+--- a/src/web/components/computer-use-settings.tsx
++++ b/src/web/components/computer-use-settings.tsx
+@@ -80,7 +80,7 @@ export function ComputerUseSettings() {
+       <section className="account-region">
+         <SettingRow
+           label={label}
+-          description={`Experimental. My Agent opens an app only when your request names it or needs it, and asks before a step that sends, saves over, deletes or buys anything. Browsers and code editors stay view-only; known terminals, system settings, ${fileManager} and password managers are never used. To keep My Agent out of any other app, tell Nod.`}
++          description={`Experimental. My Agent opens an app only when your request names it or needs it, and asks before a step that sends, saves over, deletes or buys anything. Browsers and code editors stay view-only; known terminals, system settings, ${fileManager} and password managers are never used. To keep My Agent out of any other app, tell My Agent.`}
+         >
+           <Switch
+             checked={data.enabled}
+diff --git a/src/web/components/manual-mcp-dialog.tsx b/src/web/components/manual-mcp-dialog.tsx
+index c710b7c..517681e 100644
+--- a/src/web/components/manual-mcp-dialog.tsx
++++ b/src/web/components/manual-mcp-dialog.tsx
+@@ -74,7 +74,7 @@ export function ManualMcpDialog({
+           </span>
+           <div>
+             <DialogTitle>Connect an MCP server</DialogTitle>
+-            <DialogDescription>Add a server to use its tools in Nod.</DialogDescription>
++            <DialogDescription>Add a server to use its tools in My Agent.</DialogDescription>
+           </div>
+         </div>
+         <form onSubmit={(event) => void submit(event)} autoComplete="off">
+diff --git a/src/web/components/message-app-cards.tsx b/src/web/components/message-app-cards.tsx
+new file mode 100644
+index 0000000..4f88ab5
+--- /dev/null
++++ b/src/web/components/message-app-cards.tsx
+@@ -0,0 +1,54 @@
++import { useMemo } from 'react';
++import type { Message } from '../../shared/contracts';
++import {
++  appCardsForAnswer,
++  otherChatWorkingBetween,
++  type WorkingTurn,
++} from '../lib/app-cards';
++import { ownAppAddresses, useMyApps } from '../lib/my-apps';
++import { AppCardView } from './app-card';
++
++/** App cards under one assistant answer. Loaded on demand so the chat chunk stays small. */
++export function MessageAppCards({
++  message,
++  previous,
++  turns,
++  botId,
++}: {
++  message: Message;
++  previous?: Message;
++  turns: WorkingTurn[];
++  botId: string | null;
++}) {
++  const myApps = useMyApps();
++  const text = message.text ?? '';
++  const answerAt = message.createdAt;
++  const ownerAt = previous?.role === 'user' ? previous.createdAt : null;
++  const cards = useMemo(() => {
++    if (!text) return [];
++    const otherWorking = otherChatWorkingBetween({
++      turns,
++      botId,
++      from: ownerAt ?? answerAt,
++      to: answerAt,
++    });
++    return appCardsForAnswer({
++      text,
++      answerAt,
++      ownerAt,
++      apps: myApps.apps,
++      otherChatWorking: otherWorking,
++      ownAddresses: ownAppAddresses(myApps),
++    });
++  }, [text, answerAt, ownerAt, turns, botId, myApps]);
++  if (!cards.length) return null;
++  return (
++    <>
++      {cards.map((card) => (
++        <AppCardView key={`${message.id}-${card.appId}`} card={card} />
++      ))}
++    </>
++  );
++}
++
++export default MessageAppCards;
+diff --git a/src/web/components/message.css b/src/web/components/message.css
+index f6829fe..bc314d1 100644
+--- a/src/web/components/message.css
++++ b/src/web/components/message.css
+@@ -335,6 +335,11 @@ button.message-work:is(:hover, :focus-visible) {
+   text-decoration: none;
+ }
+ .bot-mention,
++/* An app link is shown as a card under the answer, not as a link. */
++.message-text a[href^='myagent:///my-app/'],
++.message-text a[href*='/my-apps/open/'] {
++  display: none;
++}
+ .message-text a.bot-mention {
+   background: var(--accent-soft);
+   color: var(--accent);
+diff --git a/src/web/components/models.tsx b/src/web/components/models.tsx
+index c7c7172..69df19f 100644
+--- a/src/web/components/models.tsx
++++ b/src/web/components/models.tsx
+@@ -618,7 +618,7 @@ function ModelChoices() {
+         label="Chat"
+         description={
+           chat?.audio
+-            ? `When you talk to Nod. ${chat.textModelName ? `Text support: ${chat.textModelName}` : 'Text model unavailable'}`
++            ? `When you talk to My Agent. ${chat.textModelName ? `Text support: ${chat.textModelName}` : 'Text model unavailable'}`
+             : 'When you talk to My Agent'
+         }
+       >
+@@ -657,7 +657,7 @@ function ModelChoices() {
+         label="Schedules and tasks"
+         description={
+           light
+-            ? 'Light is the smaller model from your chat model’s provider, picked by Nod. It costs much less, but reads less and flags fewer time-sensitive things.'
++            ? 'Light is the smaller model from your chat model’s provider, picked by My Agent. It costs much less, but reads less and flags fewer time-sensitive things.'
+             : 'Schedules, checking your apps, and the tasks My Agent starts from them'
+         }
+       >
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index 8f73f65..d3604cd 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -6,7 +6,7 @@ const subtitles: Record<string, string> = {
+   '/tasks': 'Every schedule in one place.',
+ };
+ 
+-export const pagesWithOwnHeader = new Set(['/artifacts', '/apps', '/channels', '/phones', '/my-apps']);
++export const pagesWithOwnHeader = new Set(['/library', '/apps', '/channels', '/phones']);
+ 
+ export function PageHeader({
+   path,
+diff --git a/src/web/components/remove-bot-dialog.tsx b/src/web/components/remove-bot-dialog.tsx
+index 1728924..f9ef0b0 100644
+--- a/src/web/components/remove-bot-dialog.tsx
++++ b/src/web/components/remove-bot-dialog.tsx
+@@ -1,23 +1,44 @@
+ import { useState } from 'react';
+-import { api, errorMessage } from '../lib/api';
++import { ApiError, api, errorMessage } from '../lib/api';
+ import { botsChanged, toast, type Bot } from '../lib/bots';
++import { CHAT_DELETED_NOTICE, deleteChatQuestion } from '../lib/chat-delete';
++import { mainChatNavigate } from '../lib/chat-delete-nav';
+ import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Notice } from '../ui/ui';
+ 
+-async function removeBot(id: string) {
+-  await api(`/api/bots/${id}`, { method: 'DELETE' });
+-  botsChanged();
++/** DELETE /api/bots/:id archives the chat; a 404 means it is already gone. */
++export async function deleteChat(id: string): Promise<'deleted' | 'gone'> {
++  try {
++    await api(`/api/bots/${id}`, { method: 'DELETE' });
++    return 'deleted';
++  } catch (cause) {
++    if (cause instanceof ApiError && cause.status === 404) return 'gone';
++    throw cause;
++  }
+ }
+ 
+-export function RemoveBotDialog({ bot, onClose }: { bot: Bot; onClose(): void }) {
++export function RemoveBotDialog({
++  bot,
++  onClose,
++  onDeleted,
++}: {
++  bot: Bot;
++  onClose(): void;
++  onDeleted?(bot: Bot): void;
++}) {
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState('');
++  const question = deleteChatQuestion(bot.name, bot.status === 'working');
+   async function remove() {
++    if (busy) return;
+     setBusy(true);
+     setError('');
+     try {
+-      await removeBot(bot.id);
+-      toast(`Removed ${bot.name}`);
++      await deleteChat(bot.id);
++      botsChanged();
++      toast(CHAT_DELETED_NOTICE);
+       onClose();
++      onDeleted?.(bot);
++      if (window.location.pathname === `/bot/${bot.id}`) mainChatNavigate();
+     } catch (cause) {
+       setError(errorMessage(cause));
+       setBusy(false);
+@@ -25,18 +46,16 @@ export function RemoveBotDialog({ bot, onClose }: { bot: Bot; onClose(): void })
+   }
+   return (
+     <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
+-      <DialogContent className="delete-plan-dialog">
+-        <DialogTitle>Remove {bot.name}?</DialogTitle>
+-        <DialogDescription>
+-          Stops its chat and work, and deletes its schedules. Its files and the notes it saved stay.
+-        </DialogDescription>
++      <DialogContent className="delete-plan-dialog" role="alertdialog">
++        <DialogTitle>{question.title}</DialogTitle>
++        <DialogDescription>{question.body}</DialogDescription>
+         {error && <Notice kind="error">{error}</Notice>}
+         <div className="delete-plan-actions">
+           <Button variant="ghost" disabled={busy} onClick={onClose}>
+-            Cancel
++            {question.cancelLabel}
+           </Button>
+           <Button variant="destructive" disabled={busy} onClick={() => void remove()}>
+-            {busy ? 'Removing…' : 'Remove'}
++            {busy ? 'Deleting…' : question.deleteLabel}
+           </Button>
+         </div>
+       </DialogContent>
+diff --git a/src/web/components/telegram-setup.tsx b/src/web/components/telegram-setup.tsx
+index 45638a5..b6a7f43 100644
+--- a/src/web/components/telegram-setup.tsx
++++ b/src/web/components/telegram-setup.tsx
+@@ -104,7 +104,7 @@ export function TelegramSetup({
+       {setupError && <Notice>{setupError}</Notice>}
+       {setup?.managed && (
+         <p>
+-          Telegram is managed by the server environment. Change its settings there and restart Nod.
++          Telegram is managed by the server environment. Change its settings there and restart My Agent.
+         </p>
+       )}
+       {state.paired || setup?.managed ? null : (
+diff --git a/src/web/lib/answer-links.ts b/src/web/lib/answer-links.ts
+new file mode 100644
+index 0000000..e93c16a
+--- /dev/null
++++ b/src/web/lib/answer-links.ts
+@@ -0,0 +1,93 @@
++// App links in an answer: <own address>/my-apps/open/<id> or myagent:///my-app/<id>.
++// Kept apart so the chat page can remove the link text without the app-card logic.
++
++export interface AnswerAppLink {
++  id: string;
++  label: string;
++}
++
++export interface ExtractedAnswerLinks {
++  cleanedText: string;
++  links: AnswerAppLink[];
++}
++
++const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++
++function ownOrigin(value: string | null | undefined): string | null {
++  if (!value) return null;
++  try {
++    return new URL(value).origin;
++  } catch {
++    return null;
++  }
++}
++
++function normalizeOrigins(input: string | string[] | null | undefined): string[] {
++  const list = Array.isArray(input) ? input : input ? [input] : [];
++  const origins: string[] = [];
++  for (const item of list) {
++    const origin = ownOrigin(item);
++    if (origin && !origins.includes(origin)) origins.push(origin);
++  }
++  return origins;
++}
++
++/** The app id in a link, only for our own addresses or a myagent link. */
++export function appIdFromLink(href: string, ownAddresses: string | string[] | null): string | null {
++  const raw = href.trim();
++  if (!raw) return null;
++  try {
++    const url = new URL(raw);
++    if (url.protocol === 'myagent:') {
++      const match = /^\/my-app\/([^/]+)\/?$/.exec(url.pathname);
++      if (match && UUID.test(match[1] ?? '')) return match[1] ?? null;
++      return null;
++    }
++    const origins = normalizeOrigins(ownAddresses);
++    if (!origins.includes(url.origin)) return null;
++    const match = /^\/my-apps\/open\/([^/]+)\/?$/.exec(url.pathname);
++    if (match && UUID.test(match[1] ?? '')) return match[1] ?? null;
++    return null;
++  } catch {
++    return null;
++  }
++}
++
++function escapeRegExp(text: string): string {
++  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++}
++
++/** Removes our app links from the answer text and lists the apps they point to. */
++export function extractAnswerAppLinks(
++  text: string,
++  ownAddresses: string | string[] | null,
++): ExtractedAnswerLinks {
++  const links: AnswerAppLink[] = [];
++  let cleaned = text.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (whole, label: string, href: string) => {
++    const id = appIdFromLink(href, ownAddresses);
++    if (!id) return whole;
++    links.push({ id, label: label.trim() });
++    return '';
++  });
++  const origins = normalizeOrigins(ownAddresses).map(escapeRegExp);
++  const originPattern = origins.length ? `(?:${origins.join('|')})` : '(?!)';
++  const bare = new RegExp(
++    `(?:myagent:\\/\\/\\/my-app\\/[0-9a-f-]{36}|${originPattern}\\/my-apps\\/open\\/[0-9a-f-]{36})(?:\\?[^\\s)]*)?`,
++    'gi',
++  );
++  cleaned = cleaned.replace(bare, (whole) => {
++    const id = appIdFromLink(whole, ownAddresses);
++    if (!id) return whole;
++    links.push({ id, label: '' });
++    return '';
++  });
++  const unique: AnswerAppLink[] = [];
++  const seen = new Set<string>();
++  for (const link of links) {
++    if (seen.has(link.id)) continue;
++    seen.add(link.id);
++    unique.push(link);
++  }
++  cleaned = cleaned.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
++  return { cleanedText: cleaned, links: unique };
++}
+diff --git a/src/web/lib/api.ts b/src/web/lib/api.ts
+index ec3c673..a0da6c3 100644
+--- a/src/web/lib/api.ts
++++ b/src/web/lib/api.ts
+@@ -168,6 +168,8 @@ async function request<T>(
+ }
+ 
+ export async function responseError(response: Response, signal?: AbortSignal) {
++  // Engine-written errors also say "Nod"; show My Agent instead.
++  const { renameEngineText: rename } = await import('./engine-name');
+   const body = (await response.json().catch(() => null)) as {
+     error?: unknown;
+     message?: unknown;
+@@ -193,9 +195,9 @@ export async function responseError(response: Response, signal?: AbortSignal) {
+     (value): value is string => typeof value === 'string' && !!value.trim(),
+   );
+   return new ApiError(
+-    reason ?? `The request could not be completed (HTTP ${response.status}).`,
++    reason ? rename(reason) : `The request could not be completed (HTTP ${response.status}).`,
+     response.status,
+-    typeof body?.step === 'string' ? body.step : undefined,
++    typeof body?.step === 'string' ? rename(body.step) : undefined,
+     workspaces,
+     typeof body?.code === 'string' ? body.code : undefined,
+   );
+@@ -208,7 +210,9 @@ async function requireOk(response: Response, signal?: AbortSignal) {
+ export function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+   return request(path, options, async (response, signal) => {
+     await requireOk(response, signal);
+-    return response.json() as Promise<T>;
++    // One place where server answers are read: show My Agent instead of the engine name.
++    const { renameServerAnswer } = await import('./engine-name');
++    return renameServerAnswer((await response.json()) as T);
+   });
+ }
+ 
+diff --git a/src/web/lib/app-cards.ts b/src/web/lib/app-cards.ts
+new file mode 100644
+index 0000000..f3894b4
+--- /dev/null
++++ b/src/web/lib/app-cards.ts
+@@ -0,0 +1,129 @@
++// App cards in the chat: reads links to app pages from an answer and matches
++// an answer back to an app when the assistant forgot the link. Same rules as
++// the phone app (mobile/src/lib/app-cards.ts).
++import { extractAnswerAppLinks } from './answer-links';
++
++export interface AppLike {
++  id: string;
++  name: string;
++  icon?: string;
++  description?: string;
++  createdAt?: string;
++  updatedAt?: string;
++  lastChange?: 'created' | 'updated';
++}
++
++export interface AppCard {
++  appId: string;
++  name: string;
++  icon: string;
++  description: string;
++  change: 'created' | 'updated';
++  deleted: boolean;
++}
++
++export interface WorkingTurn {
++  botId?: string | null;
++  createdAt: string;
++  finishedAt?: string | null;
++  status: string;
++}
++
++/** True when a chat other than this one was working at any time in [from, to]. */
++export function otherChatWorkingBetween(input: {
++  turns: WorkingTurn[];
++  botId: string | null;
++  from: string;
++  to: string;
++}): boolean {
++  const from = Date.parse(input.from);
++  const to = Date.parse(input.to);
++  if (!Number.isFinite(from) || !Number.isFinite(to)) return false;
++  const mine = input.botId ?? null;
++  for (const turn of input.turns) {
++    if ((turn.botId ?? null) === mine) continue;
++    const created = Date.parse(turn.createdAt);
++    if (!Number.isFinite(created) || created > to) continue;
++    const finished = turn.finishedAt ? Date.parse(turn.finishedAt) : NaN;
++    const open = turn.status === 'running' || turn.status === 'queued' || !Number.isFinite(finished);
++    if (open || finished >= from) return true;
++  }
++  return false;
++}
++
++function changeFor(app: AppLike, ownerAt: number, answerAt: number): 'created' | 'updated' | null {
++  const created = Date.parse(app.createdAt ?? '');
++  const updated = Date.parse(app.updatedAt ?? '');
++  if (Number.isFinite(created) && created >= ownerAt && created <= answerAt) return 'created';
++  if (Number.isFinite(updated) && updated >= ownerAt && updated <= answerAt) return 'updated';
++  return null;
++}
++
++function toCard(app: AppLike, change: 'created' | 'updated'): AppCard {
++  return {
++    appId: app.id,
++    name: app.name,
++    icon: app.icon || '📱',
++    description: app.description || '',
++    change,
++    deleted: false,
++  };
++}
++
++/**
++ * App cards for one assistant answer. Valid links in the answer win. Without a
++ * link, an app counts when it was created or changed between the owner's
++ * message and the end of the answer, and no other chat was working then.
++ */
++export function appCardsForAnswer(input: {
++  text: string;
++  answerAt: string;
++  ownerAt: string | null;
++  apps: AppLike[];
++  otherChatWorking: boolean;
++  ownAddresses: string | string[] | null;
++}): AppCard[] {
++  const extracted = extractAnswerAppLinks(input.text, input.ownAddresses);
++  const byId = new Map(input.apps.map((app) => [app.id, app]));
++  const answerAt = Date.parse(input.answerAt);
++  const ownerAt = input.ownerAt ? Date.parse(input.ownerAt) : NaN;
++  if (extracted.links.length > 0) {
++    const cards: AppCard[] = [];
++    for (const link of extracted.links) {
++      const app = byId.get(link.id);
++      if (!app) {
++        cards.push({
++          appId: link.id,
++          name: link.label || 'App',
++          icon: '📱',
++          description: '',
++          change: 'updated',
++          deleted: true,
++        });
++        continue;
++      }
++      let change: 'created' | 'updated';
++      if (app.lastChange === 'created' || app.lastChange === 'updated') change = app.lastChange;
++      else if (Number.isFinite(ownerAt) && changeFor(app, ownerAt, answerAt) === 'created')
++        change = 'created';
++      else if (app.createdAt && app.createdAt === app.updatedAt) change = 'created';
++      else change = 'updated';
++      cards.push(toCard(app, change));
++    }
++    return cards;
++  }
++  if (input.otherChatWorking) return [];
++  if (!Number.isFinite(answerAt) || !Number.isFinite(ownerAt)) return [];
++  const matched: Array<{ card: AppCard; at: number }> = [];
++  const seen = new Set<string>();
++  for (const app of input.apps) {
++    if (seen.has(app.id)) continue;
++    const change = changeFor(app, ownerAt, answerAt);
++    if (!change) continue;
++    seen.add(app.id);
++    const at = Date.parse(change === 'created' ? app.createdAt ?? '' : app.updatedAt ?? '');
++    matched.push({ card: toCard(app, change), at });
++  }
++  matched.sort((a, b) => a.at - b.at);
++  return matched.map((entry) => entry.card);
++}
+diff --git a/src/web/lib/chat-delete-nav.ts b/src/web/lib/chat-delete-nav.ts
+new file mode 100644
+index 0000000..8b473cc
+--- /dev/null
++++ b/src/web/lib/chat-delete-nav.ts
+@@ -0,0 +1,11 @@
++import { navigate } from './navigation';
++
++/** Goes to the main chat after the open chat is deleted. */
++export function mainChatNavigate() {
++  navigate('/');
++  window.setTimeout(() => {
++    const handled = !window.dispatchEvent(new Event('nod:focus-composer', { cancelable: true }));
++    if (handled) return;
++    document.querySelector<HTMLElement>('.composer-editor[contenteditable="true"]')?.focus();
++  }, 0);
++}
+diff --git a/src/web/lib/chat-delete.ts b/src/web/lib/chat-delete.ts
+new file mode 100644
+index 0000000..00a5bf3
+--- /dev/null
++++ b/src/web/lib/chat-delete.ts
+@@ -0,0 +1,53 @@
++// Wording for deleting chats (DELETE /api/bots/:id). The server archives the
++// chat, stops its work, cancels its open tasks and switches off its schedules;
++// files, saved notes and apps stay. Same words as the phone app.
++
++export const MAIN_CHAT_DELETE_LINE = 'This is your main chat. It cannot be deleted.';
++export const CHAT_DELETED_NOTICE = 'Chat deleted';
++
++export interface DeleteChatQuestion {
++  title: string;
++  body: string;
++  cancelLabel: string;
++  deleteLabel: string;
++}
++
++/** One question for deleting a chat; says exactly what the server does. */
++export function deleteChatQuestion(name: string, working: boolean): DeleteChatQuestion {
++  const stops = working ? 'Its work stops now.' : 'Its work stops.';
++  return {
++    title: `Delete “${name}”?`,
++    body:
++      `It disappears from My Agent, its work stops and its schedules are switched off. ` +
++      `Files, apps and notes it saved stay. ${stops} This cannot be undone.`,
++    cancelLabel: 'Cancel',
++    deleteLabel: 'Delete',
++  };
++}
++
++/** One question for deleting several chats; more than five says "and n more". */
++export function bulkDeleteQuestion(names: string[]): DeleteChatQuestion {
++  const count = names.length;
++  const shown = names.length > 5 ? names.slice(0, 5) : names;
++  const rest = names.length > 5 ? ` and ${names.length - 5} more` : '';
++  const list = count === 1 ? shown.join('') : `${shown.join(', ')}${rest}`;
++  return {
++    title: count === 1 ? `Delete “${shown[0] ?? ''}”?` : `Delete ${count} chats?`,
++    body:
++      `${list}. They disappear from My Agent, their work stops and their schedules are switched off. ` +
++      `Files, apps and notes they saved stay. This cannot be undone.`,
++    cancelLabel: 'Cancel',
++    deleteLabel: count === 1 ? 'Delete' : `Delete (${count})`,
++  };
++}
++
++/** Short result after deleting several chats. */
++export function bulkDeleteSummary(
++  deleted: string[],
++  failed: Array<{ name: string; reason: string }>,
++): string {
++  const deletedText = deleted.length === 1 ? 'Deleted 1 chat.' : `Deleted ${deleted.length} chats.`;
++  if (!failed.length) return deletedText;
++  const failedText = failed.map((entry) => `${entry.name}: ${entry.reason}`).join(' ');
++  return `${deletedText} Failed: ${failedText}`;
++}
+diff --git a/src/web/lib/chat-requests.ts b/src/web/lib/chat-requests.ts
+new file mode 100644
+index 0000000..0ea2458
+--- /dev/null
++++ b/src/web/lib/chat-requests.ts
+@@ -0,0 +1,12 @@
++import type { Artifact, Message } from '../../shared/contracts';
++
++/** A message handed to a chat page from another page (for example the first message of a new chat). */
++export interface ChatRequest {
++  id: string;
++  text: string;
++  botId?: string;
++  attachments?: Artifact[];
++  recording?: File;
++  displayText?: string;
++  mentions?: Message['mentions'];
++}
+diff --git a/src/web/lib/engine-name.ts b/src/web/lib/engine-name.ts
+new file mode 100644
+index 0000000..bdd411f
+--- /dev/null
++++ b/src/web/lib/engine-name.ts
+@@ -0,0 +1,61 @@
++// Shows "My Agent" instead of the engine name the server writes about itself.
++// One function, used where server answers are read, and one recursive helper
++// that leaves messages, file names, addresses, ids and code blocks alone.
++// Same rules as the phone app (mobile/src/lib/engine-name.ts).
++
++const ENGINE_WORD = /(?<![A-Za-z0-9])Nod(['’]s)?(?![A-Za-z0-9])/gi;
++
++/** Replaces every whole word "Nod" (also "Nod's", "Nod’s") with "My Agent". */
++export function renameEngineText(text: string): string {
++  if (!text) return text;
++  return text.replace(ENGINE_WORD, (_match, possessive: string | undefined) =>
++    possessive ? "My Agent's" : 'My Agent',
++  );
++}
++
++const KEEP_KEYS = new Set([
++  'id',
++  'url',
++  'href',
++  'path',
++  'name',
++  'file',
++  'file_name',
++  'fileName',
++  'filename',
++  'text',
++  'displayText',
++  'audioCaption',
++  'code',
++  'html',
++  'avatar',
++  'icon',
++  'token',
++  'slug',
++  'mimeType',
++]);
++
++function keepKey(key: string): boolean {
++  if (KEEP_KEYS.has(key)) return true;
++  if (key === 'id' || key.endsWith('Id') || key.endsWith('ID')) return true;
++  if (key.endsWith('Url') || key.endsWith('url')) return true;
++  return false;
++}
++
++/**
++ * Renames engine text in a parsed server answer. Strings under message and
++ * file fields stay as they are. Returns a new value.
++ */
++export function renameServerAnswer<T>(value: T, key?: string): T {
++  if (key !== undefined && keepKey(key)) return value;
++  if (typeof value === 'string') return renameEngineText(value) as T;
++  if (Array.isArray(value)) return value.map((entry) => renameServerAnswer(entry)) as T;
++  if (value && typeof value === 'object') {
++    const result: Record<string, unknown> = {};
++    for (const [entryKey, entryValue] of Object.entries(value as Record<string, unknown>)) {
++      result[entryKey] = renameServerAnswer(entryValue, entryKey);
++    }
++    return result as T;
++  }
++  return value;
++}
+diff --git a/src/web/lib/hidden-greeting.ts b/src/web/lib/hidden-greeting.ts
+new file mode 100644
+index 0000000..38e2a02
+--- /dev/null
++++ b/src/web/lib/hidden-greeting.ts
+@@ -0,0 +1,39 @@
++import type { Message } from '../../shared/contracts';
++
++// Chats made with the one-click New chat button start with the owner's message:
++// the engine's own greeting ("Hi, I'm ...") stays hidden. The list lives only
++// in this window session.
++const KEY = 'myagent.hidden-greeting';
++
++function read(): string[] {
++  try {
++    const value = JSON.parse(window.sessionStorage.getItem(KEY) ?? '[]');
++    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
++  } catch {
++    return [];
++  }
++}
++
++export function markGreetingHidden(botId: string) {
++  try {
++    const list = read();
++    if (list.includes(botId)) return;
++    window.sessionStorage.setItem(KEY, JSON.stringify([...list, botId]));
++  } catch {
++    // Storage can be full or off; the greeting is then shown.
++  }
++}
++
++export function greetingHidden(botId: string | undefined): boolean {
++  return Boolean(botId) && read().includes(botId!);
++}
++
++/** Hides the engine greeting of a chat made by the New chat button. */
++export function hideGreetingInMessages(botId: string | undefined, messages: Message[]): Message[] {
++  if (!botId || !greetingHidden(botId)) return messages;
++  const first = messages[0];
++  if (first && first.role === 'assistant' && /^Hi,\s*I['’]m/i.test(first.text ?? '')) {
++    return messages.slice(1);
++  }
++  return messages;
++}
+diff --git a/src/web/lib/my-apps.ts b/src/web/lib/my-apps.ts
+new file mode 100644
+index 0000000..ec3d2d3
+--- /dev/null
++++ b/src/web/lib/my-apps.ts
+@@ -0,0 +1,129 @@
++// The My apps list of the window, kept in one small store so the Library page
++// and the app cards in the chat see the same list. Only the desktop bridge is
++// used; no keys are here.
++import { useEffect, useState } from 'react';
++import { currentTheme, myAgentDesktop, type MyAppSummary } from './myagent-desktop';
++
++export type MyApp = MyAppSummary;
++
++export interface MyAppsState {
++  loaded: boolean;
++  ok: boolean;
++  apps: MyApp[];
++  pinned: string[];
++  hidden: string[];
++  revision: number;
++  error: string;
++  publicAddress: string | null;
++}
++
++let state: MyAppsState = {
++  loaded: false,
++  ok: false,
++  apps: [],
++  pinned: [],
++  hidden: [],
++  revision: 0,
++  error: '',
++  publicAddress: null,
++};
++const listeners = new Set<() => void>();
++
++function publish(patch: Partial<MyAppsState>) {
++  state = { ...state, ...patch };
++  for (const listener of listeners) listener();
++}
++
++function errorText(cause: unknown, fallback: string) {
++  return cause instanceof Error && cause.message ? cause.message : fallback;
++}
++
++export async function loadMyApps(): Promise<void> {
++  const bridge = myAgentDesktop();
++  if (!bridge) {
++    publish({ loaded: true, ok: false, apps: [], pinned: [], error: '', publicAddress: null });
++    return;
++  }
++  try {
++    const next = await bridge.apps.list();
++    if (next.ok) {
++      publish({
++        loaded: true,
++        ok: true,
++        apps: next.apps,
++        pinned: next.pinned,
++        hidden: next.hidden,
++        revision: next.revision,
++        error: '',
++      });
++    } else {
++      publish({ loaded: true, ok: false, apps: [], error: next.error });
++    }
++  } catch (cause) {
++    publish({ loaded: true, ok: false, apps: [], error: errorText(cause, 'Apps could not be read. Try again.') });
++  }
++  try {
++    const snapshot = await bridge.phones?.state?.();
++    const address = snapshot?.tailscale?.address;
++    if (typeof address === 'string' && address) {
++      publish({ publicAddress: address });
++      try {
++        window.sessionStorage.setItem('myagent.public-address', address);
++      } catch {}
++    }
++  } catch {
++    // The public address is optional.
++  }
++}
++
++export function useMyApps(): MyAppsState {
++  const [value, setValue] = useState(state);
++  useEffect(() => {
++    const listener = () => setValue(state);
++    listeners.add(listener);
++    listener();
++    if (!state.loaded) void loadMyApps();
++    return () => {
++      listeners.delete(listener);
++    };
++  }, []);
++  return value;
++}
++
++export async function openMyApp(id: string): Promise<{ id: string; name: string } | null> {
++  const bridge = myAgentDesktop();
++  if (!bridge) return null;
++  const result = await bridge.apps.open(id, currentTheme());
++  return result ? { id: result.id, name: result.name } : null;
++}
++
++export async function pinMyApp(id: string, pinned: boolean): Promise<MyAppsState> {
++  const bridge = myAgentDesktop();
++  if (!bridge) throw new Error('Open this page in My Agent to pin an app.');
++  const next = await bridge.apps.pin(id, pinned);
++  if (next.ok) {
++    publish({
++      loaded: true,
++      ok: true,
++      apps: next.apps,
++      pinned: next.pinned,
++      hidden: next.hidden,
++      revision: next.revision,
++      error: '',
++    });
++  } else {
++    publish({ loaded: true, ok: false, error: next.error });
++  }
++  return state;
++}
++
++export function ownAppAddresses(value: MyAppsState): string[] {
++  const list: string[] = [];
++  if (typeof window !== 'undefined' && window.location?.origin) list.push(window.location.origin);
++  if (value.publicAddress) list.push(value.publicAddress);
++  return list;
++}
++
++export function notifyAppsChanged() {
++  void loadMyApps();
++}
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index eae55b9..69005a0 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -50,6 +50,7 @@ export type MyAppSummary = {
+   itemCount?: number;
+   createdAt?: string;
+   updatedAt?: string;
++  lastChange?: 'created' | 'updated';
+ };
+ 
+ export type MyAppsList =
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index 0f28819..51dd84b 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -1,10 +1,9 @@
+ export const sidebarItems = [
+   { path: '/', label: 'Chat', key: '1' },
+-  { path: '/artifacts', label: 'Artifacts', key: '7' },
++  { path: '/library', label: 'Library', key: '7' },
+   { path: '/tasks', label: 'Scheduled', key: '2' },
+-  { path: '/apps', label: 'Apps', key: '3' },
++  { path: '/apps', label: 'Connections', key: '3' },
+   { path: '/phones', label: 'Phones', key: '8' },
+-  { path: '/my-apps', label: 'My apps', key: '9' },
+   { path: '/channels', label: 'Channels', key: '4' },
+   { path: '/usage', label: 'Usage', key: '5' },
+   { path: '/vault', label: 'Vault', key: '6' },
+@@ -181,6 +180,7 @@ export function navigationShortcut(
+     return null;
+   const key = event.key.toLowerCase();
+   if (key === 'b') return { type: 'sidebar' } as const;
++  if (key === 'n') return { type: 'navigate', path: '/new' } as const;
+   const item = sidebarItems.find((entry) => entry.key === key);
+   return item ? ({ type: 'navigate', path: item.path } as const) : null;
+ }
+diff --git a/src/web/lib/new-chat-name.ts b/src/web/lib/new-chat-name.ts
+new file mode 100644
+index 0000000..052db5c
+--- /dev/null
++++ b/src/web/lib/new-chat-name.ts
+@@ -0,0 +1,59 @@
++// Names for chats started with the one-click New chat button. The name comes
++// from the first message: first words, no markdown or line breaks, at most
++// 24 characters as the engine counts them. Same rules as the phone app
++// (mobile/src/lib/new-chat-name.ts).
++
++export const NEW_CHAT_NAME_LIMIT = 24;
++
++const MARKDOWN_LINK = /\[([^\]]*)\]\([^)]*\)/g;
++const EMPTY_NAME = 'New chat';
++
++function clean(text: string): string {
++  return text
++    .replace(/\r\n?/g, '\n')
++    .replace(MARKDOWN_LINK, '$1')
++    .replace(/[`*_~#>]+/g, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
++
++/** First words of a message as a chat name. Empty or picture-only gives "New chat". */
++export function newChatNameFromText(text: string, max: number = NEW_CHAT_NAME_LIMIT): string {
++  const words = clean(text).split(' ').filter(Boolean);
++  if (words.length === 0) return EMPTY_NAME;
++  const picked: string[] = [];
++  let count = 0;
++  for (const word of words) {
++    const chars = Array.from(word);
++    const added = chars.length + (picked.length > 0 ? 1 : 0);
++    if (count + added <= max) {
++      picked.push(word);
++      count += added;
++      continue;
++    }
++    if (picked.length === 0) {
++      return chars.slice(0, max).join('');
++    }
++    break;
++  }
++  const name = picked.join(' ');
++  return name || EMPTY_NAME;
++}
++
++/** The same name twice gets a number, keeping within the limit. */
++export function uniqueChatName(
++  base: string,
++  existing: string[],
++  max: number = NEW_CHAT_NAME_LIMIT,
++): string {
++  const taken = new Set(existing.map((name) => name.trim().toLowerCase()));
++  const cleanBase = newChatNameFromText(base, max);
++  if (!taken.has(cleanBase.toLowerCase())) return cleanBase;
++  for (let n = 2; n < 1000; n += 1) {
++    const suffix = ` ${n}`;
++    const room = max - suffix.length;
++    const candidate = `${Array.from(cleanBase).slice(0, room).join('').trim()}${suffix}`;
++    if (!taken.has(candidate.toLowerCase())) return candidate;
++  }
++  return Array.from(cleanBase).slice(0, max).join('');
++}
+diff --git a/src/web/lib/new-chat.ts b/src/web/lib/new-chat.ts
+new file mode 100644
+index 0000000..21c2e0b
+--- /dev/null
++++ b/src/web/lib/new-chat.ts
+@@ -0,0 +1,49 @@
++import type { Artifact } from '../../shared/contracts';
++import { api, errorMessage } from './api';
++import { botsChanged, type Bot } from './bots';
++import type { ChatRequest } from './chat-requests';
++import { markGreetingHidden } from './hidden-greeting';
++import { newChatNameFromText, uniqueChatName } from './new-chat-name';
++
++export interface NewChatInput {
++  text: string;
++  attachments: Artifact[];
++  recording?: File;
++  displayText?: string;
++  mentions?: ChatRequest['mentions'];
++}
++
++/**
++ * Makes the chat for the first message of a one-click new chat and returns the
++ * request to send in it. Null when the chat could not be made (the reason is shown).
++ */
++export async function createNewChat(
++  input: NewChatInput,
++  bots: Bot[],
++): Promise<ChatRequest | null> {
++  const names = bots.map((bot) => bot.name);
++  const name = uniqueChatName(newChatNameFromText(input.text), names);
++  let created: Bot;
++  try {
++    created = await api<Bot>('/api/bots', {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({ name, source: 'sidebar' }),
++    });
++  } catch (cause) {
++    const { toast } = await import('./bots');
++    toast(errorMessage(cause));
++    return null;
++  }
++  markGreetingHidden(created.id);
++  botsChanged();
++  return {
++    id: crypto.randomUUID(),
++    text: input.text,
++    botId: created.id,
++    ...(input.attachments.length ? { attachments: input.attachments } : {}),
++    ...(input.recording ? { recording: input.recording } : {}),
++    ...(input.displayText ? { displayText: input.displayText } : {}),
++    ...(input.mentions?.length ? { mentions: input.mentions } : {}),
++  };
++}
+diff --git a/src/web/lib/pending-new-chat.ts b/src/web/lib/pending-new-chat.ts
+new file mode 100644
+index 0000000..702ad43
+--- /dev/null
++++ b/src/web/lib/pending-new-chat.ts
+@@ -0,0 +1,14 @@
++import type { ChatRequest } from './chat-requests';
++
++// The first message of a one-click new chat, waiting for its chat page to load.
++const pending = new Map<string, ChatRequest>();
++
++export function setPendingNewChat(request: ChatRequest) {
++  if (request.botId) pending.set(request.botId, request);
++}
++
++export function takePendingNewChat(botId: string): ChatRequest | undefined {
++  const request = pending.get(botId);
++  if (request) pending.delete(botId);
++  return request;
++}
+diff --git a/src/web/pages/apps.tsx b/src/web/pages/apps.tsx
+index d617684..e8eb3e8 100644
+--- a/src/web/pages/apps.tsx
++++ b/src/web/pages/apps.tsx
+@@ -804,7 +804,7 @@ export function Apps({
+                     {hasFilters
+                       ? 'Try a different search or clear your filters.'
+                       : view === 'connected'
+-                        ? 'Connect your first app to use it with Nod.'
++                        ? 'Connect your first app to use it with My Agent.'
+                         : 'Reload the catalog to check for available apps.'}
+                   </p>
+                   <Button
+diff --git a/src/web/pages/artifacts.tsx b/src/web/pages/artifacts.tsx
+index 14a02f8..1c49c1a 100644
+--- a/src/web/pages/artifacts.tsx
++++ b/src/web/pages/artifacts.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useRef, useState, type ComponentProps } from 'react';
++import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+ import {
+   artifactSorts,
+   artifactTypes,
+@@ -196,9 +196,17 @@ function ArtifactCards({
+ export function Artifacts({
+   bots = [],
+   onAttach,
++  embedded = false,
++  only = null,
++  header = null,
++  top = null,
+ }: {
+   bots?: Bot[];
+   onAttach?(artifact: Artifact, botId?: string): void;
++  embedded?: boolean;
++  only?: 'media' | 'files' | null;
++  header?: ReactNode;
++  top?: ReactNode;
+ }) {
+   const [query, setQuery] = useState('');
+   const [search, setSearch] = useState('');
+@@ -279,10 +287,17 @@ export function Artifacts({
+     version: artifact.version,
+     readOnly: index > 0,
+   }));
+-  const shown = [
++  const allShown = [
+     ...(data?.artifacts ?? []),
+     ...older.filter((entry) => !data?.artifacts.some((item) => item.id === entry.id)),
+   ];
++  // Inside the Library, Files leaves out pictures (and videos) and Media keeps them.
++  const shown =
++    only === 'media'
++      ? allShown.filter((entry) => entry.type === 'images')
++      : only === 'files'
++        ? allShown.filter((entry) => entry.type !== 'images')
++        : allShown;
+   const loadOlder = async () => {
+     if (!next) return;
+     setLoadingOlder(true);
+@@ -339,36 +354,53 @@ export function Artifacts({
+       onArtifactSaved={handleArtifactSaved}
+     >
+       <div className="artifacts-scroll">
+-        <PageHeader path="/artifacts" large>
+-          <SearchField
+-            className="page-header-search"
+-            type="search"
+-            value={query}
+-            placeholder="Search"
+-            aria-label="Search by title"
+-            onChange={(event) => setQuery(event.target.value)}
+-          />
+-        </PageHeader>
++        {embedded ? (
++          header
++        ) : (
++          <PageHeader path="/artifacts" large>
++            <SearchField
++              className="page-header-search"
++              type="search"
++              value={query}
++              placeholder="Search"
++              aria-label="Search by title"
++              onChange={(event) => setQuery(event.target.value)}
++            />
++          </PageHeader>
++        )}
+         <div className="content-page secondary-page artifacts-page">
++          {top}
+           <div className="artifacts-toolbar">
+-            <ToggleGroup
+-              className="filter-chips artifacts-types"
+-              aria-label="Show one type"
+-              value={[type ?? 'all']}
+-              onValueChange={([value]) => {
+-                if (value) setType(value === 'all' ? null : (value as ArtifactType));
+-              }}
+-            >
+-              <Toggle value="all" className="filter-chip">
+-                All
+-              </Toggle>
+-              <span className="filter-chips-divider" aria-hidden="true" />
+-              {artifactTypes.map((item) => (
+-                <Toggle key={item} value={item} className="filter-chip">
+-                  {typeLabels[item]}
++            {embedded && (
++              <SearchField
++                className="library-search page-header-search"
++                type="search"
++                value={query}
++                placeholder="Search"
++                aria-label="Search by title"
++                onChange={(event) => setQuery(event.target.value)}
++              />
++            )}
++            {!only && (
++              <ToggleGroup
++                className="filter-chips artifacts-types"
++                aria-label="Show one type"
++                value={[type ?? 'all']}
++                onValueChange={([value]) => {
++                  if (value) setType(value === 'all' ? null : (value as ArtifactType));
++                }}
++              >
++                <Toggle value="all" className="filter-chip">
++                  All
+                 </Toggle>
+-              ))}
+-            </ToggleGroup>
++                <span className="filter-chips-divider" aria-hidden="true" />
++                {artifactTypes.map((item) => (
++                  <Toggle key={item} value={item} className="filter-chip">
++                    {typeLabels[item]}
++                  </Toggle>
++                ))}
++              </ToggleGroup>
++            )}
+             <ActionMenu
+               label="Sort"
+               trigger={
+@@ -432,7 +464,11 @@ export function Artifacts({
+               >{`Nothing in ${typeLabels[type]} yet.`}</EmptyState>
+             ) : !shown.length ? (
+               <EmptyState icon={Folder}>
+-                No artifacts yet. Every file My Agent shares is kept here, with every version.
++                {only === 'media'
++                  ? 'No pictures or videos yet. Pictures and videos My Agent makes are kept here.'
++                  : only === 'files'
++                    ? 'No files yet. Every file My Agent shares is kept here, with every version.'
++                    : 'No artifacts yet. Every file My Agent shares is kept here, with every version.'}
+               </EmptyState>
+             ) : (
+               <>
+diff --git a/src/web/pages/bot-chat.tsx b/src/web/pages/bot-chat.tsx
+index 3cf23dd..58ed480 100644
+--- a/src/web/pages/bot-chat.tsx
++++ b/src/web/pages/bot-chat.tsx
+@@ -4,6 +4,9 @@ import { api, errorMessage } from '../lib/api';
+ import { Button, Notice } from '../ui/ui';
+ import { ChatTop } from '../components/bots';
+ import { ChatBot, type Bot } from '../lib/bots';
++import { hideGreetingInMessages } from '../lib/hidden-greeting';
++import { takePendingNewChat } from '../lib/pending-new-chat';
++import type { ChatRequest } from '../lib/chat-requests';
+ import { streamsForChat, type ActiveStream } from '../lib/streams';
+ import { Chat } from './chat';
+ 
+@@ -43,7 +46,7 @@ export function BotChat({
+   onFeedback?(): void;
+   focusMessageId?: string;
+   onReturnToMemory?(): void;
+-  requestedMessage?: { id: string; text: string };
++  requestedMessage?: ChatRequest;
+   onRequestHandled?(id: string): void;
+   requestedAttachment?: { id: string; artifact: Artifact };
+   onAttachmentHandled?(id: string): void;
+@@ -51,6 +54,8 @@ export function BotChat({
+   const [page, setPage] = useState<MessageHistoryPage | null>(
+     () => loadedPages.get(bot.id) ?? null,
+   );
++  // A message handed over from the one-click new chat, sent once this page is ready.
++  const [newChatMessage] = useState(() => takePendingNewChat(bot.id));
+   const [failure, setFailure] = useState('');
+   const [attempt, setAttempt] = useState(0);
+   const [tools, setTools] = useState<HTMLDivElement | null>(null);
+@@ -86,9 +91,10 @@ export function BotChat({
+         const settledTurnIds = Object.values(activeStreams.current)
+           .filter((stream) => stream.botId === bot.id && !activeTurnIds.current.has(stream.turnId))
+           .map((stream) => stream.turnId);
+-        onLoaded.current?.(next.messages, settledTurnIds);
+-        loadedPages.set(bot.id, next);
+-        setPage(next);
++        const shown = { ...next, messages: hideGreetingInMessages(bot.id, next.messages) };
++        onLoaded.current?.(shown.messages, settledTurnIds);
++        loadedPages.set(bot.id, shown);
++        setPage(shown);
+         setFailure('');
+       })
+       .catch((cause) => {
+@@ -162,7 +168,7 @@ export function BotChat({
+             initialFocusMessageId={focusMessageId}
+             onReturnToMemory={onReturnToMemory}
+             onFeedback={onFeedback}
+-            requestedMessage={requestedMessage}
++            requestedMessage={requestedMessage ?? newChatMessage}
+             onRequestHandled={onRequestHandled}
+             requestedAttachment={requestedAttachment}
+             onAttachmentHandled={onAttachmentHandled}
+diff --git a/src/web/pages/chat.tsx b/src/web/pages/chat.tsx
+index b59562f..eefb606 100644
+--- a/src/web/pages/chat.tsx
++++ b/src/web/pages/chat.tsx
+@@ -51,6 +51,10 @@ import { navigate } from '../lib/navigation';
+ import { usePresentations } from '../hooks/use-presentations';
+ import { classifyVerificationReply, securityCodeIn } from '../../shared/verification-code';
+ import { ChatTools } from '../components/chat-tools';
++import type { ChatRequest } from '../lib/chat-requests';
++const MessageAppCards = lazy(() =>
++  import('../components/message-app-cards').then((m) => ({ default: m.MessageAppCards })),
++);
+ import { ServiceLogo } from '../components/service-logo';
+ import { Composer, type ComposerHandle, type ComposerSendResult } from '../components/composer';
+ import type { Bot } from '../lib/bots';
+@@ -749,10 +753,18 @@ export function Chat({
+   chat,
+   turnTraces = false,
+   onReset,
++  onDraftSend,
+ }: {
+   chat?: Bot;
+   turnTraces?: boolean;
+   onReset?(threadId: string): Promise<unknown>;
++  onDraftSend?(input: {
++    text: string;
++    attachments: Artifact[];
++    recording?: File;
++    displayText?: string;
++    mentions?: Message['mentions'];
++  }): Promise<boolean>;
+   ownerId: string;
+   state: AppState;
+   streams: Record<string, string>;
+@@ -765,7 +777,7 @@ export function Chat({
+   readCursor?: ChatReadCursor | null;
+   readUnavailable?: boolean;
+   onReadLatest?(threadId: string): void;
+-  requestedMessage?: { id: string; text: string };
++  requestedMessage?: ChatRequest;
+   onRequestHandled?(id: string): void;
+   requestedAttachment?: { id: string; artifact: Artifact };
+   onAttachmentHandled?(id: string): void;
+@@ -774,6 +786,7 @@ export function Chat({
+   onReturnToMemory?(): void;
+ }) {
+   const dateFormat = useDateFormat();
++  const draft = Boolean(onDraftSend);
+   const messagesUrl = chat ? `/api/bots/${chat.id}/messages` : '/api/messages';
+   const aroundScope = chat ? `?botId=${chat.id}` : '';
+   const visibleRef = useRef(visible);
+@@ -841,7 +854,7 @@ export function Chat({
+   const audioPreviews = useRef(new Map<string, string>());
+   const [stopping, setStopping] = useState(false);
+   const composer = useRef<ComposerHandle>(null);
+-  const emptyChat = Boolean(chat) && state.messages.length === 0;
++  const emptyChat = (Boolean(chat) && state.messages.length === 0) || draft;
+   useEffect(() => {
+     if (emptyChat) requestAnimationFrame(() => composer.current?.focus());
+   }, [chat?.id, emptyChat]);
+@@ -1306,7 +1319,7 @@ export function Chat({
+     return () => window.clearTimeout(timer);
+   }, [holding, finishing?.turnId]);
+   const [welcoming, setWelcoming] = useState(
+-    () => !chat && allMessages.length === 0 && !working && state.configuration.llmReady,
++    () => !chat && !draft && allMessages.length === 0 && !working && state.configuration.llmReady,
+   );
+   useEffect(() => {
+     if (!welcoming) return;
+@@ -1824,6 +1837,12 @@ export function Chat({
+     mentions?: Message['mentions'],
+   ): Promise<ComposerSendResult & { error?: string; questionUnavailable?: true }> {
+     if (welcoming) return { sent: false, restoreText: true };
++    // New chat: the first message makes the chat and is sent in it.
++    if (draft && onDraftSend) {
++      if (!value.trim() && !attachments.length && !recording) return { sent: false, restoreText: true };
++      const ok = await onDraftSend({ text: value, attachments, recording, displayText, mentions });
++      return { sent: ok, restoreText: !ok, restoreRecording: !ok };
++    }
+     if (value.trim().toLowerCase() === '/clear' && (attachments.length || recording)) {
+       setError('Send /clear as a text message without attachments or a recording.');
+       return { sent: false, restoreText: true, restoreRecording: true };
+@@ -2274,7 +2293,18 @@ export function Chat({
+       text: requestedMessage.text,
+     };
+     requestedSends.current.push(request);
+-    void send(requestedMessage.text, [], null, 'ask_nod').then((result) => {
++    void send(
++      requestedMessage.text,
++      requestedMessage.attachments ?? [],
++      null,
++      'ask_nod',
++      requestedMessage.recording,
++      undefined,
++      requestedMessage.displayText,
++      undefined,
++      false,
++      requestedMessage.mentions,
++    ).then((result) => {
+       if (threadRef.current !== requestedThread) return;
+       request.result = result;
+       if (requestedSends.current.some((item) => !item.result)) return;
+@@ -3109,6 +3139,16 @@ export function Chat({
+                 actionsRef={messageRowActionsRef}
+               />
+             )}
++            {message.role === 'assistant' && message.text && (
++              <Suspense fallback={null}>
++                <MessageAppCards
++                  message={message}
++                  previous={visiblePersistedMessages[index - 1]}
++                  turns={state.turns}
++                  botId={chat?.id ?? null}
++                />
++              </Suspense>
++            )}
+             {message.suggestions?.offer && message.suggestions.apps?.length ? (
+               <SenderOffer apps={message.suggestions.apps} standalone />
+             ) : null}
+@@ -3125,8 +3165,7 @@ export function Chat({
+           </Fragment>
+         );
+       }),
+-    [
+-      visiblePersistedMessages,
++        [visiblePersistedMessages,
+       allMessages,
+       persistedIds,
+       cardChoices,
+@@ -3318,7 +3357,7 @@ export function Chat({
+               !welcoming &&
+               !working &&
+               !sending &&
+-              (state.configuration.llmReady ? !chat && <Welcome /> : modelSetup)}
++              (state.configuration.llmReady ? !chat && !draft && <Welcome /> : modelSetup)}
+             <div
+               className="messages"
+               role="log"
+diff --git a/src/web/pages/library.css b/src/web/pages/library.css
+new file mode 100644
+index 0000000..bcb1aa8
+--- /dev/null
++++ b/src/web/pages/library.css
+@@ -0,0 +1,90 @@
++.library-page {
++  display: flex;
++  flex-direction: column;
++  gap: 18px;
++}
++.library-tabs {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  padding: 0 var(--page-inline) 12px;
++  max-width: var(--page-width);
++  margin: 0 auto;
++  width: 100%;
++}
++.artifacts-scroll .library-tabs {
++  padding-top: 4px;
++}
++.library-section-title {
++  margin: 0 0 10px;
++  font-size: 13px;
++  font-weight: 600;
++  color: var(--color-text-secondary);
++}
++.library-app-tiles {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
++  gap: 10px;
++  margin: 0 0 14px;
++  padding: 0;
++  list-style: none;
++}
++.library-app-tile {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  width: 100%;
++  min-height: 52px;
++  padding: 8px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-raised);
++  color: var(--color-text);
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++.library-app-tile:hover:not(:disabled) {
++  border-color: var(--accent-border);
++  background: var(--color-bg-subtle);
++}
++.library-app-tile:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++.library-app-tile-icon {
++  display: grid;
++  place-items: center;
++  flex: none;
++  width: 34px;
++  height: 34px;
++  border-radius: 10px;
++  background: var(--accent-soft);
++  font-size: 18px;
++  line-height: 1;
++}
++.library-app-tile-name {
++  overflow: hidden;
++  font-size: 13px;
++  font-weight: 600;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++}
++.library-all-apps {
++  margin-bottom: 18px;
++}
++.library-all-apps:empty {
++  display: none;
++}
++.library-search {
++  flex: 0 1 320px;
++  min-width: 120px;
++}
++@media (max-width: 640px) {
++  .library-tabs {
++    padding-inline: var(--page-inline);
++  }
++  .library-app-tiles {
++    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
++  }
++}
+diff --git a/src/web/pages/library.tsx b/src/web/pages/library.tsx
+new file mode 100644
+index 0000000..f40d75b
+--- /dev/null
++++ b/src/web/pages/library.tsx
+@@ -0,0 +1,328 @@
++import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
++import type { Artifact } from '../../shared/contracts';
++import type { Bot } from '../lib/bots';
++import { Artifacts } from './artifacts';
++import { PageHeader } from '../components/page-title';
++import { Button, Notice, Toggle, ToggleGroup } from '../ui/ui';
++import { myAgentDesktop } from '../lib/myagent-desktop';
++import { loadMyApps, openMyApp, pinMyApp, useMyApps, type MyApp } from '../lib/my-apps';
++import { navigate } from '../lib/navigation';
++import './my-apps.css';
++import './library.css';
++
++type Segment = 'all' | 'apps' | 'files' | 'media';
++
++const segmentLabels: Record<Segment, string> = {
++  all: 'All',
++  apps: 'Apps',
++  files: 'Files',
++  media: 'Media',
++};
++
++function appTime(app: MyApp) {
++  const time = Date.parse(app.updatedAt || app.createdAt || '');
++  return Number.isFinite(time) ? time : 0;
++}
++
++function errorText(cause: unknown, fallback: string) {
++  return cause instanceof Error && cause.message ? cause.message : fallback;
++}
++
++function readSegment(initial?: Segment): Segment {
++  if (typeof window !== 'undefined') {
++    const query = new URLSearchParams(window.location.search).get('segment');
++    if (query === 'all' || query === 'apps' || query === 'files' || query === 'media') return query;
++  }
++  return initial ?? 'all';
++}
++
++export function Library({
++  bots = [],
++  onAttach,
++  path,
++  initialSegment,
++}: {
++  bots?: Bot[];
++  onAttach?(artifact: Artifact, botId?: string): void;
++  path?: string;
++  initialSegment?: Segment;
++}) {
++  const legacy = path === '/my-apps' ? 'apps' : path === '/artifacts' ? 'files' : undefined;
++  const [segment, setSegment] = useState<Segment>(() => readSegment(initialSegment ?? legacy));
++  const bridge = myAgentDesktop();
++  const myApps = useMyApps();
++  const [opened, setOpened] = useState<{ id: string; name: string } | null>(null);
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState('');
++  const [openError, setOpenError] = useState('');
++
++  useEffect(() => {
++    if (!bridge) return;
++    let active = true;
++    void loadMyApps();
++    const stopClosed = bridge.apps.onClosed(() => {
++      if (!active) return;
++      setOpened(null);
++      void loadMyApps();
++    });
++    void bridge.apps
++      .current()
++      .then((current) => {
++        if (active && current) setOpened({ id: current.id, name: current.name });
++      })
++      .catch(() => {});
++    return () => {
++      active = false;
++      stopClosed();
++    };
++  }, [bridge]);
++
++  useEffect(() => {
++    const refresh = () => void loadMyApps();
++    window.addEventListener('focus', refresh);
++    window.addEventListener('nod:my-apps-changed', refresh);
++    return () => {
++      window.removeEventListener('focus', refresh);
++      window.removeEventListener('nod:my-apps-changed', refresh);
++    };
++  }, []);
++
++  const apps = useMemo(
++    () => [...myApps.apps].sort((a, b) => appTime(b) - appTime(a)),
++    [myApps.apps],
++  );
++  const pinned = useMemo(() => new Set(myApps.pinned), [myApps.pinned]);
++
++  const open = useCallback(
++    async (app: MyApp) => {
++      if (!bridge || busy) return;
++      setBusy(app.id);
++      setOpenError('');
++      try {
++        const result = await openMyApp(app.id);
++        if (result) setOpened(result);
++      } catch (cause) {
++        setOpenError(errorText(cause, 'The app could not be opened. Try again.'));
++      } finally {
++        setBusy(null);
++      }
++    },
++    [bridge, busy],
++  );
++
++  async function pin(app: MyApp, next: boolean) {
++    if (!bridge || busy) return;
++    setBusy(app.id);
++    setError('');
++    try {
++      const state = await pinMyApp(app.id, next);
++      if (!state.ok) setError(state.error);
++    } catch (cause) {
++      setError(errorText(cause, 'The app could not be pinned. Try again.'));
++    } finally {
++      setBusy(null);
++    }
++  }
++
++  async function closeApp() {
++    if (!bridge) return;
++    try {
++      await bridge.apps.close();
++      setOpened(null);
++    } catch (cause) {
++      setOpenError(errorText(cause, 'The app could not be closed. Try again.'));
++    }
++  }
++
++  const tabs = (
++    <div className="library-tabs">
++      <ToggleGroup
++        className="filter-chips library-segments"
++        aria-label="Library section"
++        value={[segment]}
++        onValueChange={([value]) => {
++          if (!value) return;
++          const next = value as Segment;
++          setSegment(next);
++          if (window.location.pathname === '/library') {
++            const target = next === 'all' ? '/library' : `/library?segment=${next}`;
++            window.history.replaceState(window.history.state, '', target);
++          }
++        }}
++      >
++        {(Object.keys(segmentLabels) as Segment[]).map((item) => (
++          <Toggle key={item} value={item} className="filter-chip">
++            {segmentLabels[item]}
++          </Toggle>
++        ))}
++      </ToggleGroup>
++    </div>
++  );
++
++  const header: ReactNode = (
++    <>
++      <PageHeader path="/library" large />
++      {tabs}
++    </>
++  );
++
++  const openBar = (
++    <>
++      {opened && (
++        <section className="ma-app-open" role="status" aria-live="polite">
++          <p>
++            <strong>{opened.name}</strong> is open in the window. Press Escape to close it.
++          </p>
++          <Button variant="secondary" type="button" onClick={() => void closeApp()}>
++            Close app
++          </Button>
++        </section>
++      )}
++      {openError && (
++        <p className="ma-apps-error" role="alert">
++          {openError}
++        </p>
++      )}
++    </>
++  );
++
++  const appTiles = (
++    <section className="library-apps" aria-label="Apps">
++      {error && (
++        <div className="ma-apps-notice">
++          <Notice kind="error">{error}</Notice>
++          <Button variant="outline" type="button" onClick={() => void loadMyApps()}>
++            Try again
++          </Button>
++        </div>
++      )}
++      {!myApps.loaded && !error && <p className="ma-apps-loading">Loading apps…</p>}
++      {myApps.loaded && !myApps.ok && !error && myApps.error && (
++        <Notice kind="error">{myApps.error}</Notice>
++      )}
++      {segment === 'all' && apps.length > 0 && (
++        <>
++          <h2 className="library-section-title">Apps</h2>
++          <ul className="library-app-tiles">
++            {apps.slice(0, 8).map((app) => (
++              <li key={app.id}>
++                <button
++                  type="button"
++                  className="library-app-tile"
++                  aria-label={`Open ${app.name}, app`}
++                  disabled={busy === app.id}
++                  onClick={() => void open(app)}
++                >
++                  <span className="library-app-tile-icon" aria-hidden="true">
++                    {app.icon || '📱'}
++                  </span>
++                  <span className="library-app-tile-name">{app.name}</span>
++                </button>
++              </li>
++            ))}
++          </ul>
++          {apps.length > 8 && (
++            <Button variant="ghost" size="sm" type="button" onClick={() => setSegment('apps')}>
++              See all
++            </Button>
++          )}
++        </>
++      )}
++      {segment === 'apps' && (
++        <>
++          {!bridge ? (
++            <Notice kind="info">Open this page in My Agent to see your apps.</Notice>
++          ) : myApps.loaded && myApps.ok && apps.length === 0 ? (
++            <section className="ma-apps-empty" aria-labelledby="ma-apps-empty-title">
++              <h2 id="ma-apps-empty-title">No apps yet</h2>
++              <p>Ask My Agent to make an app for something you do often, like a list or a plan.</p>
++              <Button type="button" onClick={() => navigate('/')}>
++                Go to chat
++              </Button>
++            </section>
++          ) : apps.length > 0 ? (
++            <>
++              <h2 className="library-section-title">Apps</h2>
++              <ul className="ma-app-list">
++                {apps.map((app) => {
++                  const isPinned = pinned.has(app.id);
++                  const working = busy === app.id;
++                  return (
++                    <li key={app.id} className="ma-app-card">
++                      <div className="ma-app-icon" aria-hidden="true">
++                        {app.icon || '📱'}
++                      </div>
++                      <div className="ma-app-info">
++                        <h2>{app.name}</h2>
++                        {app.description && <p>{app.description}</p>}
++                        <span className="ma-app-meta">
++                          {isPinned ? 'Pinned' : 'Not pinned'}
++                          {typeof app.itemCount === 'number' && app.itemCount > 0
++                            ? ` · ${app.itemCount} ${app.itemCount === 1 ? 'item' : 'items'}`
++                            : ''}
++                        </span>
++                      </div>
++                      <div className="ma-app-actions">
++                        <Button
++                          variant="ghost"
++                          type="button"
++                          size="sm"
++                          disabled={working}
++                          onClick={() => void pin(app, !isPinned)}
++                        >
++                          {isPinned ? 'Unpin' : 'Pin'}
++                        </Button>
++                        <Button
++                          type="button"
++                          size="sm"
++                          disabled={working}
++                          onClick={() => void open(app)}
++                        >
++                          {working ? 'Opening…' : 'Open'}
++                        </Button>
++                      </div>
++                    </li>
++                  );
++                })}
++              </ul>
++            </>
++          ) : null}
++        </>
++      )}
++    </section>
++  );
++
++  if (segment === 'apps') {
++    return (
++      <div className="artifacts-scroll library-scroll">
++        <PageHeader path="/library" large />
++        <div className="content-page secondary-page library-page">
++          {tabs}
++          {openBar}
++          {appTiles}
++        </div>
++      </div>
++    );
++  }
++
++  const only = segment === 'media' ? 'media' : segment === 'files' ? 'files' : null;
++  return (
++    <Artifacts
++      bots={bots}
++      onAttach={onAttach}
++      embedded
++      only={only}
++      header={header}
++      top={
++        segment === 'all' ? (
++          <div className="library-all-apps">
++            {openBar}
++            {appTiles}
++          </div>
++        ) : null
++      }
++    />
++  );
++}
++
++export default Library;
+diff --git a/src/web/pages/memory.tsx b/src/web/pages/memory.tsx
+index 4de05d4..79a5488 100644
+--- a/src/web/pages/memory.tsx
++++ b/src/web/pages/memory.tsx
+@@ -917,7 +917,7 @@ function AddedSkillDetail({
+       )}
+       {!skill.inUse && (
+         <Notice>
+-          This skill changed outside Nod. My Agent won’t use it until you read it and confirm.
++          This skill changed outside My Agent. My Agent won’t use it until you read it and confirm.
+         </Notice>
+       )}
+       {update ? (
+@@ -2223,7 +2223,7 @@ export function Memory({
+             </SettingRow>
+             <SettingRow
+               label="Bring memory from another assistant"
+-              description="My Agent gives you a prompt for ChatGPT, Claude or Gemini. Paste their answer back into Nod."
++              description="My Agent gives you a prompt for ChatGPT, Claude or Gemini. Paste their answer back into My Agent."
+             >
+               <Button
+                 ref={importButton}
+diff --git a/src/web/pages/new-chat-route.tsx b/src/web/pages/new-chat-route.tsx
+new file mode 100644
+index 0000000..2f1d6bc
+--- /dev/null
++++ b/src/web/pages/new-chat-route.tsx
+@@ -0,0 +1,71 @@
++import { useMemo, useRef, useState } from 'react';
++import type { AppState, Artifact } from '../../shared/contracts';
++import type { Bot } from '../lib/bots';
++import type { ChatRequest } from '../lib/chat-requests';
++import { botPath } from '../lib/bots';
++import { navigate } from '../lib/navigation';
++import { setPendingNewChat } from '../lib/pending-new-chat';
++import { ChatTop } from '../components/bots';
++import { Chat } from './chat';
++
++const EMPTY_STREAMS: Record<string, never> = {};
++
++/**
++ * One-click new chat: an empty chat with the field focused. Nothing is made on
++ * the PC until the first message; then the chat is named from its first words.
++ */
++export function NewChatRoute({
++  ownerId,
++  state,
++  refresh,
++  bots,
++}: {
++  ownerId: string;
++  state: AppState;
++  refresh(): Promise<void>;
++  bots: Bot[];
++}) {
++  const [busy, setBusy] = useState(false);
++  const busyRef = useRef(false);
++  const draftState = useMemo<AppState>(
++    () => ({ ...state, messages: [], turns: [], hasEarlierMessages: false }),
++    [state],
++  );
++  return (
++    <div className="chat-route chat-surface">
++      <ChatTop />
++      <Chat
++        key="new-chat"
++        ownerId={ownerId}
++        state={draftState}
++        streams={EMPTY_STREAMS}
++        refresh={refresh}
++        onDraftSend={async (input: {
++          text: string;
++          attachments: Artifact[];
++          recording?: File;
++          displayText?: string;
++          mentions?: ChatRequest['mentions'];
++        }) => {
++          if (busyRef.current) return false;
++          busyRef.current = true;
++          setBusy(true);
++          try {
++            const { createNewChat } = await import('../lib/new-chat');
++            const request = await createNewChat(input, bots);
++            if (!request) return false;
++            setPendingNewChat(request);
++            navigate(botPath(request.botId!));
++            return true;
++          } finally {
++            busyRef.current = false;
++            setBusy(false);
++          }
++        }}
++      />
++      {busy && <span className="sr-only" role="status">Starting the chat…</span>}
++    </div>
++  );
++}
++
++export default NewChatRoute;
+diff --git a/src/web/pages/onboarding/steps/about.tsx b/src/web/pages/onboarding/steps/about.tsx
+index c952cb3..7b87e07 100644
+--- a/src/web/pages/onboarding/steps/about.tsx
++++ b/src/web/pages/onboarding/steps/about.tsx
+@@ -480,7 +480,7 @@ export function About({ arrived, quiet, onNext, onBack, usageShared }: StepProps
+                 <Bubble>
+                   <strong>Tell me a bit about yourself so I can help from day one.</strong>
+                   {usageShared &&
+-                    ' I also share your answers with the My Agent team to improve Nod. You can turn that off in Settings.'}
++                    ' I also share your answers with the My Agent team to improve My Agent. You can turn that off in Settings.'}
+                 </Bubble>,
+               ]
+             : []),
+diff --git a/src/web/pages/phones.css b/src/web/pages/phones.css
+index c6a4cc1..ee2932c 100644
+--- a/src/web/pages/phones.css
++++ b/src/web/pages/phones.css
+@@ -224,27 +224,37 @@
+ .ma-steps {
+   display: flex;
+   flex-direction: column;
+-  gap: 10px;
+-  margin: 0 0 18px;
++  gap: 0;
++  margin: 16px 0 18px;
+   padding: 0;
+   list-style: none;
+ }
++/* A plain list: ticks and lines, no frames. */
+ .ma-steps li {
++  position: relative;
+   display: flex;
+   gap: 12px;
+   align-items: flex-start;
+-  padding: 10px 12px;
+-  border: 1px solid var(--color-border-secondary);
+-  border-radius: 10px;
++  padding: 0 0 14px;
+ }
+-.ma-steps li[data-done='true'] {
+-  border-color: var(--accent-border);
+-  background: var(--success-soft);
++.ma-steps li:last-child {
++  padding-bottom: 0;
+ }
+-.ma-steps li[data-active='true'] {
+-  border-color: var(--accent-border);
++.ma-steps li:not(:last-child)::after {
++  content: '';
++  position: absolute;
++  top: 24px;
++  bottom: 4px;
++  left: 10px;
++  width: 1px;
++  background: var(--color-border-secondary);
++}
++.ma-steps li[data-done='true']:not(:last-child)::after {
++  background: var(--accent-border);
+ }
+ .ma-step-mark {
++  position: relative;
++  z-index: 1;
+   display: grid;
+   place-items: center;
+   flex: none;
+diff --git a/src/web/style-guide/page.tsx b/src/web/style-guide/page.tsx
+index d86db12..c6a8220 100644
+--- a/src/web/style-guide/page.tsx
++++ b/src/web/style-guide/page.tsx
+@@ -1036,7 +1036,7 @@ export function StyleGuide() {
+                 <div className="desktop-update-toast-content">
+                   <strong>My Agent could not download the update</strong>
+                   <p role="alert">The download server returned 503 Service Unavailable.</p>
+-                  <p>You can keep using Nod.</p>
++                  <p>You can keep using My Agent.</p>
+                   <div className="desktop-update-toast-actions">
+                     <Button type="button" size="sm">
+                       Try again
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 0974aa7..4fbfb2f 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -13,6 +13,7 @@ import {
+ import { streamsForChat } from './lib/streams';
+ import type { useAppState } from './hooks/use-app-state';
+ import type { Artifact } from '../shared/contracts';
++import type { ChatRequest } from './lib/chat-requests';
+ import { useChatUnread } from './hooks/use-chat-unread';
+ import { usePageData } from './hooks/use-page-data';
+ import { Button, Notice } from './ui/ui';
+@@ -32,11 +33,13 @@ import { subscribeDesktopFocusMessage } from './lib/desktop';
+ 
+ const Chat = lazy(() => import('./pages/chat').then((m) => ({ default: m.Chat })));
+ const BotChat = lazy(() => import('./pages/bot-chat').then((m) => ({ default: m.BotChat })));
++const NewChatRoute = lazy(() =>
++  import('./pages/new-chat-route').then((m) => ({ default: m.NewChatRoute })),
++);
+ const Apps = lazy(() => import('./pages/apps').then((m) => ({ default: m.Apps })));
+ const Channels = lazy(() => import('./pages/channels').then((m) => ({ default: m.Channels })));
+ const Phones = lazy(() => import('./pages/phones').then((m) => ({ default: m.Phones })));
+-const MyApps = lazy(() => import('./pages/my-apps').then((m) => ({ default: m.MyApps })));
+-const Artifacts = lazy(() => import('./pages/artifacts').then((m) => ({ default: m.Artifacts })));
++const Library = lazy(() => import('./pages/library').then((m) => ({ default: m.Library })));
+ const Scheduled = lazy(() => import('./pages/tasks').then((m) => ({ default: m.Scheduled })));
+ const PreparedWork = lazy(() =>
+   import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+@@ -133,9 +136,7 @@ export default function WorkspaceView({
+     messageId: string;
+     botId?: string;
+   } | null>();
+-  const [chatRequests, setChatRequests] = useState<
+-    Array<{ id: string; text: string; botId?: string }>
+-  >([]);
++  const [chatRequests, setChatRequests] = useState<ChatRequest[]>([]);
+   const ownerId = session.user!.id;
+   const openBotId = botIdOf(path);
+   const [chatCursors, setChatCursors] = useState<Record<string, string>>(() =>
+@@ -196,6 +197,7 @@ export default function WorkspaceView({
+     setChatRequests((current) => [...current, { id: crypto.randomUUID(), text, botId }]);
+     navigate(botId ? botPath(botId) : '/');
+   };
++
+   const handleRequest = (id: string) =>
+     setChatRequests((current) => current.filter((request) => request.id !== id));
+   useEffect(() => subscribeDesktopFocusMessage(setNotificationTarget), []);
+@@ -364,6 +366,17 @@ export default function WorkspaceView({
+                     </div>
+                   )}
+                 </Suspense>
++                {path === '/new' && mainState && (
++                  <Suspense fallback={null}>
++                    <NewChatRoute
++                      key={ownerId}
++                      ownerId={ownerId}
++                      state={mainState}
++                      refresh={refresh}
++                      bots={bots}
++                    />
++                  </Suspense>
++                )}
+                 <Suspense fallback={<ChatSkeleton />}>
+                   {openBot && state && (
+                     <BotChat
+@@ -402,9 +415,10 @@ export default function WorkspaceView({
+                     <Apps key={ownerId} configuration={state?.configuration} onAsk={askInChat} />
+                   )}
+                   {path === '/phones' && <Phones />}
+-                  {path === '/my-apps' && <MyApps />}
++                  {['/library', '/artifacts', '/my-apps'].includes(path) && (
++                    <Library key={path} path={path} bots={bots} onAttach={attachInChat} />
++                  )}
+                   {path === '/channels' && <Channels />}
+-                  {path === '/artifacts' && <Artifacts bots={bots} onAttach={attachInChat} />}
+                   {path === '/tasks' && (
+                     <Scheduled
+                       onAsk={askInChat}
+@@ -416,6 +430,7 @@ export default function WorkspaceView({
+                 </Suspense>
+                 {!preparedWorkId(path) &&
+                   !(openBotId && (openBot || !state || botRemoved)) &&
++                  !(path === '/new' || path === '/artifacts' || path === '/my-apps') &&
+                   !sidebarItems.some((item) => item.path === path) && (
+                     <div className="empty-state">
+                       <h1>This page isn’t here.</h1>
+diff --git a/vite.config.ts b/vite.config.ts
+index f9c07d2..796d649 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -135,7 +135,8 @@ function startupAssets(): Plugin {
+       files.add(entryChunk(/[\\/]clay[\\/]surface\.js$/));
+       for (const key of Object.keys(bundle))
+         if (/^assets\/clay(?:-worker)?-[\w-]+\.js$/.test(key)) files.add(key);
+-      await measure('chat', files, 1_790_000, 485_000);
++      // Task 2D: +1 KB for the Library, the one-click new chat and the app cards.
++      await measure('chat', files, 1_790_000, 486_000);
+       const analytics = chunks.find((chunk) =>
+         /[\\/]web[\\/]lib[\\/]analytics-client\.ts$/.test(chunk.facadeModuleId ?? ''),
+       );

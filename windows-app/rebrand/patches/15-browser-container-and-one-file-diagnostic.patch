@@ -1,0 +1,44 @@
+# Why: name the browser check container myagent-build-browser and log why a one-file installer build fails
+diff --git a/desktop/scripts/build-windows.mjs b/desktop/scripts/build-windows.mjs
+index 8159d85..c85eae0 100644
+--- a/desktop/scripts/build-windows.mjs
++++ b/desktop/scripts/build-windows.mjs
+@@ -252,6 +252,7 @@ async function buildNsisInstaller(embedRuntime) {
+     console.warn(
+       `One-file installer failed (${error.message}); building the two-file installer instead.`,
+     );
++    if (error.diagnostic) console.warn(error.diagnostic.trim().slice(-2000));
+     await rm(installer, { force: true });
+     return false;
+   }
+diff --git a/desktop/scripts/check-browser-image.mjs b/desktop/scripts/check-browser-image.mjs
+index e2e18fe..e809e4d 100644
+--- a/desktop/scripts/check-browser-image.mjs
++++ b/desktop/scripts/check-browser-image.mjs
+@@ -11,8 +11,8 @@ import { createContainerBrowserComputer } from '../../src/providers/container-br
+ const execute = promisify(execFile);
+ const run = async (args) =>
+   (await execute('docker', args, { timeout: 180_000, maxBuffer: 32 * 1024 })).stdout.trim();
+-const name = `nod-browser-build-${randomUUID()}`;
+-const dataRoot = await mkdtemp(join(tmpdir(), 'nod-browser-build-'));
++const name = `myagent-build-browser-${randomUUID()}`;
++const dataRoot = await mkdtemp(join(tmpdir(), 'myagent-build-browser-'));
+ const computer = createContainerBrowserComputer({ dataRoot, container: name });
+ try {
+   await run([
+diff --git a/src/providers/container-browser/index.ts b/src/providers/container-browser/index.ts
+index fd154d5..8ee9469 100644
+--- a/src/providers/container-browser/index.ts
++++ b/src/providers/container-browser/index.ts
+@@ -27,7 +27,10 @@ export function createContainerBrowserComputer(options: {
+   ready?(signal?: AbortSignal): Promise<void>;
+ }): Computer {
+   const container = options.container ?? 'nod-browser';
+-  if (!/^nod-browser(?:-[a-zA-Z0-9_-]+)?$/.test(container))
++  if (
++    !/^nod-browser(?:-[a-zA-Z0-9_-]+)?$/.test(container) &&
++    !/^myagent-build-browser-[a-zA-Z0-9_-]+$/.test(container)
++  )
+     throw new Error('BROWSER_CONTAINER must identify a My Agent browser.');
+   const launch = options.spawn ?? spawn;
+   return createBridgeComputer({

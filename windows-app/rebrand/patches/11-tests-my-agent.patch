@@ -1,0 +1,380 @@
+# Why: tests follow the My Agent name and link scheme, include the desktop licences fixture and cover WSL hangs and bounded quit
+diff --git a/desktop/test/runtime-assets.test.mjs b/desktop/test/runtime-assets.test.mjs
+index 89e3976..0e0a5b6 100644
+--- a/desktop/test/runtime-assets.test.mjs
++++ b/desktop/test/runtime-assets.test.mjs
+@@ -2285,6 +2285,7 @@ test('engine source includes startup reporting and documentation without site de
+     'extension/chrome/manifest.json',
+     'LICENSE',
+     'NOTICE',
++    'desktop/licenses/speech.md',
+     'desktop/main/engine.mjs',
+     'desktop/main/feedback.mjs',
+     'desktop/main/system-certificates.mjs',
+@@ -2310,6 +2311,7 @@ test('engine source includes startup reporting and documentation without site de
+     'dist/web/assets/app-T-oXh31P.js',
+     'dist/web/fonts/GeistMono-Variable.woff2',
+     'extension/chrome/manifest.json',
++    'desktop/licenses/speech.md',
+     'desktop/main/feedback.mjs',
+     'desktop/runtime/database.mjs',
+     'src/shared/environment-secrets.mjs',
+diff --git a/desktop/test/settings.test.mjs b/desktop/test/settings.test.mjs
+index dc761ea..fd4c991 100644
+--- a/desktop/test/settings.test.mjs
++++ b/desktop/test/settings.test.mjs
+@@ -90,25 +90,25 @@ test('setup resources cannot read other origins or local files', () => {
+ 
+ test('external app links can only open named screens without action data', () => {
+   for (const path of Object.keys(appPages))
+-    assert.equal(appOpenPath(`nod://open${path}`, appPages), path);
++    assert.equal(appOpenPath(`myagent://open${path}`, appPages), path);
+   const prepared = `/prepared/${randomUUID()}`;
+-  assert.equal(appOpenPath(`nod://open${prepared}`, appPages), prepared);
++  assert.equal(appOpenPath(`myagent://open${prepared}`, appPages), prepared);
+   for (const value of [
+     undefined,
+     'https://example.test/settings/models',
+     'nod://other/settings/models',
+-    'nod://open/settings/models?key=synthetic',
+-    'nod://open/settings/models#synthetic',
+-    'nod://open/settings/unknown',
+-    'nod://open/api/account',
+-    'nod://open/trust?add=card',
+-    'nod://open/settings/../apps',
+-    'nod://open/credentials/request-id',
+-    'nod://open@evil.test/apps',
+-    'nod://open/prepared/not-an-id',
+-    `nod://open${prepared}?action=send`,
+-    `nod://open${prepared}#secret`,
+-    `nod://open${prepared}/../apps`,
++    'myagent://open/settings/models?key=synthetic',
++    'myagent://open/settings/models#synthetic',
++    'myagent://open/settings/unknown',
++    'myagent://open/api/account',
++    'myagent://open/trust?add=card',
++    'myagent://open/settings/../apps',
++    'myagent://open/credentials/request-id',
++    'myagent://open@evil.test/apps',
++    'myagent://open/prepared/not-an-id',
++    `myagent://open${prepared}?action=send`,
++    `myagent://open${prepared}#secret`,
++    `myagent://open${prepared}/../apps`,
+   ])
+     assert.equal(appOpenPath(value, appPages), null);
+ });
+@@ -126,7 +126,7 @@ test('app windows keep their access on every in-app page and no other', () => {
+     '/settings/unknown',
+   ])
+     assert.equal(appWindowPath(path, appPages), false, path);
+-  assert.equal(appOpenPath(`nod://open${bot}`, appPages), null);
++  assert.equal(appOpenPath(`myagent://open${bot}`, appPages), null);
+ });
+ import {
+   createDesktopUpdater,
+@@ -3371,7 +3371,7 @@ test('app links wait for the owned renderer and open only a named screen', async
+     readyRenderers: false,
+   });
+   try {
+-    f.openLink('nod://open/settings/models');
++    f.openLink('myagent://open/settings/models');
+     const window = f.windows.at(-1);
+     await new Promise(setImmediate);
+     assert.equal(
+@@ -3383,10 +3383,10 @@ test('app links wait for the owned renderer and open only a named screen', async
+       window.sent.filter(([name]) => name === 'nod:navigate'),
+       [['nod:navigate', '/settings/models']],
+     );
+-    f.openLink('nod://open/trust?add=card');
++    f.openLink('myagent://open/trust?add=card');
+     f.showEngine();
+     assert.equal(window.sent.filter(([name]) => name === 'nod:navigate').length, 1);
+-    f.openLink('nod://open/channels');
++    f.openLink('myagent://open/channels');
+     assert.deepEqual(window.sent.at(-1), ['nod:navigate', '/channels']);
+   } finally {
+     f.crash();
+@@ -4034,7 +4034,7 @@ test('partial onboarding restart keeps acknowledged consent and normal app progr
+     assert.equal(new URL(window.url).pathname, '/onboarding');
+     assert.equal(new URL(window.url).searchParams.get('welcome'), 'complete');
+     assert.equal((await next.storage.store.get()).welcome.acknowledged, true);
+-    next.openLink('nod://open/settings/models');
++    next.openLink('myagent://open/settings/models');
+     assert.equal(
+       window.sent.some(([name]) => name === 'nod:navigate'),
+       false,
+@@ -6594,7 +6594,7 @@ test('the remote desktop starts without a local runtime and fences tokens to its
+     };
+     assert.equal((await f.headers(request)).requestHeaders.Authorization, `Bearer ${token}`);
+     const prepared = `/prepared/${randomUUID()}`;
+-    f.openLink(`nod://open${prepared}`);
++    f.openLink(`myagent://open${prepared}`);
+     assert.deepEqual(window.sent.at(-1), ['nod:navigate', prepared]);
+     frame.url = `${url}${prepared}`;
+     const preparedRequest = { ...request, url: `${url}/api${prepared}` };
+diff --git a/desktop/test/windows-wsl-hang.test.mjs b/desktop/test/windows-wsl-hang.test.mjs
+new file mode 100644
+index 0000000..0b66d21
+--- /dev/null
++++ b/desktop/test/windows-wsl-hang.test.mjs
+@@ -0,0 +1,260 @@
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import { chmod, mkdtemp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import test from 'node:test';
++import { gzipSync } from 'node:zlib';
++import { createDesktopLifecycle } from '../main/lifecycle.mjs';
++import {
++  WSL_UNRESPONSIVE_CODE,
++  WSL_UNRESPONSIVE_MESSAGE,
++  stopWindowsRuntime,
++  watchImportGrowth,
++} from '../runtime/windows.mjs';
++
++const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
++
++test('download watch stops when the import disk stops growing and resets when it grows', async () => {
++  let stalled = 0;
++  let stopped = false;
++  const stop = watchImportGrowth({
++    directory: 'synthetic-import',
++    stallMs: 60,
++    intervalMs: 10,
++    measure: async () => {
++      if (stopped) throw new Error('The watch must stop reading after cancel.');
++      return 0;
++    },
++    onStall: () => {
++      stalled++;
++    },
++  });
++  await new Promise((resolve) => setTimeout(resolve, 25));
++  stop();
++  stopped = true;
++  await new Promise((resolve) => setTimeout(resolve, 90));
++  assert.equal(stalled, 0);
++
++  let size = 0;
++  let grew = 0;
++  await new Promise((resolve, reject) => {
++    const timer = setTimeout(() => reject(new Error('Import growth watch did not fire.')), 2_000);
++    const cancel = watchImportGrowth({
++      directory: 'synthetic-import',
++      stallMs: 90,
++      intervalMs: 10,
++      measure: async () => {
++        if (grew < 6) {
++          grew++;
++          size += 1024;
++        }
++        return size;
++      },
++      onStall: () => {
++        clearTimeout(timer);
++        cancel();
++        resolve();
++      },
++    });
++  });
++  assert.equal(grew, 6);
++});
++
++test('quitting stops waiting for a runtime whose cleanup never answers', async () => {
++  let stopped = false;
++  const lifecycle = createDesktopLifecycle({
++    openDatabase: async () => ({
++      url: 'postgresql://myagent:synthetic@127.0.0.1:1/myagent',
++      password: 'synthetic',
++      pendingMove: false,
++      moved: async () => {},
++      close: async () => {},
++    }),
++    prepareRuntime: async () => ({
++      environment: {},
++      close: () => new Promise(() => {}),
++    }),
++    validateStart: async () => {},
++    startEngine: async () => {},
++    stopEngine: async () => {
++      stopped = true;
++    },
++    onRuntimeStatus: () => {},
++    onRuntime: () => {},
++    closeTimeoutMs: 150,
++  });
++  await lifecycle.start();
++  await new Promise((resolve) => setTimeout(resolve, 25));
++  const started = Date.now();
++  await assert.rejects(lifecycle.close(), (error) => {
++    assert.equal(error.code, 'NOD_QUIT_TIMEOUT');
++    return true;
++  });
++  assert.equal(stopped, true);
++  assert.ok(Date.now() - started < 2_000);
++});
++
++test(
++  'Windows setup reports a hung WSL probe and a stalled import without deleting the new disk',
++  { skip: process.platform === 'win32' },
++  async (t) => {
++    const root = await mkdtemp(join(tmpdir(), 'myagent-wsl-hang-'));
++    const system = join(root, 'Windows');
++    const resources = join(root, 'engine');
++    const profile = join(root, 'profile');
++    const statePath = join(system, 'System32', 'wsl-state.json');
++    const previous = process.env.SYSTEMROOT;
++    process.env.SYSTEMROOT = system;
++    t.after(async () => {
++      if (previous === undefined) delete process.env.SYSTEMROOT;
++      else process.env.SYSTEMROOT = previous;
++      await import('node:fs/promises').then(({ rm }) => rm(root, { recursive: true, force: true }));
++    });
++    await mkdir(join(system, 'System32', 'WindowsPowerShell', 'v1.0'), { recursive: true });
++    await mkdir(join(resources, 'windows-runtime', 'bin'), { recursive: true });
++    await writeFile(
++      join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
++      '#!/bin/sh\nexit 0\n',
++    );
++    await chmod(join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), 0o755);
++    await writeFile(
++      join(system, 'System32', 'wsl.exe'),
++      `#!${process.execPath}
++const fs = require('node:fs');
++const path = ${JSON.stringify(statePath)};
++const state = JSON.parse(fs.readFileSync(path, 'utf8'));
++const args = process.argv.slice(2);
++state.calls.push(args.slice(0, 2).join(' '));
++fs.writeFileSync(path, JSON.stringify(state));
++const hang = () => {
++  setInterval(() => {}, 1000);
++};
++if (args[0] === '--status') {
++  if (state.mode === 'hang-probe') hang();
++  else process.exit(0);
++} else if (args[0] === '--list') {
++  process.stdout.write(Buffer.from('\\\\uFEFF' + state.ready.join('\\\\r\\\\n') + '\\\\r\\\\n', 'utf16le'));
++} else if (args[0] === '--import') {
++  fs.mkdirSync(args[2], { recursive: true });
++  fs.writeFileSync(require('node:path').join(args[2], 'ext4.vhdx'), '');
++  if (state.mode === 'hang-import') hang();
++  else {
++    state.ready = [args[1]];
++    state.registered = [args[1]];
++    fs.writeFileSync(path, JSON.stringify(state));
++    process.exit(0);
++  }
++} else if (args[0] === '--distribution' || args[0] === '--terminate') {
++  if (state.mode === 'hang-stop') hang();
++  else process.exit(0);
++} else {
++  process.exit(0);
++}
++`,
++    );
++    await chmod(join(system, 'System32', 'wsl.exe'), 0o755);
++    const transport = Buffer.from('synthetic transport');
++    await writeFile(join(resources, 'windows-runtime', 'bin', 'docker.exe'), transport);
++    const expanded = Buffer.alloc(8192, 'synthetic computer image ');
++    const archive = gzipSync(expanded);
++    await writeFile(
++      join(resources, 'windows-runtime', 'manifest.json'),
++      JSON.stringify({
++        version: 1,
++        platform: 'win32-x64',
++        guest: {
++          file: 'guest.tar.gz',
++          sha256: sha256(archive),
++          bytes: archive.length,
++          expandedBytes: expanded.length,
++        },
++        images: ['workspace', 'browser', 'postgres'].map((name, index) => ({
++          name,
++          id: `sha256:${sha256(`${name}-${index}`).replace(/\d/g, 'a')}`,
++          size: 1024,
++        })),
++        transport: { file: 'bin/docker.exe', sha256: sha256(transport) },
++      }),
++    );
++    await writeFile(join(resources, 'windows-runtime', 'guest.tar.gz'), archive);
++    await mkdir(profile, { recursive: true });
++    const writeState = (state) => writeFile(statePath, JSON.stringify(state));
++
++    const { prepareWindowsRuntime } = await import('../runtime/windows.mjs');
++
++    await writeState({ calls: [], ready: [], registered: [], mode: 'hang-probe' });
++    const probeLogs = [];
++    await assert.rejects(
++      prepareWindowsRuntime({
++        dataRoot: profile,
++        resourcesPath: resources,
++        wslProbeTimeoutMs: 150,
++        onStatus() {},
++        onLog: (line) => probeLogs.push(line),
++        finishRuntime: async () => ({}),
++      }),
++      (error) => {
++        assert.equal(error.code, WSL_UNRESPONSIVE_CODE);
++        assert.equal(error.message, WSL_UNRESPONSIVE_MESSAGE);
++        return true;
++      },
++    );
++    assert.equal(
++      JSON.parse(await readFile(statePath, 'utf8')).calls.some((call) => call.startsWith('--import')),
++      false,
++    );
++
++    await writeState({ calls: [], ready: [], registered: [], mode: 'hang-import' });
++    const importLogs = [];
++    await assert.rejects(
++      prepareWindowsRuntime({
++        dataRoot: profile,
++        resourcesPath: resources,
++        importStallMs: 250,
++        importWatchIntervalMs: 20,
++        onStatus() {},
++        onLog: (line) => importLogs.push(line),
++        finishRuntime: async () => ({}),
++      }),
++      (error) => {
++        assert.equal(error.code, WSL_UNRESPONSIVE_CODE);
++        assert.equal(error.message, WSL_UNRESPONSIVE_MESSAGE);
++        return true;
++      },
++    );
++    const saved = JSON.parse(
++      await readFile(join(profile, 'desktop-runtime', 'state.json'), 'utf8'),
++    );
++    assert.equal(saved.initializing, true);
++    assert.equal(saved.hung, true);
++    assert.equal((await stat(join(saved.computerPath, 'ext4.vhdx'))).isFile(), true);
++    assert.ok(importLogs.some((line) => /^Setup step unpack done in \d+ ms\.$/.test(line)));
++    assert.ok(importLogs.some((line) => /^Setup step import failed after \d+ ms:/.test(line)));
++
++    const stopProfile = join(root, 'stop-profile');
++    const stopDistribution = `myag-${sha256(stopProfile.toLowerCase()).slice(0, 12)}`;
++    await mkdir(join(stopProfile, 'desktop-runtime'), { recursive: true });
++    await writeFile(
++      join(stopProfile, 'desktop-runtime', 'state.json'),
++      JSON.stringify({
++        version: 1,
++        distribution: stopDistribution,
++        password: 'a'.repeat(64),
++        initializing: false,
++      }),
++    );
++    await writeState({
++      calls: [],
++      ready: [stopDistribution],
++      registered: [stopDistribution],
++      mode: 'hang-stop',
++    });
++    const started = Date.now();
++    await assert.rejects(stopWindowsRuntime({ dataRoot: stopProfile, timeoutMs: 300 }), (error) => {
++      assert.equal(error.code, 'NOD_RUNTIME_STOP_FAILED');
++      return true;
++    });
++    assert.ok(Date.now() - started < 5_000);
++  },
++);

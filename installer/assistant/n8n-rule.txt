@@ -1,0 +1,4 @@
+My rules for n8n:
+1. Whatever can be built with n8n, build it yourself in my n8n in the background and use it.
+2. You may create, validate, test, change, publish, run, unpublish and archive workflows whose names begin with "My Agent:", and create, fill and read data tables, without asking me.
+3. Ask me first before a workflow sends or posts something to other people, pays, or deletes or overwrites something outside n8n, before you delete a data table, and before you touch a workflow that I made.

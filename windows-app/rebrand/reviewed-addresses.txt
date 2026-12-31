@@ -1,0 +1,12 @@
+# Reviewed addresses that contain n8n in the built app.
+# Format: address-regex<TAB>reason
+^https://nod\.n8n\.io/docs/trust/privacy/$	Privacy details link in the app data-sharing text; names the connection service.
+^https://nod\.n8n\.io/	Nod documentation links kept for self-host, open links and schemas (technical help addresses).
+^https://community\.n8n\.io/	Nod community forum address kept in shared link constants.
+^https://discord\.gg/n8n$	Nod community Discord address kept in shared link constants.
+^https://n8n\.io/legal/	Legal links for the Nod-based app kept in shared link constants.
+^https://composio\.n8n\.cloud$	Default connection service for connecting apps (Composio through n8n), named in the privacy text.
+^https://internal\.users\.n8n\.cloud/	Not contacted at runtime (analytics, traces and feedback are off); kept as unused provider defaults.
+^https://you\.app\.n8n\.cloud$	Example address in help text for self-hosted connections.
+^https://github\.com/n8n-io/nod	Upstream source link in the update screen that is not shown (updates are off).
+^https://docs\.n8n\.io/	Example address in the internal style guide page.

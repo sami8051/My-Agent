@@ -1,0 +1,613 @@
+# Why: keep My Agent running (starts with Windows, crash keeper task, one-sentence tray notice, recovery notice, Keep My Agent running switch) and check the runtime file in the installer
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 2a8c64b..0f51f39 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -105,6 +105,19 @@ import {
+   codeWindowWebPreferences,
+   htmlDataUrl,
+ } from './myagent/my-apps-guards.mjs';
++import {
++  applyKeeperPreference,
++  applyKeeperSetup,
++  acknowledgeKeeperNotice,
++  clearKeeperFiles,
++  clearStopMarker,
++  currentKeeperUserId,
++  isKeeperStart,
++  keeperDecisionForProfile,
++  normalStartKeeperBookkeeping,
++  readKeeperState,
++  writeStopMarker,
++} from './myagent/keeper.mjs';
+ 
+ trustSystemCertificates();
+ 
+@@ -325,6 +338,13 @@ function loginItemState() {
+     return 'unknown';
+   }
+ }
++function keeperUserId() {
++  try {
++    return currentKeeperUserId();
++  } catch {
++    return process.env.USERNAME || 'user';
++  }
++}
+ function sinceBootAtLaunch() {
+   return secondsSinceBootAtLaunch < 300
+     ? 'under_5m'
+@@ -406,6 +426,7 @@ let waiting;
+ let waitingTimer;
+ let trayKey;
+ let openedInBackground = false;
++let keeperNoticePending = false;
+ let resumeHidden = false;
+ let resumedFromUpdate = false;
+ let screenLocked = false;
+@@ -428,6 +449,7 @@ let preferences = {
+ const displayedNotifications = new Set();
+ let status = {
+   platform: process.platform,
++  keeperNotice: false,
+   unlockingKeys: false,
+   phase: 'idle',
+   stage: 'computer',
+@@ -2694,18 +2716,13 @@ function appClosed() {
+ }
+ 
+ async function showKeptOnNotice() {
+-  if (
+-    !preferences.notifications ||
+-    !Notification.isSupported() ||
+-    (await settings.keptOnNoticeShown())
+-  )
+-    return;
++  if (!Notification.isSupported() || (await settings.keptOnNoticeShown())) return;
+   await settings.saveKeptOnNotice();
+   const notification = new Notification({
+-    title: 'My Agent is still on',
++    title: 'My Agent',
+     icon: notificationIcon,
+-    body: `Open it or turn it off from the ${process.platform === 'darwin' ? 'menu bar' : 'tray'}.`,
+-    silent: !preferences.notificationSound,
++    body: 'My Agent keeps running in the tray.',
++    silent: true,
+   });
+   displayedNotifications.add(notification);
+   notification.on('click', () => {
+@@ -3224,17 +3241,31 @@ async function saveRendererSettings(event, value) {
+   if (loginChanged) {
+     try {
+       previousLogin = opensAtLogin();
+-      setOpenAtLogin(value.launchAtLogin);
+-      if (opensAtLogin() !== value.launchAtLogin)
++      await applyKeeperSetup({
++        enabled: value.launchAtLogin,
++        exePath: process.execPath,
++        userId: keeperUserId(),
++        userData: app.getPath('userData'),
++        login: (open) => setOpenAtLogin(open),
++        testProfile: testInstall,
++      });
++      if (!testInstall && opensAtLogin() !== value.launchAtLogin)
+         throw new Error(
+-          'Open at login could not be updated. Check My Agent in your computer’s login items, then try again.',
++          'Keep My Agent running could not be updated. Check My Agent in your computer’s login items, then try again.',
+         );
+     } catch (error) {
+       if (value.onboardingPreferenceStep !== 'complete' || value.launchAtLogin !== true)
+         throw error;
+       if (typeof previousLogin === 'boolean') {
+         try {
+-          setOpenAtLogin(previousLogin);
++          await applyKeeperSetup({
++            enabled: previousLogin,
++            exePath: process.execPath,
++            userId: keeperUserId(),
++            userData: app.getPath('userData'),
++            login: (open) => setOpenAtLogin(open),
++            testProfile: testInstall,
++          });
+         } catch {}
+       }
+       value = { ...value };
+@@ -3248,7 +3279,14 @@ async function saveRendererSettings(event, value) {
+   } catch (error) {
+     if (loginChanged) {
+       try {
+-        setOpenAtLogin(previousLogin);
++        await applyKeeperSetup({
++          enabled: previousLogin === true,
++          exePath: process.execPath,
++          userId: keeperUserId(),
++          userData: app.getPath('userData'),
++          login: (open) => setOpenAtLogin(open),
++          testProfile: testInstall,
++        });
+       } catch {}
+     }
+     throw error;
+@@ -3281,11 +3319,9 @@ async function reconcileLocalSetup(required = false) {
+   const saved = await settings.get();
+   if (quitting || engine !== activeEngine || remoteConnection)
+     throw new Error(engineFailure || 'Local setup stopped before it could be checked.');
+-  const preferencesComplete = saved.onboardingPreferenceStep === 'complete' || saved.launchAtLogin;
++  const preferencesComplete = saved.onboardingPreferenceStep === 'complete';
+   if (required && (!completed || !preferencesComplete))
+     throw new Error('Finish onboarding before continuing.');
+-  if (completed && saved.launchAtLogin && saved.onboardingPreferenceStep !== 'complete')
+-    await settings.save({ onboardingPreferenceStep: 'complete' });
+   if (quitting || engine !== activeEngine || remoteConnection)
+     throw new Error(engineFailure || 'Local setup stopped before it could be checked.');
+   onboardingCompleted = completed && preferencesComplete;
+@@ -3877,6 +3913,9 @@ async function installUpdate({ relaunch = true } = {}) {
+       relaunch,
+     });
+     await updateEvent('installer-launched', { version });
++    try {
++      writeStopMarker(app.getPath('userData'), 'update', Date.now());
++    } catch {}
+     installingUpdate = true;
+     app.exit();
+     return;
+@@ -3931,6 +3970,13 @@ async function quitApp() {
+ 
+ async function quit(complete, failure = 'My Agent could not finish shutting down.', update = false) {
+   quitting = true;
++  try {
++    writeStopMarker(app.getPath('userData'), update ? 'update' : 'quit', Date.now());
++  } catch (error) {
++    void writeDiagnostic(`The keeper stop marker could not be written. ${error.message}`).catch(
++      () => {},
++    );
++  }
+   const deadline = Date.now() + 15_000;
+   for (const window of BrowserWindow.getAllWindows()) {
+     try {
+@@ -4488,10 +4534,62 @@ async function importRuntime(parent = setupWindow) {
+   return status;
+ }
+ 
+-if (!app.requestSingleInstanceLock()) app.exit();
+-else if (process.argv.includes('--quit')) app.exit();
+-else if (await openedDuringUpdateRestart()) app.exit();
++const keeperMaintenance = process.argv.includes('--register-keeper')
++  ? 'register'
++  : process.argv.includes('--unregister-keeper')
++    ? 'unregister'
++    : null;
++if (keeperMaintenance) {
++  await app.whenReady();
++  const userData = app.getPath('userData');
++  const register = keeperMaintenance === 'register';
++  const savedSettings = register
++    ? await settings.get().catch(() => ({ launchAtLogin: true }))
++    : { launchAtLogin: false };
++  try {
++    await applyKeeperSetup({
++      enabled: register && savedSettings.launchAtLogin !== false,
++      exePath: process.execPath,
++      userId: keeperUserId(),
++      userData,
++      login: (open) => setOpenAtLogin(open),
++      testProfile: testInstall,
++    });
++  } catch (error) {
++    void writeDiagnostic(`Automatic start could not be set up. ${error.message}`).catch(() => {});
++  }
++  if (!register) clearKeeperFiles(userData);
++  app.exit();
++} else if (!app.requestSingleInstanceLock()) app.exit();
++else if (
++  isKeeperStart(process.argv) &&
++  keeperDecisionForProfile({ userData: app.getPath('userData'), now: Date.now() }).action !==
++    'launch'
++) {
++  app.exit();
++} else if (process.argv.includes('--quit')) {
++  try {
++    writeStopMarker(app.getPath('userData'), 'quit', Date.now());
++  } catch {}
++  app.exit();
++} else if (await openedDuringUpdateRestart()) app.exit();
+ else {
++  const keeperStarted = isKeeperStart(process.argv);
++  if (keeperStarted) {
++    try {
++      keeperNoticePending = readKeeperState(app.getPath('userData')).notice === true;
++    } catch {}
++  } else {
++    try {
++      const keeperState = normalStartKeeperBookkeeping({ userData: app.getPath('userData') });
++      keeperNoticePending = keeperState?.notice === true;
++    } catch (error) {
++      void writeDiagnostic(`The keeper start state could not be cleared. ${error.message}`).catch(
++        () => {},
++      );
++    }
++  }
++  status.keeperNotice = keeperNoticePending;
+   ensureChromeBridge();
+   if (macInstallerBusy) void waitForMacInstaller();
+   if (testInstall) process.on('SIGTERM', () => app.quit());
+@@ -4501,11 +4599,15 @@ else {
+       installUpdateOnQuit = false;
+       return void app.quit();
+     }
++    if (argv.includes('--keeper')) return;
+     if (argv.includes('--add-phone')) {
+       openAppPage('/phones');
+       return;
+     }
+     if (launchedInBackground(argv)) return;
++    try {
++      clearStopMarker(app.getPath('userData'));
++    } catch {}
+     const path = argv.map((value) => appOpenPath(value, appPages)).find(Boolean);
+     if (path) pendingAppPath = path;
+     showEngine();
+@@ -5047,6 +5149,18 @@ else {
+         if (!isSetup(event)) throw new Error('This action is unavailable.');
+         shell.showItemInFolder(join(profileRoot, 'logs', 'startup.log'));
+       });
++      ipcMain.handle('myagent:keeper:log', async (event) => {
++        if (!isSetup(event) && !isEngine(event)) throw new Error('This action is unavailable.');
++        try {
++          acknowledgeKeeperNotice(app.getPath('userData'));
++        } catch {}
++        keeperNoticePending = false;
++        update({ keeperNotice: false });
++        await writeDiagnostic('Open the log was selected in the recovery notice.').catch(() => {});
++        const logPath = join(profileRoot, 'logs', 'startup.log');
++        const failure = await shell.openPath(logPath).catch(() => 'error');
++        if (failure) shell.showItemInFolder(logPath);
++      });
+       ipcMain.handle('nod:preferences:theme', async (event, theme) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         if (quitting) throw new Error('My Agent is closing.');
+@@ -5286,6 +5400,18 @@ else {
+         if (!saved.serverUrl && !welcomePassed && saved.welcome) localSetupObservation = {};
+         update({ remote: Boolean(saved.serverUrl) });
+         applyPreferences(saved);
++        if (!testInstall) {
++          void applyKeeperPreference({
++            enabled: saved.launchAtLogin === true,
++            exePath: process.execPath,
++            userId: keeperUserId(),
++            login: (open) => setOpenAtLogin(open),
++          }).catch((error) =>
++            void writeDiagnostic(`Automatic start could not be updated. ${error.message}`).catch(
++              () => {},
++            ),
++          );
++        }
+         guidedStartup = !saved.serverUrl && saved.onboardingPreferenceStep !== 'complete';
+         openedInBackground =
+           (resumeHidden || openedAtLogin()) &&
+diff --git a/desktop/main/settings.mjs b/desktop/main/settings.mjs
+index cfde85d..0814846 100644
+--- a/desktop/main/settings.mjs
++++ b/desktop/main/settings.mjs
+@@ -175,7 +175,7 @@ export function createSettingsStore(path, encryption, platform = process.platfor
+     current = value ?? {
+       version: 2,
+       theme: 'system',
+-      launchAtLogin: false,
++      launchAtLogin: true,
+       notifications: false,
+       onboardingPreferenceStep: 'launchAtLogin',
+       secrets: {},
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 3e3eeb9..30d4a75 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -161,6 +161,7 @@ contextBridge.exposeInMainWorld('nodDesktop', {
+     return () => ipcRenderer.removeListener('nod:updates:status', receive);
+   },
+   openSettings: (section = 'general') => invoke('nod:settings:open', section),
++  openKeeperLog: () => invoke('myagent:keeper:log'),
+   onNavigate: (listener) => {
+     if (typeof listener !== 'function') throw new TypeError('A navigation listener is required.');
+     navigationListeners.add(listener);
+diff --git a/desktop/preload/index.cjs b/desktop/preload/index.cjs
+index 6e69664..25673ac 100644
+--- a/desktop/preload/index.cjs
++++ b/desktop/preload/index.cjs
+@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('nodDesktop', {
+   chooseComputerDirectory: () => invoke('nod:runtime:choose-folder'),
+   resetComputer: () => invoke('nod:runtime:reset-computer'),
+   showStartupLog: () => invoke('nod:startup-log:show'),
++  openKeeperLog: () => invoke('myagent:keeper:log'),
+   quit: () => invoke('nod:quit'),
+   openStartupFeedback: () => invoke('nod:startup-feedback:open'),
+   closeStartupFeedback: () => invoke('nod:startup-feedback:close'),
+diff --git a/desktop/scripts/build-windows.mjs b/desktop/scripts/build-windows.mjs
+index c85eae0..e233821 100644
+--- a/desktop/scripts/build-windows.mjs
++++ b/desktop/scripts/build-windows.mjs
+@@ -191,12 +191,16 @@ const nsis =
+   join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'NSIS/makensis.exe');
+ console.log('Building the Windows installer.');
+ const runtimeArchive = join(output, 'My-Agent-Runtime-win32-x64.tar.gz');
++const runtimeHash = await assetHash(runtimeArchive);
++const runtimeBytes = (await stat(runtimeArchive)).size;
+ const nsisDefinitions = (paths, flag = '/', embedRuntime = false) => [
+   `${flag}DAPP_DIR=${paths.application}`,
+   `${flag}DOUTPUT=${paths.installer}`,
+   `${flag}DVERSION=${configuration.version}`,
+   `${flag}DICON=${paths.icon}`,
+   `${flag}DPOSTGRES_FILES=${paths.postgresFiles}`,
++  `${flag}DRUNTIME_SHA256=${runtimeHash}`,
++  `${flag}DRUNTIME_BYTES=${runtimeBytes}`,
+   ...(embedRuntime ? [`${flag}DRUNTIME_ARCHIVE=${paths.runtimeArchive}`] : []),
+   ...(signed
+     ? [`${flag}DNODE=${process.execPath}`, `${flag}DSIGNER=${join(root, 'desktop/scripts/windows-signing.mjs')}`]
+diff --git a/desktop/scripts/windows-installer.nsi b/desktop/scripts/windows-installer.nsi
+index 4251eb7..d2e274b 100644
+--- a/desktop/scripts/windows-installer.nsi
++++ b/desktop/scripts/windows-installer.nsi
+@@ -18,7 +18,7 @@ SetCompressor /SOLID zlib
+ !ifdef SIGNER
+   !uninstfinalize '"${NODE}" "${SIGNER}" "%1"' = 0
+ !endif
+-ShowInstDetails hide
++ShowInstDetails show
+ AutoCloseWindow true
+ !define MUI_ICON "${ICON}"
+ !define MUI_UNICON "${ICON}"
+@@ -30,13 +30,31 @@ AutoCloseWindow true
+ !insertmacro MUI_UNPAGE_INSTFILES
+ !insertmacro MUI_LANGUAGE "English"
+ 
++!ifndef RUNTIME_ARCHIVE
++  !ifndef RUNTIME_SHA256
++    !error "RUNTIME_SHA256 is missing for the two-file installer."
++  !endif
++  !ifndef RUNTIME_BYTES
++    !error "RUNTIME_BYTES is missing for the two-file installer."
++  !endif
++!endif
++
+ Function .onInit
+   !ifndef RUNTIME_ARCHIVE
++    DetailPrint "Checking My-Agent-Runtime-win32-x64.tar.gz..."
+     IfFileExists "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" runtime_present
+     MessageBox MB_ICONSTOP "My Agent Setup needs My-Agent-Runtime-win32-x64.tar.gz in the same folder as this installer. Put both files in one folder, then run My-Agent-Setup.exe again." /SD IDOK
+     SetErrorLevel 1
+     Abort
+     runtime_present:
++    System::Call 'Kernel32::SetEnvironmentVariable(t "MYAGENT_RUNTIME_FILE", t "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz")i'
++    nsExec::Exec `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$file=$$env:MYAGENT_RUNTIME_FILE; if (-not (Test-Path -LiteralPath $$file -PathType Leaf)) { exit 1 }; $$item=Get-Item -LiteralPath $$file; if ($$item.Length -ne ${RUNTIME_BYTES}) { exit 2 }; $$hash=(Get-FileHash -LiteralPath $$file -Algorithm SHA256).Hash; if ($$hash.ToLowerInvariant() -ne '${RUNTIME_SHA256}') { exit 3 }; exit 0"`
++    Pop $0
++    StrCmp $0 "0" runtime_ok
++    MessageBox MB_ICONSTOP "My-Agent-Runtime-win32-x64.tar.gz is damaged or incomplete. Download it again and keep both files in one folder, then run My-Agent-Setup.exe again." /SD IDOK
++    SetErrorLevel 1
++    Abort
++    runtime_ok:
+   !endif
+   ${IfNot} ${IsNativeAMD64}
+     MessageBox MB_ICONSTOP "Sorry, My Agent requires Windows 11 on an Intel or AMD x64 computer. Windows on Arm is not supported." /SD IDOK
+@@ -157,6 +175,7 @@ FunctionEnd
+ !insertmacro CLOSE_NOD "un."
+ 
+ Section "My Agent"
++  DetailPrint "Installing My Agent..."
+   Call CheckInstallDirectory
+   Call CloseNod
+   SetShellVarContext current
+@@ -207,6 +226,7 @@ Section "My Agent"
+       SetErrorLevel 1
+       Abort
+   !else
++    DetailPrint "Copying My-Agent-Runtime-win32-x64.tar.gz..."
+     ClearErrors
+     CopyFiles /SILENT "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
+     IfErrors 0 runtime_copied
+@@ -224,11 +244,26 @@ Section "My Agent"
+   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "UninstallString" '"$INSTDIR\My Agent Uninstall.exe"'
+   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "NoModify" 1
+   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "NoRepair" 1
++  DetailPrint "Setting up automatic start and recovery..."
++  nsExec::ExecToLog '"$INSTDIR\My Agent.exe" --register-keeper'
++  Pop $0
++  Delete "$APPDATA\MyAgent\keeper-off.json"
+   Call InstallWsl
+ SectionEnd
+ 
+ Section "Uninstall"
+   Call un.CloseNod
++  DetailPrint "Removing automatic start and recovery..."
++  IfFileExists "$INSTDIR\My Agent.exe" 0 keeper_removed
++    nsExec::ExecToLog '"$INSTDIR\My Agent.exe" --unregister-keeper'
++    Pop $0
++  keeper_removed:
++  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "My Agent keeper" /F'
++  Pop $0
++  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "MyAgent"
++  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "MyAgent"
++  Delete "$APPDATA\MyAgent\keeper-off.json"
++  Delete "$APPDATA\MyAgent\keeper-state.json"
+   SetShellVarContext current
+   Delete "$DESKTOP\My Agent.lnk"
+   Delete "$SMPROGRAMS\My Agent.lnk"
+diff --git a/desktop/ui/setup.tsx b/desktop/ui/setup.tsx
+index 854d479..18763d4 100644
+--- a/desktop/ui/setup.tsx
++++ b/desktop/ui/setup.tsx
+@@ -410,6 +410,21 @@ function Startup({ state, launcher }: { state: StartupState; launcher: Launcher
+ 
+   return (
+     <Progress {...content} onConnect={() => void desktop?.openConnectionSettings()}>
++      {status.keeperNotice && desktop && (
++        <div className="recovery-actions" role="status">
++          <span>
++            My Agent closed several times in a few minutes, so it was not started again for an
++            hour.
++          </span>
++          <button
++            type="button"
++            disabled={working}
++            onClick={() => void desktop.openKeeperLog?.().catch(() => {})}
++          >
++            Open the log
++          </button>
++        </div>
++      )}
+       {failure && desktop && (
+         <div className="recovery-actions">
+           <button type="button" disabled={working} onClick={() => void retry()}>
+diff --git a/desktop/ui/startup.ts b/desktop/ui/startup.ts
+index 285028a..5517470 100644
+--- a/desktop/ui/startup.ts
++++ b/desktop/ui/startup.ts
+@@ -19,6 +19,7 @@ type RuntimeStatus = {
+ 
+ export type Status = RuntimeStatus & {
+   remote?: boolean;
++  keeperNotice?: boolean;
+   engineReady?: boolean;
+   windowError?: string;
+   unlockingKeys?: boolean;
+@@ -50,6 +51,7 @@ type Desktop = StartupFeedbackDesktop & {
+   chooseComputerDirectory(): Promise<Status>;
+   resetComputer(): Promise<Status>;
+   showStartupLog(): Promise<void>;
++  openKeeperLog?(): Promise<void>;
+   quit(): Promise<void>;
+   importRuntime(): Promise<Status | undefined>;
+   onStatus(listener: (status: Status) => void): (() => void) | undefined;
+diff --git a/src/web/app.tsx b/src/web/app.tsx
+index 4a19a4b..325154e 100644
+--- a/src/web/app.tsx
++++ b/src/web/app.tsx
+@@ -19,6 +19,7 @@ import { ChromeActivityBanner } from './components/chrome-activity-banner';
+ import { ComputerNotice } from './components/computer-notice';
+ import { DesktopUpdateToast } from './components/desktop-update-toast';
+ import { SleepNotice } from './components/sleep-notice';
++import { KeeperNotice } from './components/keeper-notice';
+ import { FeedbackDialog } from './components/feedback-dialog';
+ import type { WorkspaceProps } from './workspace';
+ import { createFeedbackCapture } from './lib/feedback-capture';
+@@ -638,6 +639,7 @@ export function App({ sessionState }: { sessionState: ReturnType<typeof useSessi
+           {desktopRuntimeAvailable() && <ComputerNotice />}
+           {desktopRuntimeAvailable() && <ChromeActivityBanner />}
+           {desktopRuntimeAvailable() && <SleepNotice />}
++          {desktopRuntimeAvailable() && <KeeperNotice />}
+         </div>
+       )}
+     </>
+diff --git a/src/web/components/keeper-notice.tsx b/src/web/components/keeper-notice.tsx
+new file mode 100644
+index 0000000..fd97b69
+--- /dev/null
++++ b/src/web/components/keeper-notice.tsx
+@@ -0,0 +1,54 @@
++import { useEffect, useState } from 'react';
++import {
++  desktopStatus,
++  openKeeperLog,
++  subscribeDesktopStatus,
++  type DesktopStatus,
++} from '../lib/desktop';
++import { Button } from '../ui/controls';
++
++const sentence =
++  'My Agent closed several times in a few minutes, so it was not started again for an hour.';
++
++export function KeeperNotice() {
++  const [shown, setShown] = useState(false);
++  useEffect(() => {
++    let active = true;
++    let received = false;
++    const apply = (status: DesktopStatus | undefined) => {
++      if (!active) return;
++      received = true;
++      setShown(status?.keeperNotice === true);
++    };
++    const stop = subscribeDesktopStatus(apply);
++    void desktopStatus()
++      ?.then((status) => {
++        if (!received) apply(status);
++      })
++      .catch(() => {});
++    return () => {
++      active = false;
++      stop?.();
++    };
++  }, []);
++  if (!shown) return null;
++  return (
++    <aside className="desktop-update-toast" role="status" aria-label="My Agent recovery">
++      <div className="desktop-update-toast-content">
++        <p>{sentence}</p>
++        <div className="desktop-update-toast-actions">
++          <Button
++            type="button"
++            size="sm"
++            onClick={() => {
++              setShown(false);
++              void openKeeperLog().catch(() => {});
++            }}
++          >
++            Open the log
++          </Button>
++        </div>
++      </div>
++    </aside>
++  );
++}
+diff --git a/src/web/components/settings-preferences.tsx b/src/web/components/settings-preferences.tsx
+index 7369719..ec915f5 100644
+--- a/src/web/components/settings-preferences.tsx
++++ b/src/web/components/settings-preferences.tsx
+@@ -351,13 +351,13 @@ export function GeneralPreferences({
+         <section className="account-region" aria-labelledby={`${id}-desktop`}>
+           <h3 id={`${id}-desktop`}>Desktop app</h3>
+           <SettingRow
+-            label="Open at login"
+-            description="Starts My Agent in the background when you sign in."
++            label="Keep My Agent running"
++            description="Starts My Agent when you sign in and brings it back if it stops."
+           >
+             <Switch
+               checked={native.settings.launchAtLogin}
+               disabled={native.busy}
+-              aria-label="Open at login"
++              aria-label="Keep My Agent running"
+               onCheckedChange={(launchAtLogin) =>
+                 void native.save({ launchAtLogin }).catch(() => {})
+               }
+diff --git a/src/web/lib/desktop.ts b/src/web/lib/desktop.ts
+index 92f4f2d..c5b79ac 100644
+--- a/src/web/lib/desktop.ts
++++ b/src/web/lib/desktop.ts
+@@ -34,6 +34,7 @@ type ClientPlatform =
+ 
+ export type DesktopStatus = {
+   phase?: string;
++  keeperNotice?: boolean;
+   stage?: StartupStage;
+   message?: string;
+   error?: string;
+@@ -136,6 +137,7 @@ type DesktopWindow = Window & {
+     onOpenSettings(listener: (section: DesktopSettingsSection) => void): () => void;
+     onNavigate?(listener: (path: string) => void): () => void;
+     openExternal(url: string): Promise<void>;
++    openKeeperLog?(): Promise<void>;
+     getPreferences(): Promise<DesktopPreferences>;
+     takeAppOpening?(
+       consented: boolean,
+@@ -291,6 +293,12 @@ export function setDesktopTheme(theme: DesktopPreferences['theme']) {
+   return (window as DesktopWindow).nodDesktop?.setTheme(theme);
+ }
+ 
++export function openKeeperLog() {
++  const open = (window as DesktopWindow).nodDesktop?.openKeeperLog;
++  if (!open) return Promise.reject(new Error('The My Agent log is unavailable.'));
++  return open();
++}
++
+ export function subscribeDesktopPreferences(listener: (preferences: DesktopPreferences) => void) {
+   return (window as DesktopWindow).nodDesktop?.onPreferences(listener) ?? (() => {});
+ }

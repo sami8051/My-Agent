@@ -1,0 +1,54 @@
+# Why: pass -D defines to POSIX makensis in the Debian container and name the build containers
+diff --git a/desktop/scripts/build-windows.mjs b/desktop/scripts/build-windows.mjs
+index 375e06d..76d88d7 100644
+--- a/desktop/scripts/build-windows.mjs
++++ b/desktop/scripts/build-windows.mjs
+@@ -89,6 +89,8 @@ if (goImage)
+     [
+       'run',
+       '--rm',
++      '--name',
++      'myagent-build-go',
+       '-v',
+       `${root}:/work`,
+       '-w',
+@@ -179,14 +181,14 @@ const nsis =
+   process.env.NOD_NSIS ||
+   join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'NSIS/makensis.exe');
+ console.log('Building the Windows installer.');
+-const nsisDefinitions = (paths) => [
+-  `/DAPP_DIR=${paths.application}`,
+-  `/DOUTPUT=${paths.installer}`,
+-  `/DVERSION=${configuration.version}`,
+-  `/DICON=${paths.icon}`,
+-  `/DPOSTGRES_FILES=${paths.postgresFiles}`,
++const nsisDefinitions = (paths, flag = '/') => [
++  `${flag}DAPP_DIR=${paths.application}`,
++  `${flag}DOUTPUT=${paths.installer}`,
++  `${flag}DVERSION=${configuration.version}`,
++  `${flag}DICON=${paths.icon}`,
++  `${flag}DPOSTGRES_FILES=${paths.postgresFiles}`,
+   ...(signed
+-    ? [`/DNODE=${process.execPath}`, `/DSIGNER=${join(root, 'desktop/scripts/windows-signing.mjs')}`]
++    ? [`${flag}DNODE=${process.execPath}`, `${flag}DSIGNER=${join(root, 'desktop/scripts/windows-signing.mjs')}`]
+     : []),
+ ];
+ if (nsisImage)
+@@ -195,6 +197,8 @@ if (nsisImage)
+     [
+       'run',
+       '--rm',
++      '--name',
++      'myagent-build-nsis-run',
+       '-v',
+       `${root}:/work`,
+       '-w',
+@@ -206,7 +210,7 @@ if (nsisImage)
+         installer: '/work/dist/windows/My-Agent-Setup.exe',
+         icon: '/work/desktop/assets/nod.ico',
+         postgresFiles: '/work/dist/windows-staging/postgres-files.nsh',
+-      }),
++      }, '-'),
+       '/work/desktop/scripts/windows-installer.nsi',
+     ],
+     { timeout: 1_200_000 },

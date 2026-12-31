@@ -1,0 +1,91 @@
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 69005a0..d758cf6 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -28,6 +28,8 @@ export type PhoneTailscale = {
+ export type PhoneAccessSnapshot = {
+   started: boolean;
+   enabled: boolean;
++  olderSetup: boolean;
++  appsPort?: number;
+   phones: PhoneSummary[];
+   notices: PhoneNotice[];
+   pending: { id: string; name: string; expiresAt: string } | null;
+diff --git a/src/web/pages/phones.tsx b/src/web/pages/phones.tsx
+index 2f599a9..fe4f864 100644
+--- a/src/web/pages/phones.tsx
++++ b/src/web/pages/phones.tsx
+@@ -15,6 +15,14 @@ function errorText(cause: unknown, fallback: string) {
+ }
+ 
+ function stateView(snapshot: PhoneAccessSnapshot) {
++  if (snapshot.olderSetup) {
++    return {
++      tone: 'info' as const,
++      title: 'Phone access has not moved yet',
++      body: 'Your older My Agent on this computer still serves your phone. Phone access moves here together with your data.',
++      action: null,
++    };
++  }
+   const port = snapshot.portProblem;
+   if (port) {
+     return {
+@@ -477,6 +485,7 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+   const loaded = snapshot !== undefined;
+   const view = snapshot ? stateView(snapshot) : null;
+   const ready = Boolean(snapshot && view?.tone === 'ready');
++  const olderSetup = Boolean(snapshot?.olderSetup);
+   const phones = snapshot?.phones ?? [];
+   const notices = snapshot?.notices ?? [];
+ 
+@@ -488,18 +497,28 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+             <h1>Phones</h1>
+             <p>Use My Agent from your phone. Your chats stay on this PC.</p>
+           </div>
+-          {ready && (
++          {(ready || olderSetup) && (
+             <div className="secondary-heading-actions">
+-              <Button type="button" onClick={() => setAddOpen(true)}>
++              <Button
++                type="button"
++                onClick={() => setAddOpen(true)}
++                disabled={olderSetup}
++                aria-describedby={olderSetup ? 'ma-state-body' : undefined}
++              >
+                 Add phone
+               </Button>
+             </div>
+           )}
+         </header>
+       )}
+-      {embedded && ready && (
++      {embedded && (ready || olderSetup) && (
+         <div className="ma-phones-embedded-actions">
+-          <Button type="button" onClick={() => setAddOpen(true)}>
++          <Button
++            type="button"
++            onClick={() => setAddOpen(true)}
++            disabled={olderSetup}
++            aria-describedby={olderSetup ? 'ma-state-body' : undefined}
++          >
+             Add phone
+           </Button>
+         </div>
+@@ -524,7 +543,7 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+         <section className={`ma-state ma-state-${view.tone}`} aria-labelledby="ma-state-title">
+           <div>
+             <h2 id="ma-state-title">{view.title}</h2>
+-            <p>{view.body}</p>
++            <p id="ma-state-body">{view.body}</p>
+           </div>
+           {view.action && (
+             <Button
+@@ -645,7 +664,7 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+         </section>
+       )}
+ 
+-      {snapshot && !ready && phones.length === 0 && view && (
++      {snapshot && !ready && !olderSetup && phones.length === 0 && view && (
+         <p className="ma-hint ma-bottom-hint">
+           Phone access starts when Tailscale is ready on this PC.
+         </p>

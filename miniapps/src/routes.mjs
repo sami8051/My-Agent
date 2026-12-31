@@ -1,0 +1,793 @@
+// HTTP routes: health, phone API under /api, and MCP under /mcp.
+
+import { createHash, timingSafeEqual, randomBytes } from 'node:crypto';
+import {
+  AppError, isPlainObject, isUuid, checkCollection, checkFields, rejectUnknown,
+  checkAppears, checkLayoutShape, checkReminder, checkClientId, checkChangeAt,
+  checkDailyAt, checkDate, checkSnooze, BUILT_IN_ENTRIES,
+} from './checks.mjs';
+import { createMcp, appLink } from './mcp.mjs';
+import { formatBytes } from './media-common.mjs';
+import { MAX_PICTURE_BYTES, checkPictureForUpload } from './pictures.mjs';
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_WAITERS = 20;
+
+const CONNECT_PAGES = {
+  connected: { ok: true, sentence: 'OpenRouter is connected.' },
+  denied: { ok: false, sentence: 'The OpenRouter connection was cancelled.' },
+  state: { ok: false, sentence: 'This connection link is not valid or has expired. Start again from the app.' },
+  exchange: { ok: false, sentence: 'OpenRouter could not be connected. Start again from the app.' },
+};
+
+/**
+ * Sent before every app page, so that no app is wider than the screen, also with large system text.
+ * Zero specificity: each rule of the app itself wins. The stored page stays as the assistant wrote it.
+ */
+export const FIT_STYLE = '<style>:where(body,main,section,article,aside,header,footer,nav,form,fieldset,div,ul,ol,li,dl,label,p,h1,h2,h3,h4,table,input,textarea,select,details){min-width:0}:where(input,textarea,select,img,video,canvas,svg,table,pre){max-width:100%}:where(body){overflow-wrap:break-word}</style>';
+
+const SMALL_PAGE_CSS = `:root { color-scheme: light dark; --bg: #f5f5f4; --card: #ffffff; --ink: #1c1917; --accent: #0f766e; --accent-ink: #ffffff; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0c0a09; --card: #1c1917; --ink: #f5f5f4; --accent: #2dd4bf; --accent-ink: #042f2e; } }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+section { width: 100%; max-width: 420px; background: var(--card); border-radius: 16px; padding: 28px 24px; text-align: center; }
+p { margin: 0 0 20px; font-size: 18px; line-height: 1.4; }
+a.button { display: inline-block; padding: 14px 22px; border-radius: 12px; background: var(--accent); color: var(--accent-ink); font-size: 17px; font-weight: 600; text-decoration: none; }`;
+
+/**
+ * Send one self-contained HTML page with the shared headers and strict CSP.
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} status
+ * @param {string} html
+ * @param {string} nonce
+ */
+function sendHtmlPage(res, status, html, nonce) {
+  if (res.writableEnded) return;
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+    'x-content-type-options': 'nosniff',
+    'content-length': Buffer.byteLength(html),
+  });
+  res.end(html);
+}
+
+/**
+ * Self-contained HTML page for the one-tap connection answer. No input text goes into it.
+ * @param {{ ok: boolean, sentence: string }} page
+ */
+function connectPageHtml(page) {
+  const nonce = randomBytes(16).toString('base64');
+  const target = page.ok ? 'myagent:///media-settings?openrouter=connected' : 'myagent:///media-settings?openrouter=failed';
+  const script = page.ok
+    ? `<script nonce="${nonce}">window.setTimeout(function () { window.location.href = "${target}"; }, 60);</script>`
+    : '';
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${page.ok ? 'OpenRouter connected' : 'OpenRouter not connected'}</title>
+<style nonce="${nonce}">
+${SMALL_PAGE_CSS}
+</style>
+</head>
+<body>
+<main>
+<section>
+<p>${page.sentence}</p>
+<a class="button" href="${target}">Back to My Agent</a>
+</section>
+</main>
+${script}
+</body>
+</html>`;
+  return { html, nonce };
+}
+
+/**
+ * Self-contained page for an app link. It only carries the app id and opens the app in My Agent.
+ * @param {string} id
+ */
+function openAppPageHtml(id) {
+  const nonce = randomBytes(16).toString('base64');
+  const target = `myagent:///my-app/${id}`;
+  const script = `<script nonce="${nonce}">window.setTimeout(function () { window.location.href = "${target}"; }, 60);</script>`;
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open in My Agent</title>
+<style nonce="${nonce}">
+${SMALL_PAGE_CSS}
+</style>
+</head>
+<body>
+<main>
+<section>
+<p>Open this app in My Agent.</p>
+<a class="button" href="${target}">Open in My Agent</a>
+</section>
+</main>
+${script}
+</body>
+</html>`;
+  return { html, nonce };
+}
+
+/**
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} status
+ * @param {{ ok: boolean, reason: string }} result
+ */
+function sendConnectPage(res, status, result) {
+  if (res.writableEnded) return;
+  const page = result.ok ? CONNECT_PAGES.connected : (CONNECT_PAGES[result.reason] ?? CONNECT_PAGES.exchange);
+  const { html, nonce } = connectPageHtml(page);
+  sendHtmlPage(res, status, html, nonce);
+}
+
+/**
+ * @param {import('node:http').ServerResponse} res
+ * @param {string} id
+ */
+function sendOpenAppPage(res, id) {
+  const { html, nonce } = openAppPageHtml(id);
+  sendHtmlPage(res, 200, html, nonce);
+}
+
+/**
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string | null}
+ */
+function bearerToken(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = /^Bearer[ ]+(.+)$/i.exec(header);
+  return match ? match[1] : null;
+}
+
+/**
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} status
+ * @param {unknown} body
+ * @param {boolean} [close]
+ */
+function sendJson(res, status, body, close = false) {
+  if (res.writableEnded) return;
+  const text = JSON.stringify(body);
+  /** @type {Record<string, string | number>} */
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(text),
+  };
+  if (close) headers.connection = 'close';
+  res.writeHead(status, headers);
+  res.end(text);
+}
+
+/**
+ * @param {string} method
+ * @param {string[]} allowed
+ */
+function requireMethod(method, allowed) {
+  if (!allowed.includes(method)) throw new AppError(405, 'This method is not allowed here.');
+}
+
+/**
+ * Read the body bytes up to a limit. Above the limit stop at once and reject with 413.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} limit
+ * @param {string} message
+ * @returns {Promise<Buffer>}
+ */
+function readBytes(req, limit, message) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const onData = (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > limit) {
+        done = true;
+        cleanup();
+        req.pause();
+        reject(new AppError(413, message));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(new AppError(400, 'The body could not be read.'));
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
+}
+
+/**
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} limit
+ * @param {string} message
+ * @returns {Promise<string>}
+ */
+async function readBody(req, limit, message) {
+  return (await readBytes(req, limit, message)).toString('utf8');
+}
+
+/**
+ * @param {import('node:http').IncomingMessage} req
+ * @param {string[]} allowed
+ * @returns {Promise<Record<string, any>>}
+ */
+async function readJson(req, allowed) {
+  const raw = await readBody(req, MAX_BODY_BYTES, 'The body must be at most 2 MB.');
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new AppError(400, 'Body must be valid JSON.');
+  }
+  if (!isPlainObject(body)) throw new AppError(400, 'Body must be a JSON object.');
+  rejectUnknown(body, allowed);
+  return body;
+}
+
+/**
+ * Read a JSON body, or {} when the body is empty.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {string[]} allowed
+ */
+async function readJsonOptional(req, allowed) {
+  const raw = await readBody(req, MAX_BODY_BYTES, 'The body must be at most 2 MB.');
+  if (raw.trim() === '') return {};
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new AppError(400, 'Body must be valid JSON.');
+  }
+  if (!isPlainObject(body)) throw new AppError(400, 'Body must be a JSON object.');
+  rejectUnknown(body, allowed);
+  return body;
+}
+
+/**
+ * @param {{ store: import('./store.mjs').Store, settings: { phoneKeySha256: string, mcpKey: string, changesWaitMs: number }, signal?: AbortSignal, media: import('./media.mjs').MediaService }} deps
+ */
+export function createRoutes({ store, settings, signal, media }) {
+  const phoneHash = Buffer.from(settings.phoneKeySha256, 'hex');
+  const mcpHash = createHash('sha256').update(settings.mcpKey, 'utf8').digest();
+  const mcp = createMcp({ store, signal, media });
+  const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
+  /** @param {any} app */
+  const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
+  /** @type {{ since: number, res: import('node:http').ServerResponse, timer: NodeJS.Timeout | null, done: boolean }[]} */
+  const waiters = [];
+
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {'phone' | 'mcp'} kind
+   */
+  function authenticate(req, kind) {
+    const token = bearerToken(req);
+    if (token === null) throw new AppError(401, 'Missing access key.');
+    const hash = createHash('sha256').update(token, 'utf8').digest();
+    const isPhone = timingSafeEqual(hash, phoneHash);
+    const isMcp = timingSafeEqual(hash, mcpHash);
+    if (kind === 'phone') {
+      if (isPhone) return;
+      if (isMcp) throw new AppError(403, 'This key is not for the phone API.');
+      throw new AppError(401, 'Wrong access key.');
+    }
+    if (isMcp) return;
+    if (isPhone) throw new AppError(403, 'This key is not for the assistant API.');
+    throw new AppError(401, 'Wrong access key.');
+  }
+
+  /**
+   * @param {{ since: number, res: import('node:http').ServerResponse, timer: NodeJS.Timeout | null, done: boolean }} waiter
+   * @param {number} revision
+   */
+  function finishWaiter(waiter, revision) {
+    if (waiter.done) return;
+    waiter.done = true;
+    if (waiter.timer !== null) clearTimeout(waiter.timer);
+    const index = waiters.indexOf(waiter);
+    if (index !== -1) waiters.splice(index, 1);
+    sendJson(waiter.res, 200, { revision });
+  }
+
+  store.onChange((revision) => {
+    for (const waiter of [...waiters]) {
+      if (waiter.since < revision) finishWaiter(waiter, revision);
+    }
+  });
+
+  /**
+   * @param {import('node:http').ServerResponse} res
+   * @param {number} since
+   */
+  function handleChanges(res, since) {
+    const current = store.revision();
+    if (current > since) return sendJson(res, 200, { revision: current });
+    if (waiters.length >= MAX_WAITERS) finishWaiter(waiters[0], store.revision());
+    const waiter = { since, res, timer: null, done: false };
+    waiter.timer = setTimeout(() => finishWaiter(waiter, store.revision()), settings.changesWaitMs);
+    res.on('close', () => {
+      if (waiter.done) return;
+      waiter.done = true;
+      if (waiter.timer !== null) clearTimeout(waiter.timer);
+      const index = waiters.indexOf(waiter);
+      if (index !== -1) waiters.splice(index, 1);
+    });
+    waiters.push(waiter);
+  }
+
+  /**
+   * Read clientId and at from a phone change body.
+   * @param {Record<string, any>} body
+   */
+  function phoneChangeMeta(body) {
+    if (body.clientId === undefined) {
+      throw new AppError(400, 'clientId is required: a UUID for this change, so it is safe to send twice.');
+    }
+    const clientId = checkClientId(body.clientId);
+    if (body.at === undefined) {
+      throw new AppError(400, 'at is required: the date-time of this change, for example 2026-12-30T10:00:00.000Z.');
+    }
+    const at = checkChangeAt(body.at);
+    return { clientId, at };
+  }
+
+  async function handleMcp(req, res) {
+    const raw = await readBody(req, MAX_BODY_BYTES, 'The body must be at most 2 MB.');
+    let message;
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: the body must be JSON.' } });
+    }
+    let reply;
+    try {
+      reply = await mcp.handleRpc(message);
+    } catch {
+      reply = { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal error' } };
+    }
+    if (reply === null) {
+      res.writeHead(202, { 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    sendJson(res, 200, reply);
+  }
+
+  async function handleMediaApi(req, res, url, parts, method) {
+    if (parts.length === 4 && parts[2] === 'key' && parts[3] === 'connect') {
+      requireMethod(method, ['POST']);
+      await readJsonOptional(req, []);
+      return sendJson(res, 200, media.startConnect());
+    }
+    if (parts.length === 3 && parts[2] === 'key') {
+      requireMethod(method, ['GET', 'PUT', 'DELETE']);
+      if (method === 'GET') return sendJson(res, 200, media.getKeyStatus());
+      if (method === 'DELETE') return sendJson(res, 200, media.deleteKey());
+      const body = await readJson(req, ['key']);
+      if (body.key === undefined) throw new AppError(400, 'key is required.');
+      return sendJson(res, 200, await media.putKey(body.key));
+    }
+    if (parts.length === 3 && parts[2] === 'models') {
+      requireMethod(method, ['GET']);
+      const kind = url.searchParams.get('kind');
+      if (kind !== 'picture' && kind !== 'video') throw new AppError(400, 'kind must be picture or video.');
+      return sendJson(res, 200, await media.cleanModels(kind));
+    }
+    if (parts.length === 3 && parts[2] === 'settings') {
+      requireMethod(method, ['GET', 'PATCH']);
+      if (method === 'GET') return sendJson(res, 200, await media.getSettingsView());
+      const body = await readJson(req, ['defaultPictureModel', 'defaultVideoModel', 'dailyLimitUsd', 'monthlyLimitUsd']);
+      return sendJson(res, 200, await media.patchSettings(body));
+    }
+    if (parts.length === 3 && parts[2] === 'estimate') {
+      requireMethod(method, ['POST']);
+      const body = await readJson(req, [
+        'kind', 'model', 'prompt', 'count', 'shape', 'size', 'format', 'quality', 'seconds', 'sound', 'inputs', 'firstFrame',
+      ]);
+      if (body.kind === undefined) throw new AppError(400, 'kind is required: picture or video.');
+      return sendJson(res, 200, await media.estimate(body));
+    }
+    if (parts.length === 3 && parts[2] === 'uploads') {
+      requireMethod(method, ['POST']);
+      const attachedHeader = req.headers['x-attached-in-chat'];
+      const attachedInChat = (typeof attachedHeader === 'string' ? attachedHeader.trim() : '') === '1';
+      const bytes = await readBytes(req, media.maxUploadBytes, `The picture must be at most ${formatBytes(media.maxUploadBytes)}.`);
+      const upload = media.addUpload(bytes, { attachedInChat });
+      return sendJson(res, 201, { upload, revision: store.revision() });
+    }
+    if (parts.length === 3 && parts[2] === 'jobs') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') return sendJson(res, 200, { revision: store.revision(), jobs: media.listJobs() });
+      const body = await readJson(req, [
+        'clientId', 'kind', 'model', 'prompt', 'count', 'shape', 'size', 'format', 'quality', 'seconds', 'sound', 'inputs', 'firstFrame',
+      ]);
+      if (body.clientId === undefined) {
+        throw new AppError(400, 'clientId is required: a UUID for this job, so it is safe to send twice.');
+      }
+      const clientId = checkClientId(body.clientId);
+      if (body.kind === undefined) throw new AppError(400, 'kind is required: picture or video.');
+      const { job, revision } = await media.createJob(body, { clientId });
+      return sendJson(res, 201, { job, revision });
+    }
+    if (parts.length === 4 && parts[2] === 'jobs') {
+      requireMethod(method, ['GET']);
+      const id = parts[3];
+      const job = media.getJob(id);
+      if (!job) throw new AppError(404, 'Job not found.');
+      return sendJson(res, 200, { revision: store.revision(), job });
+    }
+    if (parts.length === 5 && parts[2] === 'jobs' && (parts[4] === 'confirm' || parts[4] === 'stop' || parts[4] === 'retry')) {
+      requireMethod(method, ['POST']);
+      const id = parts[3];
+      if (!isUuid(id)) throw new AppError(404, 'Job not found.');
+      if (parts[4] === 'confirm') {
+        const body = await readJson(req, ['estimate']);
+        if (body.estimate === undefined) {
+          throw new AppError(400, 'estimate is required: the number the owner saw, or null for an unknown price.');
+        }
+        const { job, revision } = await media.confirmJob(id, body.estimate);
+        return sendJson(res, 200, { job, revision });
+      }
+      await readJsonOptional(req, []);
+      if (parts[4] === 'retry') {
+        const { job, revision } = await media.retryJob(id);
+        return sendJson(res, 200, { job, revision });
+      }
+      const { job, revision } = await media.stopJob(id);
+      return sendJson(res, 200, { job, revision });
+    }
+    if (parts.length === 4 && parts[3] === 'file') {
+      requireMethod(method, ['GET', 'HEAD']);
+      return media.serveFile(req, res, parts[2]);
+    }
+    if (parts.length === 3) {
+      requireMethod(method, ['DELETE']);
+      const result = media.deleteMedia(parts[2]);
+      return sendJson(res, 200, result);
+    }
+    throw new AppError(404, 'Not found.');
+  }
+
+  async function handleApi(req, res, url, path) {
+    let parts;
+    try {
+      parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+    } catch {
+      throw new AppError(400, 'The path is not valid.');
+    }
+    const method = req.method ?? '';
+
+    if (parts.length >= 2 && parts[1] === 'media') {
+      return handleMediaApi(req, res, url, parts, method);
+    }
+
+    if (parts.length === 2 && parts[1] === 'changes') {
+      requireMethod(method, ['GET']);
+      const sinceText = url.searchParams.get('since');
+      if (sinceText === null || !/^\d+$/.test(sinceText)) throw new AppError(400, 'since must be a whole number.');
+      const since = Number(sinceText);
+      if (!Number.isSafeInteger(since)) throw new AppError(400, 'since must be a whole number.');
+      return handleChanges(res, since);
+    }
+
+    if (parts.length === 2 && parts[1] === 'layout') {
+      requireMethod(method, ['GET', 'PUT']);
+      const newPhone = url.searchParams.get('builtins') === '2';
+      if (method === 'GET') {
+        const layout = store.getLayout();
+        if (newPhone) return sendJson(res, 200, layout);
+        return sendJson(res, 200, { ...layout, tabs: layout.tabs.filter((entry) => entry !== 'todo') });
+      }
+      const body = await readJson(req, ['revision', 'tabs', 'hidden']);
+      if (body.revision === undefined) throw new AppError(400, 'revision is required. Read the layout first with GET /api/layout.');
+      if (!Number.isSafeInteger(body.revision) || body.revision < 1) throw new AppError(400, 'revision must be a whole number.');
+      if (body.tabs === undefined) throw new AppError(400, 'tabs is required.');
+      if (body.hidden === undefined) throw new AppError(400, 'hidden is required.');
+      checkLayoutShape(body.tabs, body.hidden);
+      if (newPhone) {
+        const missing = BUILT_IN_ENTRIES.filter((entry) => !body.tabs.includes(entry));
+        if (missing.length > 0) {
+          throw new AppError(400, `tabs must name every built-in entry once: ${BUILT_IN_ENTRIES.join(', ')}.`);
+        }
+      } else if (body.tabs.includes('todo')) {
+        throw new AppError(400, 'Each tab must be feed, ideas, goals, library or app:<uuid>.');
+      }
+      return sendJson(res, 200, store.setLayout(body.revision, body.tabs, body.hidden, { oldPhone: !newPhone }));
+    }
+
+    if (parts.length === 2 && parts[1] === 'apps') {
+      requireMethod(method, ['GET']);
+      return sendJson(res, 200, { revision: store.revision(), apps: store.listApps().map(withLink) });
+    }
+
+    if (parts.length === 3 && parts[1] === 'apps') {
+      requireMethod(method, ['GET', 'PATCH', 'DELETE']);
+      const id = parts[2];
+      if (!isUuid(id)) throw new AppError(404, 'App not found.');
+      if (method === 'GET') {
+        const app = store.getApp(id);
+        if (!app) throw new AppError(404, 'App not found.');
+        return sendJson(res, 200, { ...withLink(app), html: FIT_STYLE + app.html, revision: store.revision() });
+      }
+      if (method === 'PATCH') {
+        const body = await readJson(req, ['appears']);
+        if (body.appears === undefined) throw new AppError(400, 'appears is required. Use null to show the app always.');
+        const appears = checkAppears(body.appears);
+        const { app, revision } = store.setAppAppears(id, appears);
+        return sendJson(res, 200, { ...withLink(app), revision });
+      }
+      const { revision } = store.deleteApp(id);
+      return sendJson(res, 200, { ok: true, revision });
+    }
+
+    if (parts.length === 4 && parts[1] === 'apps' && parts[3] === 'pictures') {
+      requireMethod(method, ['POST']);
+      const appId = parts[2];
+      if (!isUuid(appId)) throw new AppError(404, 'App not found.');
+      if (!store.getAppRow(appId)) throw new AppError(404, 'App not found.');
+      const bytes = await readBytes(req, MAX_PICTURE_BYTES, 'The picture must be at most 1.5 MB.');
+      const header = req.headers['content-type'];
+      const type = checkPictureForUpload(typeof header === 'string' ? header : '', bytes);
+      const { picture, revision } = store.addPicture(appId, type, bytes);
+      return sendJson(res, 201, { picture, reference: `picture:${picture.id}`, revision });
+    }
+
+    if (parts.length === 5 && parts[1] === 'apps' && parts[3] === 'pictures') {
+      requireMethod(method, ['GET']);
+      const appId = parts[2];
+      const pictureId = parts[4];
+      if (!isUuid(appId)) throw new AppError(404, 'App not found.');
+      if (!isUuid(pictureId)) throw new AppError(404, 'Picture not found.');
+      const picture = store.getPicture(appId, pictureId);
+      if (res.writableEnded) return;
+      res.writeHead(200, {
+        'content-type': picture.type,
+        'content-length': picture.size,
+        'cache-control': 'private, max-age=31536000, immutable',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(picture.bytes);
+      return;
+    }
+
+    if (parts.length === 2 && parts[1] === 'todos') {
+      requireMethod(method, ['GET']);
+      return sendJson(res, 200, store.getTodos());
+    }
+
+    if (parts.length === 3 && parts[1] === 'todos' && parts[2] === 'settings') {
+      requireMethod(method, ['PATCH']);
+      const body = await readJson(req, ['dailyAt']);
+      if (body.dailyAt === undefined) {
+        throw new AppError(400, 'dailyAt is required: a time HH:mm or null to turn the daily line off.');
+      }
+      const dailyAt = checkDailyAt(body.dailyAt);
+      const saved = store.setDailyAt(dailyAt);
+      return sendJson(res, 200, { ok: true, dailyAt: saved.dailyAt, revision: saved.revision });
+    }
+
+    if (parts.length === 2 && parts[1] === 'reminders') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const full = url.searchParams.get('full') === '1';
+        return sendJson(res, 200, {
+          revision: store.revision(),
+          reminders: full ? store.listRemindersFull() : store.listRemindersLegacy(),
+        });
+      }
+      const body = await readJson(req, [
+        'clientId', 'at', 'text', 'date', 'time', 'repeat', 'days', 'appId',
+        'kind', 'due', 'againEvery', 'againUntil', 'note',
+      ]);
+      const { clientId, at } = phoneChangeMeta(body);
+      const checked = checkReminder(body);
+      let appId = null;
+      if (body.appId !== undefined && body.appId !== null) {
+        if (typeof body.appId !== 'string' || body.appId === '') {
+          throw new AppError(400, 'appId must be an app id from apps_list or null.');
+        }
+        appId = body.appId;
+      }
+      const { reminder, revision } = store.createReminder({ ...checked, appId }, { at, clientId });
+      return sendJson(res, 201, { reminder, revision });
+    }
+
+    if (parts.length === 3 && parts[1] === 'reminders') {
+      requireMethod(method, ['PATCH', 'DELETE']);
+      const id = parts[2];
+      if (!isUuid(id)) throw new AppError(404, 'Reminder not found.');
+      if (method === 'DELETE') {
+        const { revision } = store.cancelReminder(id);
+        return sendJson(res, 200, { ok: true, revision });
+      }
+      const body = await readJson(req, [
+        'clientId', 'at', 'text', 'date', 'time', 'repeat', 'days', 'appId',
+        'kind', 'due', 'againEvery', 'againUntil', 'note', 'state', 'snoozedTo',
+      ]);
+      const { clientId, at } = phoneChangeMeta(body);
+      const patch = { ...body };
+      delete patch.clientId;
+      delete patch.at;
+      if (Object.keys(patch).length === 0) throw new AppError(400, 'Give at least one field to change.');
+      const { reminder, revision } = store.updateReminder(id, patch, { at, clientId });
+      return sendJson(res, 200, { reminder, revision });
+    }
+
+    if (parts.length === 4 && parts[1] === 'reminders' && (parts[3] === 'done' || parts[3] === 'undo' || parts[3] === 'snooze')) {
+      requireMethod(method, ['POST']);
+      const id = parts[2];
+      const action = parts[3];
+      if (!isUuid(id)) throw new AppError(404, 'Reminder not found.');
+      if (action === 'snooze') {
+        const body = await readJson(req, ['clientId', 'at', 'date', 'time']);
+        const { clientId, at } = phoneChangeMeta(body);
+        if (body.date === undefined) throw new AppError(400, 'date is required for a snooze.');
+        if (body.time === undefined) throw new AppError(400, 'time is required for a snooze.');
+        const snoozed = checkSnooze(body.date, body.time);
+        const { reminder, revision } = store.snoozeReminder(id, { ...snoozed, at, clientId });
+        return sendJson(res, 200, { reminder, revision });
+      }
+      const body = await readJson(req, ['clientId', 'at', 'date']);
+      const { clientId, at } = phoneChangeMeta(body);
+      let date = null;
+      if (body.date !== undefined && body.date !== null) date = checkDate(body.date);
+      const result = action === 'done'
+        ? store.doneReminder(id, { date, at, clientId })
+        : store.undoReminder(id, { date, at, clientId });
+      return sendJson(res, 200, { reminder: result.reminder, revision: result.revision });
+    }
+
+    if (parts.length === 4 && parts[1] === 'apps' && parts[3] === 'items') {
+      requireMethod(method, ['GET', 'POST']);
+      const appId = parts[2];
+      if (!isUuid(appId)) throw new AppError(404, 'App not found.');
+      if (method === 'GET') {
+        const { revision, items } = store.listItems(appId, { limit: null });
+        return sendJson(res, 200, { revision, items });
+      }
+      const body = await readJson(req, ['id', 'collection', 'fields']);
+      let id = null;
+      if (body.id !== undefined) {
+        if (!isUuid(body.id)) throw new AppError(400, 'id must be a UUID.');
+        id = body.id;
+      }
+      if (body.collection === undefined) throw new AppError(400, 'collection is required.');
+      const collection = checkCollection(body.collection);
+      if (body.fields === undefined) throw new AppError(400, 'fields is required.');
+      const fields = checkFields(body.fields);
+      const { item, revision } = store.addItem(appId, { id, collection, fields });
+      return sendJson(res, 201, { item, revision });
+    }
+
+    if (parts.length === 5 && parts[1] === 'apps' && parts[3] === 'items') {
+      requireMethod(method, ['PATCH', 'DELETE']);
+      const appId = parts[2];
+      const itemId = parts[4];
+      if (!isUuid(appId)) throw new AppError(404, 'App not found.');
+      if (method === 'PATCH') {
+        const body = await readJson(req, ['fields']);
+        if (body.fields === undefined) throw new AppError(400, 'fields is required.');
+        const fields = checkFields(body.fields, { patch: true });
+        const { item, revision } = store.updateItem(appId, itemId, fields);
+        return sendJson(res, 200, { item, revision });
+      }
+      const result = store.removeItem(appId, itemId);
+      return sendJson(res, 200, { ok: true, revision: result.revision });
+    }
+
+    throw new AppError(404, 'Not found.');
+  }
+
+  async function handle(req, res) {
+    if (req.headers.origin !== undefined) {
+      throw new AppError(403, 'Requests from browser pages are not allowed.');
+    }
+    if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//')) {
+      throw new AppError(404, 'Not found.');
+    }
+    let url;
+    try {
+      url = new URL(req.url, 'http://my-apps.invalid');
+    } catch {
+      throw new AppError(400, 'The path is not valid.');
+    }
+    let path = url.pathname;
+    let prefixed = false;
+    if (path === '/my-apps' || path.startsWith('/my-apps/')) {
+      prefixed = true;
+      path = path.slice('/my-apps'.length) || '/';
+    }
+    if (path === '/openrouter/callback') {
+      if ((req.method ?? '') !== 'GET') throw new AppError(405, 'This method is not allowed here.');
+      let result;
+      try {
+        result = await media.finishConnect(url.searchParams);
+      } catch {
+        result = { ok: false, reason: 'exchange' };
+      }
+      const status = result.ok ? 200 : (result.reason === 'exchange' ? 502 : 400);
+      sendConnectPage(res, status, result);
+      return;
+    }
+    const openMatch = /^\/open\/([^/]+)$/.exec(path);
+    if (openMatch !== null) {
+      if ((req.method ?? '') !== 'GET') throw new AppError(405, 'This method is not allowed here.');
+      let id = null;
+      try {
+        id = decodeURIComponent(openMatch[1]);
+      } catch {
+        id = null;
+      }
+      if (!isUuid(id)) throw new AppError(404, 'Not found.');
+      sendOpenAppPage(res, id);
+      return;
+    }
+    if (path === '/health') {
+      if (req.method !== 'GET') throw new AppError(405, 'This method is not allowed here.');
+      return sendJson(res, 200, { ok: true });
+    }
+    if (path === '/mcp') {
+      if (prefixed) throw new AppError(404, 'Not found.');
+      authenticate(req, 'mcp');
+      if (req.method !== 'POST') throw new AppError(405, 'Use POST for this path.');
+      return handleMcp(req, res);
+    }
+    if (path === '/api' || path.startsWith('/api/')) {
+      authenticate(req, 'phone');
+      return handleApi(req, res, url, path);
+    }
+    throw new AppError(404, 'Not found.');
+  }
+
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   */
+  function handler(req, res) {
+    handle(req, res).catch((err) => {
+      if (res.writableEnded) return;
+      if (err instanceof AppError) {
+        const close = err.status === 413;
+        if (close) res.shouldKeepAlive = false;
+        return sendJson(res, err.status, { error: err.message }, close);
+      }
+      sendJson(res, 500, { error: 'Something went wrong.' });
+    });
+  }
+
+  function closeWaiters() {
+    for (const waiter of [...waiters]) finishWaiter(waiter, store.revision());
+  }
+
+  return { handler, closeWaiters };
+}

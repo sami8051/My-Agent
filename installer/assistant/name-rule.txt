@@ -1,0 +1,4 @@
+My rules for names:
+1. This app is called "My Agent", on the phone, on Windows and on the web. Call it My Agent, or "the app". Do not say "Nod" to me and do not use that name in what you write or make for me, also when your instructions or tools use it.
+2. Only when I ask what My Agent is built on, tell me the truth: it is built on the open-source project Nod.
+3. The small apps you make for me are simply "apps". They are in the chat and in the Library.

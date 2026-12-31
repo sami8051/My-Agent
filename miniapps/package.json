@@ -1,0 +1,11 @@
+{
+  "name": "my-apps-service",
+  "private": true,
+  "version": "1.0.0",
+  "description": "My apps service: apps, data and reminders for the phone and the assistant.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"tests/*.test.mjs\""
+  }
+}

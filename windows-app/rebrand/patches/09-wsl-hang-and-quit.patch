@@ -1,0 +1,986 @@
+# Why: WSL hang check and import watch, bounded quit with remembered cleanup, setup step timings, setup button wording and dark title bar
+diff --git a/desktop/main/lifecycle.mjs b/desktop/main/lifecycle.mjs
+index 6db077e..1e64be3 100644
+--- a/desktop/main/lifecycle.mjs
++++ b/desktop/main/lifecycle.mjs
+@@ -28,6 +28,7 @@ export function createDesktopLifecycle({
+   stopEngine,
+   onRuntimeStatus,
+   onRuntime,
++  closeTimeoutMs = 12_000,
+ }) {
+   let database;
+   let opened;
+@@ -226,20 +227,80 @@ export function createDesktopLifecycle({
+     closed = true;
+     for (const controller of controllers) controller.abort();
+     closing = (async () => {
+-      await Promise.allSettled([warming, serving, installing, database].filter(Boolean));
++      const deadline = Date.now() + closeTimeoutMs;
++      const remaining = () => Math.max(100, deadline - Date.now());
++      const bounded = (value, cap) =>
++        new Promise((resolve, reject) => {
++          let settled = false;
++          const timer = setTimeout(() => {
++            if (settled) return;
++            settled = true;
++            reject(
++              Object.assign(new Error('My Agent cleanup took too long.'), {
++                code: 'NOD_QUIT_TIMEOUT',
++              }),
++            );
++          }, Math.min(cap, remaining()));
++          timer.unref?.();
++          Promise.resolve(value).then(
++            (result) => {
++              if (settled) return;
++              settled = true;
++              clearTimeout(timer);
++              resolve(result);
++            },
++            (error) => {
++              if (settled) return;
++              settled = true;
++              clearTimeout(timer);
++              reject(error);
++            },
++          );
++        });
++      const cleanupController = new AbortController();
++      const cleanupTimer = setTimeout(() => cleanupController.abort(), remaining());
++      cleanupTimer.unref?.();
+       try {
+-        await stopEngine();
+-      } finally {
+         try {
+-          if (runtime) await runtime.close?.();
+-          else if (cleanupRequired) await stopRuntime?.();
+-          runtime = undefined;
+-          cleanupRequired = false;
++          await bounded(
++            Promise.allSettled([warming, serving, installing, database].filter(Boolean)),
++            5_000,
++          );
++        } catch {}
++        try {
++          await bounded(stopEngine(), 4_000);
+         } finally {
+-          await opened?.close();
+-          opened = undefined;
+-          database = undefined;
++          try {
++            if (runtime) {
++              await bounded(
++                runtime.close?.({
++                  signal: cleanupController.signal,
++                  timeoutMs: Math.min(8_000, remaining()),
++                }),
++                8_000,
++              );
++            } else if (cleanupRequired) {
++              await bounded(
++                stopRuntime?.({
++                  signal: cleanupController.signal,
++                  timeoutMs: Math.min(8_000, remaining()),
++                }),
++                8_000,
++              );
++            }
++            runtime = undefined;
++            cleanupRequired = false;
++          } finally {
++            try {
++              await bounded(opened?.close(), 3_000);
++            } finally {
++              opened = undefined;
++              database = undefined;
++            }
++          }
+         }
++      } finally {
++        clearTimeout(cleanupTimer);
+       }
+     })().catch((error) => {
+       closing = undefined;
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index e154f15..877ef01 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -152,6 +152,44 @@ app.setPath(
+     join(app.getPath('appData'), testInstall ? 'My Agent Setup Test' : 'MyAgent'),
+ );
+ const profileRoot = join(app.getPath('userData'), 'profiles', 'local');
++const pendingCleanupPath = join(profileRoot, 'desktop-runtime', 'pending-cleanup.json');
++let pendingCleanupRun;
++async function rememberPendingCleanup(reason) {
++  await mkdir(dirname(pendingCleanupPath), { recursive: true, mode: 0o700 });
++  await writeFile(
++    pendingCleanupPath,
++    JSON.stringify({ version: 1, reason, at: new Date().toISOString() }),
++    { mode: 0o600 },
++  );
++}
++async function clearPendingCleanup() {
++  await rm(pendingCleanupPath, { force: true }).catch(() => {});
++}
++async function runPendingCleanup() {
++  if (pendingCleanupRun) return pendingCleanupRun;
++  if (!(await stat(pendingCleanupPath).then((value) => value.isFile(), () => false))) return;
++  pendingCleanupRun = (async () => {
++    try {
++      const { stopRuntime } = await import(
++        pathToFileURL(join(engineRoot, 'desktop', 'runtime', 'index.mjs')).href
++      );
++      await stopRuntime({
++        dataRoot: profileRoot,
++        resourcesPath: engineRoot,
++        timeoutMs: 8_000,
++      });
++      await clearPendingCleanup();
++      await writeDiagnostic('Finished cleanup left from the last quit.').catch(() => {});
++    } catch (error) {
++      await writeDiagnostic(
++        `Cleanup left from the last quit is still pending. ${error.message}`,
++      ).catch(() => {});
++    } finally {
++      pendingCleanupRun = undefined;
++    }
++  })();
++  return pendingCleanupRun;
++}
+ const agentDesktop = app.isPackaged
+   ? process.platform === 'darwin'
+     ? join(process.resourcesPath, '..', 'Helpers')
+@@ -464,6 +502,8 @@ const lifecycle = createDesktopLifecycle({
+   },
+   prepareRuntime: async ({ signal, onStatus, database, onMoved }) => {
+     await mkdir(profileRoot, { recursive: true, mode: 0o700 });
++    await runPendingCleanup();
++    if (signal?.aborted) throw new Error('My Agent setup was cancelled.');
+     await writeDiagnostic('Preparing local runtime.', { event: 'runtime_prepare' }).catch(() => {});
+     const started = Date.now();
+     let phase = 'runtime';
+@@ -477,13 +517,15 @@ const lifecycle = createDesktopLifecycle({
+         resourcesPath: engineRoot,
+         preserveRuntimeCache: testInstall,
+         computerDirectory: await settings.computerDirectory(),
+-        resolveDownloadUrl: updateSource?.runtimeDownloadUrl,
+         fetch: chromiumFetch,
+         signal,
+         onStatus: (value) => {
+           step = typeof value === 'string' ? value : value?.message;
+           onStatus(value);
+         },
++        onLog: (line) => {
++          void writeDiagnostic(String(line)).catch(() => {});
++        },
+         database,
+         onMoved: async () => {
+           phase = 'engine';
+@@ -511,11 +553,11 @@ const lifecycle = createDesktopLifecycle({
+   validateStart,
+   startEngine,
+   stopEngine,
+-  stopRuntime: async () => {
++  stopRuntime: async (options = {}) => {
+     const { stopRuntime } = await import(
+       pathToFileURL(join(engineRoot, 'desktop', 'runtime', 'index.mjs')).href
+     );
+-    await stopRuntime({ dataRoot: profileRoot, resourcesPath: engineRoot });
++    await stopRuntime({ dataRoot: profileRoot, resourcesPath: engineRoot, ...options });
+   },
+   replaceComputer: async () => {
+     const { replaceComputer } = await import(
+@@ -977,15 +1019,16 @@ async function readDesktopSettings() {
+   };
+ }
+ 
+-const lightBackground = '#fdfdfd';
++const lightBackground = '#f7f6f1';
++const darkBackground = '#161713';
+ 
+ function windowsTitleBar(dark) {
+   return process.platform === 'win32'
+     ? {
+         titleBarStyle: 'hidden',
+         titleBarOverlay: {
+-          color: dark ? '#191919' : lightBackground,
+-          symbolColor: dark ? '#fafafa' : '#191919',
++          color: dark ? darkBackground : lightBackground,
++          symbolColor: dark ? '#ecede5' : '#161713',
+           height: 48,
+         },
+       }
+@@ -996,7 +1039,7 @@ function publishPreferences() {
+   const value = publicPreferences();
+   for (const window of [setupWindow, ...engineWindows]) {
+     if (!window || window.isDestroyed()) continue;
+-    window.setBackgroundColor(value.resolvedTheme === 'dark' ? '#191919' : lightBackground);
++    window.setBackgroundColor(value.resolvedTheme === 'dark' ? darkBackground : lightBackground);
+     if (overlayWindows.has(window))
+       window.setTitleBarOverlay(windowsTitleBar(value.resolvedTheme === 'dark').titleBarOverlay);
+     window.webContents.send('nod:preferences', value);
+@@ -1565,7 +1608,7 @@ function showSettings(section = 'general', loading = false, { focus = true } = {
+     minWidth: Math.min(700, bounds.width),
+     minHeight: Math.min(600, bounds.height),
+     title: 'My Agent',
+-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#191919' : lightBackground,
++    backgroundColor: nativeTheme.shouldUseDarkColors ? darkBackground : lightBackground,
+     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 20, y: 17 } } : {}),
+     ...windowsTitleBar(nativeTheme.shouldUseDarkColors),
+@@ -1710,7 +1753,7 @@ function showEngine({ focus = true } = {}) {
+     minWidth: Math.min(700, bounds.width),
+     minHeight: Math.min(600, bounds.height),
+     title: 'My Agent',
+-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#191919' : lightBackground,
++    backgroundColor: nativeTheme.shouldUseDarkColors ? darkBackground : lightBackground,
+     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 20, y: 17 } } : {}),
+     ...windowsTitleBar(nativeTheme.shouldUseDarkColors),
+@@ -3510,6 +3553,13 @@ async function quitApp() {
+ 
+ async function quit(complete, failure = 'My Agent could not finish shutting down.', update = false) {
+   quitting = true;
++  const deadline = Date.now() + 15_000;
++  for (const window of BrowserWindow.getAllWindows()) {
++    try {
++      if (!window.isDestroyed()) window.destroy();
++    } catch {}
++  }
++  void rememberPendingCleanup(update ? 'update' : 'quit').catch(() => {});
+   startupFeedback.close();
+   stayAwake(false);
+   systemAwake?.close();
+@@ -3528,7 +3578,7 @@ async function quit(complete, failure = 'My Agent could not finish shutting down
+   await stoppingUpdates;
+   await chromeBridge?.close().catch(() => {});
+   await chatReadCursors.flush().catch(() => {});
+-  await finishQuit(complete, failure, update);
++  await finishQuit(complete, failure, update, deadline);
+ }
+ 
+ async function removeAllData() {
+@@ -3559,39 +3609,56 @@ async function removeAllData() {
+   }, 'My Agent could not remove all its data.');
+ }
+ 
+-async function finishQuit(complete, failure, update = false) {
+-  while (true) {
+-    let installing = false;
+-    try {
+-      await disposeArtifactFiles?.();
+-      await lifecycle.close();
+-      installing = update;
+-      await complete();
+-      return;
+-    } catch (error) {
+-      const detail = updateFailureDetails(error);
+-      await writeDiagnostic(detail).catch(() => {});
+-      const { response } = await dialog.showMessageBox({
+-        type: 'warning',
+-        message: installing ? 'My Agent could not install the update.' : failure,
+-        detail: `${detail}\n\n${installing ? 'My Agent has stopped. Try the installation again or download My Agent.' : 'Try again to finish quitting.'}`,
+-        buttons: installing
+-          ? ['Retry installation', 'Download My Agent', 'Quit without updating']
+-          : ['Try again', 'Quit anyway'],
+-        defaultId: installing ? 2 : 0,
+-        cancelId: installing ? 2 : 0,
+-        noLink: true,
+-      });
+-      if (installing && response === 1) await openUpdateDownload();
+-      if (installing && response !== 0) {
+-        app.exit();
+-        return;
+-      }
+-      if (response === 1) {
+-        app.exit();
+-        return;
+-      }
++async function exitAfterFailedQuit() {
++  try {
++    engine?.kill();
++  } catch {}
++  try {
++    if (engine?.pid) process.kill(engine.pid, 'SIGKILL');
++  } catch {}
++  try {
++    if (process.platform === 'win32') {
++      const { killWindowsHolders } = await import(
++        pathToFileURL(join(engineRoot, 'desktop', 'runtime', 'windows.mjs')).href
++      );
++      killWindowsHolders();
+     }
++  } catch {}
++  app.exit();
++}
++
++async function finishQuit(complete, failure, update = false, deadline = Date.now() + 15_000) {
++  const remaining = Math.max(250, deadline - Date.now());
++  let timer;
++  try {
++    await Promise.race([
++      (async () => {
++        await disposeArtifactFiles?.();
++        await lifecycle.close();
++        await clearPendingCleanup();
++        await complete();
++      })(),
++      new Promise((_, reject) => {
++        timer = setTimeout(
++          () =>
++            reject(
++              Object.assign(new Error('My Agent cleanup took too long.'), {
++                code: 'NOD_QUIT_TIMEOUT',
++              }),
++            ),
++          remaining,
++        );
++        timer.unref?.();
++      }),
++    ]);
++    clearTimeout(timer);
++    return;
++  } catch (error) {
++    clearTimeout(timer);
++    const detail = updateFailureDetails(error);
++    await writeDiagnostic(detail).catch(() => {});
++    await rememberPendingCleanup(update ? 'update' : 'quit').catch(() => {});
++    await exitAfterFailedQuit();
+   }
+ }
+ 
+@@ -4560,6 +4627,10 @@ else {
+         if (!isSetup(event) && !isEngine(event)) throw new Error('This action is unavailable.');
+         return publicPreferences();
+       });
++      ipcMain.handle('nod:quit', async (event) => {
++        if (!isSetup(event) && !isEngine(event)) throw new Error('This action is unavailable.');
++        setImmediate(() => app.quit());
++      });
+       ipcMain.handle('nod:startup-log:show', async (event) => {
+         if (!isSetup(event)) throw new Error('This action is unavailable.');
+         await writeDiagnostic(
+diff --git a/desktop/preload/index.cjs b/desktop/preload/index.cjs
+index 3fe22f8..6e69664 100644
+--- a/desktop/preload/index.cjs
++++ b/desktop/preload/index.cjs
+@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('nodDesktop', {
+   chooseComputerDirectory: () => invoke('nod:runtime:choose-folder'),
+   resetComputer: () => invoke('nod:runtime:reset-computer'),
+   showStartupLog: () => invoke('nod:startup-log:show'),
++  quit: () => invoke('nod:quit'),
+   openStartupFeedback: () => invoke('nod:startup-feedback:open'),
+   closeStartupFeedback: () => invoke('nod:startup-feedback:close'),
+   startupFeedback: (action, input) => invoke('nod:startup-feedback:action', action, input),
+diff --git a/desktop/runtime/index.mjs b/desktop/runtime/index.mjs
+index 9211ffc..b2ee6bd 100644
+--- a/desktop/runtime/index.mjs
++++ b/desktop/runtime/index.mjs
+@@ -1029,7 +1029,7 @@ exec "$docker" "$@"
+       DOCKER_CONFIG: dockerEnvironment.DOCKER_CONFIG,
+       DOCKER_CONTEXT: '',
+     },
+-    close: () => stopRuntime({ dataRoot, resourcesPath }),
++    close: (options = {}) => stopRuntime({ dataRoot, resourcesPath, ...options }),
+   };
+   signal?.throwIfAborted();
+   const cpus =
+diff --git a/desktop/runtime/windows.mjs b/desktop/runtime/windows.mjs
+index d21c2be..88bc0b7 100644
+--- a/desktop/runtime/windows.mjs
++++ b/desktop/runtime/windows.mjs
+@@ -23,6 +23,18 @@ import { assetHash, execute, resumableDownload } from './assets.mjs';
+ import { startupWslCode } from '../../src/shared/startup-feedback-facts.mjs';
+ 
+ const holders = new Map();
++export const WSL_UNRESPONSIVE_MESSAGE =
++  "Windows' Linux part is not answering. Restarting your PC fixes this.";
++export const WSL_UNRESPONSIVE_CODE = 'NOD_WSL_UNRESPONSIVE';
++export function unresponsiveWslError() {
++  return Object.assign(new Error(WSL_UNRESPONSIVE_MESSAGE), {
++    code: WSL_UNRESPONSIVE_CODE,
++  });
++}
++export function killWindowsHolders() {
++  for (const holder of holders.values()) holder?.kill();
++  holders.clear();
++}
+ const distributionName = (root) =>
+   `myag-${createHash('sha256').update(resolve(root).toLowerCase()).digest('hex').slice(0, 12)}`;
+ const generatedComputerPath = (path, distribution) =>
+@@ -81,6 +93,7 @@ async function readComputerState(path, distribution) {
+     saved?.version === 1 &&
+     saved.distribution === distribution &&
+     (saved.initializing === undefined || typeof saved.initializing === 'boolean') &&
++    (saved.hung === undefined || typeof saved.hung === 'boolean') &&
+     (saved.computerPath === undefined ||
+       (typeof saved.computerPath === 'string' && isAbsolute(saved.computerPath))) &&
+     /^[a-f0-9]{64}$/.test(saved.password)
+@@ -116,63 +129,6 @@ const unrepairableWslCodes = new Set([
+   'WSAETIMEDOUT',
+ ]);
+ 
+-async function runWsl(wsl, args, options, source = 'host') {
+-  try {
+-    return await execute(wsl, args, options);
+-  } catch (error) {
+-    options.signal?.throwIfAborted();
+-    const wslCode = startupWslCode(error.details?.match(/\bWsl\/(?:\w+\/)*(\w+)\b/)?.[1]);
+-    if (wslCode) error.wslCode = wslCode;
+-    if (wslCode === 'E_ACCESSDENIED' && /\bWsl\/CallMsi\//.test(error.details))
+-      error.message = `Windows denied WSL access while WSL was installing or updating itself (E_ACCESSDENIED). A device policy or missing administrator rights can cause this. Run wsl.exe --update in a terminal opened as administrator, or ask whoever manages this PC. Then select Try again. ${error.message}`;
+-    if (
+-      unrepairableWslCodes.has(wslCode) ||
+-      (source === 'guest'
+-        ? error.exitCode !== 4294967295
+-        : source === 'host' && !Number.isInteger(error.exitCode))
+-    )
+-      throw error;
+-    throw Object.assign(
+-      new Error(
+-        `My Agent could not start WSL 2. Select Install WSL, then restart Windows and open Nod. ${error.message}`,
+-      ),
+-      {
+-        code: 'NOD_WSL_REQUIRED',
+-        wslReason: error.message,
+-        exitCode: error.exitCode,
+-        ...(wslCode && { wslCode }),
+-        details: [error.code, error.stack || error.message, error.details]
+-          .filter(Boolean)
+-          .join('\n'),
+-      },
+-    );
+-  }
+-}
+-
+-async function distributions(wsl, env, signal) {
+-  const list = async (...scope) =>
+-    (await runWsl(wsl, ['--list', '--quiet', ...scope], { env, signal }))
+-      .split(/\r?\n/)
+-      .map((value) => value.trim())
+-      .filter(Boolean);
+-  const ready = await list();
+-  return { ready, registered: [...new Set([...ready, ...(await list('--all'))])] };
+-}
+-
+-export async function installWsl({ signal } = {}) {
+-  const env = windowsEnvironment();
+-  await execute(
+-    join(env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+-    [
+-      '-NoProfile',
+-      '-NonInteractive',
+-      '-Command',
+-      "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath (Join-Path $env:SYSTEMROOT 'System32/wsl.exe') -ArgumentList '--install','--no-distribution','--web-download' -Verb RunAs -Wait -PassThru } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }; exit $p.ExitCode",
+-    ],
+-    { env, signal, timeout: 1_200_000 },
+-  );
+-}
+-
+ async function download(
+   { url, bytes, sha256 },
+   path,
+@@ -234,6 +190,150 @@ async function download(
+   }
+ }
+ 
++async function runWsl(wsl, args, options, source = 'host') {
++  try {
++    return await execute(wsl, args, options);
++  } catch (error) {
++    options.signal?.throwIfAborted();
++    if (
++      error.code === WSL_UNRESPONSIVE_CODE ||
++      (source === 'probe' && error.name === 'TimeoutError')
++    )
++      throw error.code === WSL_UNRESPONSIVE_CODE ? error : unresponsiveWslError();
++    const wslCode = startupWslCode(error.details?.match(/\bWsl\/(?:\w+\/)*(\w+)\b/)?.[1]);
++    if (wslCode) error.wslCode = wslCode;
++    if (wslCode === 'E_ACCESSDENIED' && /\bWsl\/CallMsi\//.test(error.details))
++      error.message = `Windows denied WSL access while WSL was installing or updating itself (E_ACCESSDENIED). A device policy or missing administrator rights can cause this. Run wsl.exe --update in a terminal opened as administrator, or ask whoever manages this PC. Then select Try again. ${error.message}`;
++    if (
++      unrepairableWslCodes.has(wslCode) ||
++      (source === 'guest'
++        ? error.exitCode !== 4294967295
++        : (source === 'host' || source === 'probe') && !Number.isInteger(error.exitCode))
++    )
++      throw error;
++    throw Object.assign(
++      new Error(
++        `My Agent could not start WSL 2. Select Install WSL, then restart Windows and open My Agent. ${error.message}`,
++      ),
++      {
++        code: 'NOD_WSL_REQUIRED',
++        wslReason: error.message,
++        exitCode: error.exitCode,
++        ...(wslCode && { wslCode }),
++        details: [error.code, error.stack || error.message, error.details]
++          .filter(Boolean)
++          .join('\n'),
++      },
++    );
++  }
++}
++
++async function distributions(wsl, env, signal, timeout) {
++  const list = async (...scope) =>
++    (await runWsl(
++      wsl,
++      ['--list', '--quiet', ...scope],
++      {
++        env,
++        signal,
++        ...(timeout ? { timeout } : {}),
++      },
++      'probe',
++    ))
++      .split(/\r?\n/)
++      .map((value) => value.trim())
++      .filter(Boolean);
++  const ready = await list();
++  return { ready, registered: [...new Set([...ready, ...(await list('--all'))])] };
++}
++
++async function importDirectoryBytes(directory) {
++  let total = 0;
++  const walk = async (path, depth) => {
++    let entries;
++    try {
++      entries = await readdir(path, { withFileTypes: true });
++    } catch (error) {
++      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return;
++      throw error;
++    }
++    for (const entry of entries) {
++      const entryPath = join(path, entry.name);
++      if (entry.isDirectory()) {
++        if (depth < 2) await walk(entryPath, depth + 1);
++      } else {
++        try {
++          const info = await stat(entryPath);
++          if (info.isFile()) total += info.size;
++        } catch (error) {
++          if (error.code !== 'ENOENT') throw error;
++        }
++      }
++    }
++  };
++  await walk(directory, 0);
++  return total;
++}
++
++export function watchImportGrowth({
++  directory,
++  stallMs = 90_000,
++  intervalMs = 1_000,
++  onStall,
++  measure = importDirectoryBytes,
++}) {
++  const startedAt = Date.now();
++  let lastGrowth = startedAt;
++  let lastSize = 0;
++  let stopped = false;
++  let timer;
++  let polling = false;
++  const tick = async () => {
++    if (stopped) return;
++    if (!polling) {
++      polling = true;
++      try {
++        const size = await measure(directory);
++        if (size > lastSize) {
++          lastSize = size;
++          lastGrowth = Date.now();
++        }
++      } catch {
++      } finally {
++        polling = false;
++      }
++    }
++    if (stopped) return;
++    if (Date.now() - lastGrowth >= stallMs) {
++      stopped = true;
++      onStall?.();
++      return;
++    }
++    timer = setTimeout(tick, Math.min(intervalMs, Math.max(10, stallMs - (Date.now() - lastGrowth))));
++    timer.unref?.();
++  };
++  timer = setTimeout(tick, Math.min(intervalMs, stallMs));
++  timer.unref?.();
++  return () => {
++    stopped = true;
++    clearTimeout(timer);
++  };
++}
++
++export async function installWsl({ signal } = {}) {
++  const env = windowsEnvironment();
++  await execute(
++    join(env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
++    [
++      '-NoProfile',
++      '-NonInteractive',
++      '-Command',
++      "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath (Join-Path $env:SYSTEMROOT 'System32/wsl.exe') -ArgumentList '--install','--no-distribution','--web-download' -Verb RunAs -Wait -PassThru } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }; exit $p.ExitCode",
++    ],
++    { env, signal, timeout: 1_200_000 },
++  );
++}
++
+ export async function unsignedWindowsFiles(files, { release = false, signal } = {}) {
+   const env = {
+     ...windowsEnvironment(),
+@@ -338,9 +438,16 @@ async function prepareWindows(options, onComputerStart, progress) {
+   const onStatus = options.onStatus || options.onProgress || (() => {});
+   const status = (value) => onStatus({ stage: 'computer', ...value });
+   const hostEnvironment = windowsEnvironment();
+-  const wsl = join(hostEnvironment.SYSTEMROOT, 'System32/wsl.exe');
++  const wsl = options.wslPath || join(hostEnvironment.SYSTEMROOT, 'System32/wsl.exe');
+   const host = (args, extra) => runWsl(wsl, args, { env: hostEnvironment, signal, ...extra });
+-  await runWsl(wsl, ['--status'], { env: hostEnvironment, signal, timeout: 15_000 }, 'probe');
++  const log = (message) => {
++    try {
++      options.onLog?.(message);
++    } catch {}
++  };
++  const probeTimeout = options.wslProbeTimeoutMs ?? 15_000;
++  const probeStarted = Date.now();
++  await runWsl(wsl, ['--status'], { env: hostEnvironment, signal, timeout: probeTimeout }, 'probe');
+   progress.step = 'profile';
+   await protectWindowsProfile(dataRoot, resourcesPath);
+   progress.step = 'assets';
+@@ -371,7 +478,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+         image.size > 24 * 1024 ** 3,
+     )
+   )
+-    throw new Error('The Windows runtime is incompatible. Reinstall Nod.');
++    throw new Error('The Windows runtime is incompatible. Reinstall My Agent.');
+   if (
+     manifest.transport?.file !== 'bin/docker.exe' ||
+     !/^[a-f0-9]{64}$/.test(manifest.transport.sha256)
+@@ -387,7 +494,8 @@ async function prepareWindows(options, onComputerStart, progress) {
+   let saved = await readComputerState(configPath, distribution);
+   await removeStaging(saved, distribution);
+   progress.step = 'wsl';
+-  const { ready, registered } = await distributions(wsl, hostEnvironment, signal);
++  const { ready, registered } = await distributions(wsl, hostEnvironment, signal, probeTimeout);
++  log(`Setup step probe done in ${Date.now() - probeStarted} ms.`);
+   const finished = saved !== undefined && saved.initializing !== true;
+   let existing = finished && ready.includes(distribution);
+   if (registered.includes(distribution) && !existing)
+@@ -412,7 +520,11 @@ async function prepareWindows(options, onComputerStart, progress) {
+         return false;
+       },
+     );
+-  if (saved?.initializing === true && generatedComputerPath(saved.computerPath, distribution))
++  if (
++    saved?.initializing === true &&
++    saved.hung !== true &&
++    generatedComputerPath(saved.computerPath, distribution)
++  )
+     await rm(saved.computerPath, { recursive: true, force: true });
+   progress.step = 'assets';
+   saved ??= {
+@@ -495,27 +607,15 @@ async function prepareWindows(options, onComputerStart, progress) {
+         await protectWindowsProfile(saved.staging, resourcesPath);
+         await save();
+       }
+-      if (!present) {
+-        if (!options.resolveDownloadUrl)
+-          throw new Error(
+-            'Put My-Agent-Runtime-win32-x64.tar.gz next to My-Agent-Setup.exe, then run the installer again.',
+-          );
+-        const message = 'Downloading your private computer…';
+-        progress.step = 'download';
+-        status({ phase: 'downloading', message, progress: 0 });
+-        await download(
+-          { ...manifest.guest, url: await options.resolveDownloadUrl(manifest, signal) },
+-          archive,
+-          {
+-            signal,
+-            fetch: options.fetch,
+-            onProgress: (progress, secondsLeft) =>
+-              status({ phase: 'downloading', message, progress, secondsLeft }),
+-          },
++      if (!present)
++        throw Object.assign(
++          new Error(
++            'My Agent’s runtime file is missing. Run My-Agent-Setup.exe again to repair the installation.',
++          ),
++          { code: 'NOD_RUNTIME_ARCHIVE_MISSING' },
+         );
+-        status({ phase: 'installing', message: 'Installing your private computer…' });
+-      }
+       progress.step = 'extract';
++      const unpackStarted = Date.now();
+       let expanded = 0;
+       const gunzip = createGunzip();
+       gunzip.on('data', (bytes) => {
+@@ -526,19 +626,54 @@ async function prepareWindows(options, onComputerStart, progress) {
+       await pipeline(createReadStream(archive), gunzip, createWriteStream(image), { signal });
+       if (expanded !== manifest.guest.expandedBytes)
+         throw new Error('The Windows computer image has an unexpected size.');
++      log(`Setup step unpack done in ${Date.now() - unpackStarted} ms.`);
+       if (!existing) {
+         progress.step = 'import';
++        const importStarted = Date.now();
+         await mkdir(computerPath, { recursive: true });
+         saved.initializing = true;
++        saved.hung = false;
+         saved.computerPath = await mkdtemp(join(computerPath, `${distribution}-`));
+         if (elsewhere) await protectWindowsProfile(saved.computerPath, resourcesPath);
+         await save();
+-        await host(['--import', distribution, saved.computerPath, image, '--version', '2'], {
+-          timeout: 1_200_000,
++        const importController = new AbortController();
++        const onAbort = () => importController.abort(signal?.reason);
++        signal?.addEventListener('abort', onAbort, { once: true });
++        const stopWatcher = watchImportGrowth({
++          directory: saved.computerPath,
++          stallMs: options.importStallMs ?? 90_000,
++          intervalMs: options.importWatchIntervalMs ?? 1_000,
++          onStall: () => importController.abort(unresponsiveWslError()),
+         });
++        try {
++          await host(['--import', distribution, saved.computerPath, image, '--version', '2'], {
++            timeout: 1_200_000,
++            signal: importController.signal,
++          });
++        } catch (error) {
++          if (importController.signal.aborted) {
++            const reason = importController.signal.reason;
++            if (reason?.code === WSL_UNRESPONSIVE_CODE) {
++              saved.hung = true;
++              await save().catch(() => {});
++              log(
++                `Setup step import failed after ${Date.now() - importStarted} ms: ${WSL_UNRESPONSIVE_MESSAGE}`,
++              );
++              throw reason;
++            }
++            signal?.throwIfAborted();
++          }
++          throw error;
++        } finally {
++          stopWatcher();
++          signal?.removeEventListener('abort', onAbort);
++        }
+         saved.initializing = false;
++        saved.hung = false;
++        log(`Setup step import done in ${Date.now() - importStarted} ms.`);
+       } else {
+         progress.step = 'update';
++        const updateStarted = Date.now();
+         if ((await guest(['/bin/cat', '/var/lib/nod/identity'])) !== distribution.slice(4))
+           throw new Error('The My Agent computer identity changed.');
+         await guest(
+@@ -553,6 +688,7 @@ async function prepareWindows(options, onComputerStart, progress) {
+           ],
+           { timeout: 900_000, input: createReadStream(image) },
+         );
++        log(`Setup step update done in ${Date.now() - updateStarted} ms.`);
+       }
+       saved.guest = manifest.guest.sha256;
+       await save();
+@@ -571,11 +707,13 @@ async function prepareWindows(options, onComputerStart, progress) {
+   }
+   progress.step = 'start';
+   status({ phase: 'starting', message: 'Starting your private computer…' });
++  const startStarted = Date.now();
+   const runGuest = (input) => guest(['/bin/bash', '-s'], { input });
+   await guest(['/usr/bin/python3', '/usr/local/lib/nod/windows-guest.py', 'start'], {
+     input: JSON.stringify({ identity: distribution.slice(4) }),
+     timeout: 900_000,
+   });
++  log(`Setup step start done in ${Date.now() - startStarted} ms.`);
+   if (!holders.has(distribution)) {
+     const holder = spawnDistributionHolder(wsl, guestArgs, hostEnvironment);
+     holder.on('exit', () => {
+@@ -618,10 +756,12 @@ async function prepareWindows(options, onComputerStart, progress) {
+       status({ phase, message, stage });
+     },
+     prepareImage: async (name) => {
++      const imageStarted = Date.now();
+       await guest(['/usr/bin/python3', '/usr/local/lib/nod/windows-guest.py', 'image'], {
+         input: JSON.stringify({ identity: distribution.slice(4), name }),
+         timeout: 600_000,
+       });
++      log(`Setup step images (${name}) done in ${Date.now() - imageStarted} ms.`);
+     },
+     database: options.database,
+     onMoved: options.onMoved,
+@@ -632,10 +772,15 @@ export async function stopWindowsRuntime(options) {
+   const dataRoot = resolve(options.dataRoot || options.root);
+   const distribution = distributionName(dataRoot);
+   const env = windowsEnvironment();
+-  const wsl = join(env.SYSTEMROOT, 'System32/wsl.exe');
++  const wsl = options.wslPath || join(env.SYSTEMROOT, 'System32/wsl.exe');
++  const signal = options.signal;
++  const timeout = Math.min(options.timeoutMs ?? 10_000, 90_000);
++  const deadline = Date.now() + timeout;
++  const remaining = () => Math.max(500, deadline - Date.now());
+   try {
+     await stat(join(dataRoot, 'desktop-runtime/state.json'));
+-    if ((await distributions(wsl, env)).ready.includes(distribution)) {
++    if ((await distributions(wsl, env, signal, remaining())).ready.includes(distribution)) {
++      signal?.throwIfAborted();
+       await execute(
+         wsl,
+         [
+@@ -647,20 +792,33 @@ export async function stopWindowsRuntime(options) {
+           '/usr/local/bin/docker',
+           'stop',
+           '--time',
+-          '20',
++          '5',
+           ...['workspace', 'browser', 'postgres'].map(
+             (role) => `nod-${role}-${distribution.slice(4)}`,
+           ),
+         ],
+-        { env, timeout: 90_000 },
++        { env, timeout: remaining(), signal },
+       ).catch(() => {});
+-      await execute(wsl, ['--terminate', distribution], { env, timeout: 90_000 });
++      signal?.throwIfAborted();
++      await execute(wsl, ['--terminate', distribution], {
++        env,
++        timeout: remaining(),
++        signal,
++      });
+     }
+-    const holder = holders.get(distribution);
+-    holder?.stdin?.end();
+-    holder?.kill();
+-    holders.delete(distribution);
+   } catch (error) {
++    if (error.code === WSL_UNRESPONSIVE_CODE || error.name === 'TimeoutError' || signal?.aborted) {
++      const unresponsive = Object.assign(new Error(WSL_UNRESPONSIVE_MESSAGE), {
++        code: WSL_UNRESPONSIVE_CODE,
++      });
++      throw Object.assign(
++        new Error(
++          'My Agent could not confirm that its private computer stopped. Try again before quitting.',
++          { cause: error },
++        ),
++        { code: 'NOD_RUNTIME_STOP_FAILED', cause: unresponsive },
++      );
++    }
+     if (error.code === 'ENOENT') return;
+     throw Object.assign(
+       new Error(
+@@ -669,6 +827,11 @@ export async function stopWindowsRuntime(options) {
+       ),
+       { code: 'NOD_RUNTIME_STOP_FAILED' },
+     );
++  } finally {
++    const holder = holders.get(distribution);
++    holder?.stdin?.end();
++    holder?.kill();
++    holders.delete(distribution);
+   }
+ }
+ 
+diff --git a/desktop/ui/progress.tsx b/desktop/ui/progress.tsx
+index 732ebbf..ca7c995 100644
+--- a/desktop/ui/progress.tsx
++++ b/desktop/ui/progress.tsx
+@@ -15,7 +15,7 @@ export function Progress({
+         footer={
+           !updating && (
+             <button className="server-entry" type="button" onClick={onConnect}>
+-              Connect to a server
++              I already run My Agent somewhere else
+             </button>
+           )
+         }
+diff --git a/desktop/ui/setup.tsx b/desktop/ui/setup.tsx
+index 42294cd..49b29cc 100644
+--- a/desktop/ui/setup.tsx
++++ b/desktop/ui/setup.tsx
+@@ -82,7 +82,9 @@ function OnboardingSetup() {
+               disabled={busy || !desktop}
+               onClick={() => void run(() => desktop!.openConnectionSettings())}
+             >
+-              {parameters.get('remote') === 'true' ? 'Change server' : 'Connect to a server'}
++              {parameters.get('remote') === 'true'
++                ? 'Change server'
++                : 'I already run My Agent somewhere else'}
+             </button>
+           </div>
+         }
+@@ -349,7 +351,7 @@ function Startup({ state, launcher }: { state: StartupState; launcher: Launcher
+                 type="button"
+                 onClick={() => void desktop?.openConnectionSettings()}
+               >
+-                Connect to a server
++                I already run My Agent somewhere else
+               </button>
+               <WelcomeNote />
+             </>
+@@ -424,6 +426,16 @@ function Startup({ state, launcher }: { state: StartupState; launcher: Launcher
+           >
+             Show startup log
+           </button>
++          {(failure.failure?.code === 'NOD_WSL_UNRESPONSIVE' ||
++            runtime?.failure?.code === 'NOD_WSL_UNRESPONSIVE') && (
++            <button
++              type="button"
++              disabled={working}
++              onClick={() => void run(() => desktop.quit())}
++            >
++              Restart later
++            </button>
++          )}
+           {(failure.needsWsl || runtime?.needsWsl) && (
+             <button
+               type="button"
+diff --git a/desktop/ui/startup.ts b/desktop/ui/startup.ts
+index a89f590..285028a 100644
+--- a/desktop/ui/startup.ts
++++ b/desktop/ui/startup.ts
+@@ -14,6 +14,7 @@ type RuntimeStatus = {
+   needsComputerReset?: boolean;
+   needsRuntimeArchive?: boolean;
+   needsServerConnection?: boolean;
++  failure?: { code?: string; message?: string; [key: string]: unknown };
+ };
+ 
+ export type Status = RuntimeStatus & {
+@@ -49,6 +50,7 @@ type Desktop = StartupFeedbackDesktop & {
+   chooseComputerDirectory(): Promise<Status>;
+   resetComputer(): Promise<Status>;
+   showStartupLog(): Promise<void>;
++  quit(): Promise<void>;
+   importRuntime(): Promise<Status | undefined>;
+   onStatus(listener: (status: Status) => void): (() => void) | undefined;
+   onPreferences(listener: (preferences: Preferences) => void): (() => void) | undefined;
+diff --git a/src/web/components/computer-notice.tsx b/src/web/components/computer-notice.tsx
+index 8e13f24..9633b78 100644
+--- a/src/web/components/computer-notice.tsx
++++ b/src/web/components/computer-notice.tsx
+@@ -80,7 +80,7 @@ export function ComputerNotice() {
+             disabled={busy}
+             onClick={() => setDismissed(message)}
+           >
+-            Not now
++            {runtime.failure?.code === 'NOD_WSL_UNRESPONSIVE' ? 'Restart later' : 'Not now'}
+           </Button>
+         </div>
+       </div>
+diff --git a/src/web/lib/desktop.ts b/src/web/lib/desktop.ts
+index b80f536..92f4f2d 100644
+--- a/src/web/lib/desktop.ts
++++ b/src/web/lib/desktop.ts
+@@ -50,6 +50,11 @@ export type DesktopStatus = {
+     needsStorage?: boolean;
+     needsComputerReset?: boolean;
+     needsRuntimeArchive?: boolean;
++    failure?: {
++      code?: string;
++      message?: string;
++      [key: string]: unknown;
++    };
+   };
+ };
+ 

@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "My Agent for Chrome",
+  "version": "0.1.2",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsr/km9lySGE8laroOOPhAt97pFHwDwOu4FkoZ9ObIrl67EmvAnvTkZyE4zgVvyiNLulVNlh8MydkCDyB3TKMTHaecyp9WT+i+i2ArqPB51VJ4Pwsc00thZ69H9NbyYTE7mDiB3u9bwqMP70aXIlkfdBi1XKkktqI1PSuWhsMyc20GgYTb3vPxWe1g/ha3vocLfZTRC/m3xiEHCz/JMMTIOVHp19XUUG+vZA+bxGcDIS2S5g2J13w2upCNTR6WbCSfRZdAYlnnmCBpAiIBeUlpbA97UAinGu+Bc2dA2jlhu6j/KgNLjco4TTIkUhQqsw7FIkasMp5B2484vxKYFaq+wIDAQAB",
+  "description": "Connect your Chrome browser to My Agent Desktop for signed-in web tasks.",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "activeTab",
+    "storage",
+    "webNavigation",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "My Agent for Chrome",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  }
+}

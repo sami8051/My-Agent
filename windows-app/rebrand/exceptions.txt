@@ -1,0 +1,39 @@
+# Reviewed exceptions for check.mjs.
+# Format: file-glob<TAB>text-regex<TAB>reason
+# One line per reviewed exception, each with its reason.
+
+# The connectable n8n app (allowed by the design: n8n as an app one can connect).
+dist/web/assets/bootstrap-*.js	n8n:\{name:`n8n`,description:	"n8n is the connectable app name (allowed by the design)."
+dist/web/assets/chat-*.js	n8n:\{name:`n8n`,domains:\[`n8n\.io`,`n8n\.cloud`\]\}	"n8n app name and domains used to detect the connectable n8n app."
+dist/web/assets/app-discovery-dialog-*.js	service===`n8n`\?`https://you\.app\.n8n\.cloud`	"Placeholder address shown only when connecting the n8n app."
+dist/web/assets/n8n-canvas-*.js	@n8n/n8n-nodes-langchain|n8n-nodes-base	"Internal node type prefixes of the connectable n8n app's workflow viewer."
+dist/web/assets/n8n-canvas-*.js	`Open in n8n`	"Button text in the connectable n8n app's workflow viewer."
+
+# The n8n connection service for apps, named in the privacy text (allowed by the design).
+dist/web/assets/browser-notifications-*.js	managed app calls pass through n8n's connection service	"Privacy text names the n8n connection service for apps, as required."
+dist/web/assets/browser-notifications-*.js	n8n's default connection service uses Composio	"Privacy text names the n8n connection service for apps, as required."
+
+# File format name kept so n8n workflow files are recognised.
+dist/web/assets/artifacts-*.js	n8n.{1,4}json	"n8n workflow file extension in a download name; technical file format."
+
+# Connection-service disclosure shown before the owner connects an app.
+dist/web/assets/app-connection-dialog-*.js	This connection uses n8n’s default connection service, which uses Composio	"Connection-service disclosure with n8n name and legal links before connecting an app, as required."
+dist/web/assets/connection-preview-*.js	Connections use n8n’s default connection service, which uses Composio	"Connection-service disclosure with n8n name and legal links before connecting an app, as required."
+
+# Task 2D: reviewed exceptions for the web text check (visible "Nod"/"nod").
+dist/web/assets/engine-name-*.js	Nod\(\['’\]s\)	"Pattern of the rename function that replaces engine text; never shown."
+dist/web/assets/emoji-catalog-*.js	n:\[`nod`,`yes`	"Emoji search keyword from the emoji list; never shown."
+dist/web/assets/meet-nods-*.js	character:`nod`	"Internal clay avatar id; never shown."
+dist/web/assets/workspace-*.js	character:`nod`	"Internal clay avatar id; never shown."
+dist/web/assets/presentation-*.js	verify the result on its site or in Nod	"Schema description for a card link field, read by the model; never shown to the owner."
+dist/web/assets/library-*.js	n8n.{1,4}json	"n8n workflow file extension in a download name; technical file format."
+
+# Task 2H: the About block shows the versions of My Agent, Nod and n8n (asked for).
+dist/web/assets/settings-*.js	label:`Nod version`,description:m\.nod\|\|`Unknown`\}	"About page version labels My Agent, Nod and n8n, as TASK-2H item 6 asks."
+dist/web/assets/settings-*.js	label:`n8n version`,description:m\.n8n\|\|`Not known yet`\}	"About page version labels My Agent, Nod and n8n, as TASK-2H item 6 asks."
+dist/windows/My Agent-*/resources/app/main/main.mjs	n8n: n8nVersion	"The About result keeps the field name n8n for the n8n version shown on the Settings page."
+
+# Task 2I: texts the assistant or the app says must not call it Nod (source guard).
+src/server/onboarding-suggestions.ts	\$\{'Nod'\}	"The database update pattern that rewrites the saved old greeting at engine start; never shown."
+src/web/lib/engine-name.ts	Nod\(\['’\]s\)	"The rename helper that replaces the old name in engine text; never shown."
+src/web/components/settings-preferences.tsx	label="Nod version"	"The About page version label for Nod, as TASK-2H item 6 asks."

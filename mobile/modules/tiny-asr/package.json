@@ -1,0 +1,7 @@
+{
+  "name": "tiny-asr",
+  "version": "1.0.0",
+  "description": "On-phone speech to text with TinyASR (TASK-19T)",
+  "main": "index.ts",
+  "private": true
+}

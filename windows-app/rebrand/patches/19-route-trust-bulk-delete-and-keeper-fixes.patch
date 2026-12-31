@@ -1,0 +1,985 @@
+diff --git a/desktop/main/app-links.mjs b/desktop/main/app-links.mjs
+index 6de1de1..2269c4d 100644
+--- a/desktop/main/app-links.mjs
++++ b/desktop/main/app-links.mjs
+@@ -11,17 +11,8 @@ export function appOpenPath(value, pages) {
+ 
+ export function appWindowPath(pathname, pages) {
+   return (
++    Object.hasOwn(pages, pathname) ||
+     appOpenPath(`myagent://open${pathname}`, pages) !== null ||
+-    [
+-      '/onboarding',
+-      '/you',
+-      '/memory',
+-      '/trust',
+-      '/browser',
+-      '/privacy',
+-      '/privacy/',
+-      '/settings/skills',
+-    ].includes(pathname) ||
+     /^\/(vault|credentials|payments|approvals|browser-connect)\/[A-Za-z0-9_-]+\/?$/.test(
+       pathname,
+     ) ||
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 0f51f39..57b3bc7 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -80,6 +80,7 @@ import {
+ import { connectFlatpakPortal, createFlatpakUpdater } from './flatpak-update.mjs';
+ import { clearInstalledWindowsUpdates, startWindowsInstall } from './windows-update.mjs';
+ import { appOpenPath, appWindowPath } from './app-links.mjs';
++import { testProfilePageHook } from './test-profile-hook.mjs';
+ import { trustSystemCertificates } from './system-certificates.mjs';
+ import {
+   launchedInBackground,
+@@ -114,6 +115,7 @@ import {
+   currentKeeperUserId,
+   isKeeperStart,
+   keeperDecisionForProfile,
++  previewKeeperDecision,
+   normalStartKeeperBookkeeping,
+   readKeeperState,
+   writeStopMarker,
+@@ -3105,7 +3107,7 @@ async function openMyAppView(idInput, themeInput) {
+ }
+ 
+ function openAppPage(page) {
+-  if (quitting || !['/phones', '/my-apps'].includes(page)) return;
++  if (quitting || !Object.hasOwn(appPages, page) || !['/phones', '/library', '/my-apps'].includes(page)) return;
+   pendingPagePath = page;
+   if (!engineWindow || engineWindow.isDestroyed()) {
+     if (!onboardingCompleted) {
+@@ -3254,8 +3256,8 @@ async function saveRendererSettings(event, value) {
+           'Keep My Agent running could not be updated. Check My Agent in your computer’s login items, then try again.',
+         );
+     } catch (error) {
+-      if (value.onboardingPreferenceStep !== 'complete' || value.launchAtLogin !== true)
+-        throw error;
++      const continueOnboarding =
++        value.onboardingPreferenceStep === 'complete' && value.launchAtLogin === true;
+       if (typeof previousLogin === 'boolean') {
+         try {
+           await applyKeeperSetup({
+@@ -3268,6 +3270,7 @@ async function saveRendererSettings(event, value) {
+           });
+         } catch {}
+       }
++      if (!continueOnboarding) throw error;
+       value = { ...value };
+       delete value.launchAtLogin;
+       loginChanged = false;
+@@ -4534,6 +4537,81 @@ async function importRuntime(parent = setupWindow) {
+   return status;
+ }
+ 
++async function runTestProfilePages(hook) {
++  const result = { origin: hook.origin, routes: {}, errors: [] };
++  try {
++    const saved = await settings.get();
++    engineOrigin = hook.origin;
++    authToken = randomBytes(32).toString('base64url');
++    knownSecrets.add(authToken);
++    engineBound = true;
++    engineReady = true;
++    enginePreferencesReady = true;
++    onboardingCompleted = true;
++    welcomePassed = true;
++    status.phase = 'ready';
++    engine = { postMessage() {}, on() {}, kill() {}, killed: false };
++    applyPreferences(saved);
++    try {
++      await startPhoneAccess();
++    } catch (error) {
++      result.errors.push(`phone access: ${error?.message || error}`);
++    }
++    const window = new BrowserWindow({
++      show: false,
++      width: 1000,
++      height: 800,
++      webPreferences: {
++        preload: join(desktopRoot, 'preload', 'engine.cjs'),
++        ...rendererSecurity,
++        partition: clientPartition,
++      },
++    });
++    engineWindow = window;
++    engineWindows.add(window);
++    await new Promise((resolve, reject) => {
++      window.webContents.once('did-finish-load', resolve);
++      window.webContents.once('did-fail-load', (_event, code, description) =>
++        reject(new Error(`The stand-in page failed to load (${code} ${description}).`)),
++      );
++      window.loadURL(`${hook.origin}/`).catch(reject);
++    });
++    for (const route of Object.keys(appPages)) {
++      try {
++        result.routes[route] = await window.webContents.executeJavaScript(
++          `(async () => {
++            const route = ${JSON.stringify(route)};
++            history.pushState({}, '', route);
++            await new Promise((resolve) => setTimeout(resolve, 25));
++            const out = { path: location.pathname };
++            try { out.phones = await window.myAgentDesktop.phones.state(); }
++            catch (error) { out.phonesError = String(error?.message || error); }
++            try { out.apps = await window.myAgentDesktop.apps.list(); }
++            catch (error) { out.appsError = String(error?.message || error); }
++            try {
++              out.settings = await window.nodDesktop.saveSettings({
++                theme: route.length % 2 === 0 ? 'light' : 'dark',
++              });
++            } catch (error) { out.settingsError = String(error?.message || error); }
++            try { out.preferences = await window.nodDesktop.getPreferences(); }
++            catch (error) { out.preferencesError = String(error?.message || error); }
++            return out;
++          })()`,
++          true,
++        );
++      } catch (error) {
++        result.routes[route] = { error: String(error?.message || error) };
++      }
++    }
++  } catch (error) {
++    result.errors.push(String(error?.stack || error?.message || error));
++  }
++  try {
++    await writeFile(hook.resultFile, `${JSON.stringify(result, null, 2)}\n`);
++  } catch {}
++  app.exit(0);
++}
++
+ const keeperMaintenance = process.argv.includes('--register-keeper')
+   ? 'register'
+   : process.argv.includes('--unregister-keeper')
+@@ -4560,14 +4638,15 @@ if (keeperMaintenance) {
+   }
+   if (!register) clearKeeperFiles(userData);
+   app.exit();
+-} else if (!app.requestSingleInstanceLock()) app.exit();
+-else if (
++} else if (
+   isKeeperStart(process.argv) &&
+-  keeperDecisionForProfile({ userData: app.getPath('userData'), now: Date.now() }).action !==
+-    'launch'
++  previewKeeperDecision({ userData: app.getPath('userData'), now: Date.now() }).action !== 'launch'
+ ) {
++  // A keeper run that will do nothing must not take the single-instance lock:
++  // at sign-in it could block the normal start that clears the stop marker.
+   app.exit();
+-} else if (process.argv.includes('--quit')) {
++} else if (!app.requestSingleInstanceLock()) app.exit();
++else if (process.argv.includes('--quit')) {
+   try {
+     writeStopMarker(app.getPath('userData'), 'quit', Date.now());
+   } catch {}
+@@ -4577,7 +4656,12 @@ else {
+   const keeperStarted = isKeeperStart(process.argv);
+   if (keeperStarted) {
+     try {
+-      keeperNoticePending = readKeeperState(app.getPath('userData')).notice === true;
++      const decision = keeperDecisionForProfile({
++        userData: app.getPath('userData'),
++        now: Date.now(),
++      });
++      if (decision.action !== 'launch') app.exit();
++      else keeperNoticePending = readKeeperState(app.getPath('userData')).notice === true;
+     } catch {}
+   } else {
+     try {
+@@ -5390,6 +5474,11 @@ else {
+           throw new Error('Choose a settings section.');
+         showSettings(section);
+       });
++      const pageHook = testProfilePageHook({ testProfile: testInstall, env: process.env });
++      if (pageHook) {
++        await runTestProfilePages(pageHook);
++        return;
++      }
+       try {
+         const saved = await settings.get();
+         await resumeState();
+diff --git a/desktop/main/test-profile-hook.mjs b/desktop/main/test-profile-hook.mjs
+new file mode 100644
+index 0000000..d5f0fc4
+--- /dev/null
++++ b/desktop/main/test-profile-hook.mjs
+@@ -0,0 +1,23 @@
++// Test-only hook for app/tests/real-app-pages.test.mjs. It exists only when
++// nodBuild.testProfile === true (the test-profile copy) and both test
++// environment values are set. A normal build always gets null and ignores it.
++export function testProfilePageHook({ testProfile = false, env = process.env } = {}) {
++  if (testProfile !== true) return null;
++  const origin = typeof env.MY_AGENT_TEST_STANDIN === 'string' ? env.MY_AGENT_TEST_STANDIN.trim() : '';
++  const resultFile =
++    typeof env.MY_AGENT_TEST_RESULT === 'string' ? env.MY_AGENT_TEST_RESULT.trim() : '';
++  if (!origin || !resultFile) return null;
++  let url;
++  try {
++    url = new URL(origin);
++  } catch {
++    return null;
++  }
++  if (
++    url.protocol !== 'http:' ||
++    !['127.0.0.1', 'localhost'].includes(url.hostname) ||
++    url.origin !== origin
++  )
++    return null;
++  return { origin, resultFile };
++}
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 30d4a75..abe63ab 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -52,7 +52,7 @@ ipcRenderer.on('nod:navigate', (_event, path) => {
+ const pageListeners = new Set();
+ let pendingPage;
+ ipcRenderer.on('myagent:page', (_event, page) => {
+-  if (page !== '/phones' && page !== '/my-apps') return;
++  if (page !== '/phones' && page !== '/my-apps' && page !== '/library') return;
+   if (!pageListeners.size) pendingPage = page;
+   else for (const listener of pageListeners) listener(page);
+ });
+diff --git a/desktop/test/settings.test.mjs b/desktop/test/settings.test.mjs
+index 7638f1e..24d6bcc 100644
+--- a/desktop/test/settings.test.mjs
++++ b/desktop/test/settings.test.mjs
+@@ -56,9 +56,11 @@ import {
+ import { createMacEncryption } from '../main/mac-encryption.mjs';
+ import { computerNames, replaceComputer, waitFor } from '../runtime/index.mjs';
+ import { appOpenPath, appWindowPath } from '../main/app-links.mjs';
++import * as keeper from '../main/myagent/keeper.mjs';
+ import { trustSystemCertificates } from '../main/system-certificates.mjs';
+ import { createStartupFeedbackClient } from '../main/feedback-client.mjs';
+ import appPages from '../../src/shared/app-pages.json' with { type: 'json' };
++import routeGroups from '../../src/shared/app-route-groups.json' with { type: 'json' };
+ import posthogHost from '../../src/shared/posthog-host.json' with { type: 'json' };
+ import { environmentSecrets } from '../../src/shared/environment-secrets.mjs';
+ import { createLiteralMasker } from '../../src/shared/literal-masks.mjs';
+@@ -117,7 +119,15 @@ test('external app links can only open named screens without action data', () =>
+ 
+ test('app windows keep their access on every in-app page and no other', () => {
+   const bot = `/bot/${randomUUID()}`;
+-  for (const path of [...Object.keys(appPages), '/settings/skills', bot, '/vault/item-id'])
++  const grouped = [
++    ...new Set([
++      ...routeGroups.sidebar,
++      ...routeGroups.settings,
++      ...routeGroups.workspace,
++      ...routeGroups.tray,
++    ]),
++  ];
++  for (const path of [...Object.keys(appPages), ...grouped, '/settings/skills', bot, '/vault/item-id'])
+     assert.equal(appWindowPath(path, appPages), true, path);
+   for (const path of [
+     '/bot/not-an-id',
+@@ -129,6 +139,19 @@ test('app windows keep their access on every in-app page and no other', () => {
+   ])
+     assert.equal(appWindowPath(path, appPages), false, path);
+   assert.equal(appOpenPath(`myagent://open${bot}`, appPages), null);
++  // One list is the source for all routes: side menu, Settings, workspace and tray.
++  for (const [group, routes] of Object.entries(routeGroups)) {
++    for (const path of routes) {
++      assert.equal(
++        Object.hasOwn(appPages, path),
++        true,
++        `${group} route is missing from app-pages.json: ${path}`,
++      );
++      assert.equal(appWindowPath(path, appPages), true, `${group} route is refused: ${path}`);
++    }
++  }
++  for (const path of ['/', '/library', '/phones', '/settings/phones'])
++    assert.equal(appWindowPath(path, appPages), true, `new page must stay trusted: ${path}`);
+ });
+ import {
+   createDesktopUpdater,
+@@ -732,6 +755,9 @@ async function runningDesktop(
+     return appSessions.get(partition);
+   };
+   const context = {
++    ...keeper,
++    applyKeeperPreference: async () => {},
++    testProfilePageHook: () => null,
+     readFileSync: (path) =>
+       JSON.stringify(path.endsWith('posthog-host.json') ? posthogHost : appPages),
+     appOpenPath,
+@@ -1208,7 +1234,10 @@ async function runningDesktop(
+       saveConnection,
+       engineRequest,
+       showConnectionSettings,
+-      launch: async () => { ${source.slice(source.lastIndexOf('      try {\n        const saved = await settings.get();'), source.indexOf('    })', source.lastIndexOf('      try {\n        const saved = await settings.get();')))} },
++      launch: async () => { ${source.slice(
++        source.lastIndexOf('      try {\n        const saved = await settings.get();'),
++        source.indexOf('\n    })', source.lastIndexOf('      try {\n        const saved = await settings.get();')),
++      )} },
+       settle: () => preparing ?? Promise.resolve(),
+       installRuntime: (installer) => lifecycle.install(installer, { warmup: false }),
+       close: async () => { quitting = true; await lifecycle.close(); await diagnosticWrites; },
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index e8210bb..beaafab 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -1,16 +1,29 @@
+ {
+   "/": "Chat",
++  "/library": "Library",
+   "/tasks": "Scheduled",
+-  "/apps": "Apps",
++  "/apps": "Connections",
++  "/phones": "Phones",
+   "/channels": "Channels",
+   "/usage": "Usage",
+   "/vault": "Vault",
+-  "/artifacts": "Artifacts",
++  "/artifacts": "Library",
++  "/my-apps": "Library",
++  "/new": "New chat",
+   "/settings": "Settings",
+   "/settings/notifications": "Settings > Notifications",
+   "/settings/models": "Settings > Models",
+   "/settings/voice": "Settings > Voice & audio",
+   "/settings/memory": "Settings > Memory",
++  "/settings/skills": "Settings > Skills",
+   "/settings/computer-use": "Settings > Computer use",
+-  "/settings/privacy": "Settings > Privacy & data"
++  "/settings/phones": "Settings > Phones",
++  "/settings/privacy": "Settings > Privacy & data",
++  "/onboarding": "Onboarding",
++  "/you": "You",
++  "/memory": "Memory",
++  "/trust": "Trust",
++  "/browser": "Browser",
++  "/privacy": "Privacy & data",
++  "/privacy/": "Privacy & data"
+ }
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+new file mode 100644
+index 0000000..bed67a2
+--- /dev/null
++++ b/src/shared/app-route-groups.json
+@@ -0,0 +1,46 @@
++{
++  "sidebar": ["/", "/library", "/tasks", "/apps", "/phones", "/channels", "/usage", "/vault"],
++  "settings": [
++    "/settings",
++    "/settings/notifications",
++    "/settings/models",
++    "/settings/voice",
++    "/settings/memory",
++    "/settings/skills",
++    "/settings/computer-use",
++    "/settings/phones",
++    "/settings/privacy",
++    "/usage",
++    "/vault"
++  ],
++  "workspace": [
++    "/",
++    "/library",
++    "/artifacts",
++    "/my-apps",
++    "/new",
++    "/tasks",
++    "/apps",
++    "/phones",
++    "/channels",
++    "/settings",
++    "/settings/notifications",
++    "/settings/models",
++    "/settings/voice",
++    "/settings/memory",
++    "/settings/skills",
++    "/settings/computer-use",
++    "/settings/phones",
++    "/settings/privacy",
++    "/usage",
++    "/vault",
++    "/onboarding",
++    "/you",
++    "/memory",
++    "/trust",
++    "/browser",
++    "/privacy",
++    "/privacy/"
++  ],
++  "tray": ["/phones"]
++}
+diff --git a/src/web/components/bots.css b/src/web/components/bots.css
+index 762d979..77d2570 100644
+--- a/src/web/components/bots.css
++++ b/src/web/components/bots.css
+@@ -593,10 +593,16 @@
+   }
+   .bot-nav {
+     flex-direction: row;
++    flex-wrap: wrap;
+     align-items: center;
+     gap: 8px;
+     min-width: 0;
+   }
++  .bot-select-result {
++    order: 3;
++    flex: 0 0 100%;
++    margin: 0;
++  }
+   .bot-brand {
+     width: auto;
+     flex: none;
+@@ -937,3 +943,80 @@
+ .presentation-pass .message-schedule {
+   margin-top: 8px;
+ }
++
++.bot-select-bar {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  padding: 2px 10px 6px;
++}
++.bot-select-toggle,
++.bot-select-delete {
++  min-height: 28px;
++  padding: 3px 8px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 6px;
++  background: none;
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 12px;
++  cursor: pointer;
++}
++.bot-select-toggle:hover,
++.bot-select-delete:hover:not(:disabled) {
++  background: var(--color-bg-strong);
++  color: var(--color-text);
++}
++.bot-select-toggle:focus-visible,
++.bot-select-delete:focus-visible,
++.bot-select-item:focus-visible {
++  outline: 2px solid var(--accent);
++  outline-offset: -2px;
++}
++.bot-select-delete:disabled {
++  opacity: 0.5;
++  cursor: default;
++}
++.bot-select-delete:not(:disabled) {
++  color: var(--destructive);
++  border-color: color-mix(in srgb, var(--destructive), transparent 55%);
++}
++.bot-select-result {
++  margin: 0 10px 6px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  overflow-wrap: anywhere;
++}
++.bot-select-item {
++  cursor: pointer;
++}
++.bot-tick {
++  display: inline-flex;
++  flex: none;
++  align-items: center;
++  justify-content: center;
++  width: 18px;
++  height: 18px;
++  border: 1px solid var(--color-border);
++  border-radius: 4px;
++  color: var(--primary-foreground);
++  background: var(--color-bg-raised);
++}
++.bot-select-item[aria-checked='true'] .bot-tick {
++  background: var(--primary);
++  border-color: var(--primary);
++}
++.sidebar-rail .bot-select-bar {
++  flex-direction: column;
++  padding-inline: 0;
++}
++.sidebar-rail :is(.bot-select-toggle, .bot-select-delete) {
++  width: 54px;
++  padding-inline: 0;
++  overflow: hidden;
++  white-space: nowrap;
++  font-size: 11px;
++}
++.sidebar-rail .bot-select-result {
++  display: none;
++}
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index 49d5f43..43af4b0 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -20,6 +20,7 @@ import { botActivity, botPath, botsChanged, toast, type Bot } from '../lib/bots'
+ import { clayRoles } from '../lib/clay-avatar';
+ import {
+   Blocks,
++  Check,
+   FileText,
+   LoaderCircle,
+   Plus,
+@@ -35,7 +36,6 @@ import { LiveLine } from './live-line';
+ import { sidebarItems } from '../lib/navigation';
+ import { Button, Dialog, DialogContent, DialogTitle, Loading } from '../ui/ui';
+ import { sortSchedules, sortWork, type WorkView } from './bot-work';
+-import { RemoveBotDialog } from './remove-bot-dialog';
+ import { usePageData } from '../hooks/use-page-data';
+ import { schedulesPath } from '../lib/schedule-reconciliation';
+ import { readUiPreference, writeUiPreference } from '../lib/ui-preferences';
+@@ -55,6 +55,12 @@ const BotPanelContent = lazy(() =>
+   import('./bot-settings').then((m) => ({ default: m.BotPanelContent })),
+ );
+ const WorkDialog = lazy(() => import('./work-dialog'));
++const BulkRemoveDialog = lazy(() =>
++  import('./bulk-remove-dialog').then((m) => ({ default: m.BulkRemoveDialog })),
++);
++const RemoveBotDialog = lazy(() =>
++  import('./remove-bot-dialog').then((m) => ({ default: m.RemoveBotDialog })),
++);
+ 
+ function plain(event: MouseEvent) {
+   return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0);
+@@ -304,7 +310,38 @@ export function BotNav({
+   const [menu, setMenu] = useState<{ bot: Bot; point: { x: number; y: number } }>();
+   const [editing, setEditing] = useState<Bot>();
+   const [removing, setRemoving] = useState<Bot>();
++  const [selecting, setSelecting] = useState(false);
++  const [selected, setSelected] = useState<Set<string>>(new Set());
++  const [bulkOpen, setBulkOpen] = useState(false);
++  const [bulkResult, setBulkResult] = useState('');
+   const ids = bots.map((bot) => bot.id).join();
++  const selectedBots = bots.filter((bot) => selected.has(bot.id));
++  const toggleSelecting = () => {
++    setBulkResult('');
++    setSelecting((value) => !value);
++    setSelected(new Set());
++    setBulkOpen(false);
++  };
++  const toggleSelected = (id: string) => {
++    setBulkResult('');
++    setSelected((current) => {
++      const next = new Set(current);
++      if (next.has(id)) next.delete(id);
++      else next.add(id);
++      return next;
++    });
++  };
++  useEffect(() => {
++    const idSet = new Set(bots.map((bot) => bot.id));
++    setSelected((current) => {
++      const next = new Set([...current].filter((id) => idSet.has(id)));
++      return next.size === current.size ? current : next;
++    });
++    if (!bots.length) {
++      setSelecting(false);
++      setBulkOpen(false);
++    }
++  }, [ids]);
+   const list = useRef<HTMLUListElement>(null);
+   const rowTops = useRef(new Map<string, number>());
+   useLayoutEffect(() => {
+@@ -404,6 +441,31 @@ export function BotNav({
+       {bots.length > 0 && (
+         <>
+           <hr className="bot-divider" aria-hidden="true" />
++          <div className="bot-select-bar">
++            <button
++              type="button"
++              className="bot-select-toggle"
++              aria-pressed={selecting}
++              onClick={toggleSelecting}
++            >
++              {selecting ? 'Cancel' : 'Select'}
++            </button>
++            {selecting && (
++              <button
++                type="button"
++                className="bot-select-delete"
++                disabled={selectedBots.length === 0}
++                onClick={() => setBulkOpen(true)}
++              >
++                Delete ({selectedBots.length})
++              </button>
++            )}
++          </div>
++          {bulkResult && (
++            <p className="bot-select-result" role="status">
++              {bulkResult}
++            </p>
++          )}
+           <BotScroll>
+             <ul className="bot-list" ref={list}>
+               {bots.map((bot) => {
+@@ -416,31 +478,18 @@ export function BotNav({
+                     data-bot-id={bot.id}
+                     className={fresh.has(bot.id) ? 'bot-fresh' : ''}
+                   >
+-                    <Tooltip
+-                      content={rail ? bot.name : undefined}
+-                      detail={botLine(bot)}
+-                      side="right"
+-                    >
+-                      <a
+-                        href={botPath(bot.id)}
+-                        className="bot-item"
+-                        aria-current={active ? 'page' : undefined}
+-                        onClick={chatLink(botPath(bot.id))}
+-                        onContextMenu={(event) => {
+-                          event.preventDefault();
+-                          openMenu(bot, { x: event.clientX, y: event.clientY });
+-                        }}
+-                        onKeyDown={(event: KeyboardEvent) => {
+-                          if (
+-                            event.key !== 'ContextMenu' &&
+-                            !(event.shiftKey && event.key === 'F10')
+-                          )
+-                            return;
+-                          event.preventDefault();
+-                          const box = event.currentTarget.getBoundingClientRect();
+-                          openMenu(bot, { x: box.left + 24, y: box.bottom });
+-                        }}
++                    {selecting ? (
++                      <button
++                        type="button"
++                        className="bot-item bot-select-item"
++                        role="checkbox"
++                        aria-checked={selected.has(bot.id)}
++                        aria-label={`Select ${bot.name}`}
++                        onClick={() => toggleSelected(bot.id)}
+                       >
++                        <span className="bot-tick" aria-hidden="true">
++                          {selected.has(bot.id) && <Check size={14} />}
++                        </span>
+                         <BotAvatar
+                           name={bot.name}
+                           avatar={bot.avatar}
+@@ -450,23 +499,62 @@ export function BotNav({
+                         />
+                         <span className="bot-meta">
+                           <span className="bot-name">{bot.name}</span>
+-                          <span className={`bot-sub${isUnread ? ' bot-sub-unread' : ''}`}>
+-                            {bot.status === 'working' ? (
+-                              <LiveLine item={live} history={false} />
+-                            ) : (
+-                              botLine(bot)
+-                            )}
+-                          </span>
++                          <span className="bot-sub">{botLine(bot)}</span>
+                         </span>
+-                        {bot.status === 'working' && <span className="sr-only">Working</span>}
+-                        {bot.status === 'needs_you' && <span className="sr-only">Needs you</span>}
+-                        {isUnread && (
+-                          <span className="bot-dot" style={dotColor(bot.avatar)}>
+-                            <span className="sr-only">Unread</span>
++                      </button>
++                    ) : (
++                      <Tooltip
++                        content={rail ? bot.name : undefined}
++                        detail={botLine(bot)}
++                        side="right"
++                      >
++                        <a
++                          href={botPath(bot.id)}
++                          className="bot-item"
++                          aria-current={active ? 'page' : undefined}
++                          onClick={chatLink(botPath(bot.id))}
++                          onContextMenu={(event) => {
++                            event.preventDefault();
++                            openMenu(bot, { x: event.clientX, y: event.clientY });
++                          }}
++                          onKeyDown={(event: KeyboardEvent) => {
++                            if (
++                              event.key !== 'ContextMenu' &&
++                              !(event.shiftKey && event.key === 'F10')
++                            )
++                              return;
++                            event.preventDefault();
++                            const box = event.currentTarget.getBoundingClientRect();
++                            openMenu(bot, { x: box.left + 24, y: box.bottom });
++                          }}
++                        >
++                          <BotAvatar
++                            name={bot.name}
++                            avatar={bot.avatar}
++                            status={bot.status}
++                            paused={bot.status === 'idle'}
++                            bleed={navBleed}
++                          />
++                          <span className="bot-meta">
++                            <span className="bot-name">{bot.name}</span>
++                            <span className={`bot-sub${isUnread ? ' bot-sub-unread' : ''}`}>
++                              {bot.status === 'working' ? (
++                                <LiveLine item={live} history={false} />
++                              ) : (
++                                botLine(bot)
++                              )}
++                            </span>
+                           </span>
+-                        )}
+-                      </a>
+-                    </Tooltip>
++                          {bot.status === 'working' && <span className="sr-only">Working</span>}
++                          {bot.status === 'needs_you' && <span className="sr-only">Needs you</span>}
++                          {isUnread && (
++                            <span className="bot-dot" style={dotColor(bot.avatar)}>
++                              <span className="sr-only">Unread</span>
++                            </span>
++                          )}
++                        </a>
++                      </Tooltip>
++                    )}
+                   </li>
+                 );
+               })}
+@@ -516,7 +604,24 @@ export function BotNav({
+         </Suspense>
+       )}
+       {removing && (
+-        <RemoveBotDialog key={removing.id} bot={removing} onClose={() => setRemoving(undefined)} />
++        <Suspense fallback={null}>
++          <RemoveBotDialog key={removing.id} bot={removing} onClose={() => setRemoving(undefined)} />
++        </Suspense>
++      )}
++      {bulkOpen && selectedBots.length > 0 && (
++        <Suspense fallback={null}>
++          <BulkRemoveDialog
++            key={selectedBots.map((bot) => bot.id).join(',')}
++            bots={selectedBots}
++            onClose={() => setBulkOpen(false)}
++            onFinished={({ summary, failed }) => {
++              setBulkResult(summary);
++              setSelected(new Set());
++              setBulkOpen(false);
++              if (!failed) setSelecting(false);
++            }}
++          />
++        </Suspense>
+       )}
+     </nav>
+   );
+diff --git a/src/web/components/bulk-remove-dialog.tsx b/src/web/components/bulk-remove-dialog.tsx
+new file mode 100644
+index 0000000..c15ffe8
+--- /dev/null
++++ b/src/web/components/bulk-remove-dialog.tsx
+@@ -0,0 +1,59 @@
++import { useState } from 'react';
++import { errorMessage } from '../lib/api';
++import { botsChanged, toast, type Bot } from '../lib/bots';
++import { bulkDeleteQuestion, bulkDeleteSummary } from '../lib/chat-delete';
++import { mainChatNavigate } from '../lib/chat-delete-nav';
++import { Button, Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/ui';
++import { deleteChat } from './remove-bot-dialog';
++
++/** One question for several chats; each delete is its own request and report. */
++export function BulkRemoveDialog({
++  bots,
++  onClose,
++  onFinished,
++}: {
++  bots: Bot[];
++  onClose(): void;
++  onFinished(result: { summary: string; failed: number }): void;
++}) {
++  const [busy, setBusy] = useState(false);
++  const question = bulkDeleteQuestion(bots.map((bot) => bot.name));
++  async function remove() {
++    if (busy || bots.length === 0) return;
++    setBusy(true);
++    const deleted: string[] = [];
++    const failed: Array<{ name: string; reason: string }> = [];
++    let currentDeleted = false;
++    for (const bot of bots) {
++      try {
++        await deleteChat(bot.id);
++        deleted.push(bot.name);
++        if (window.location.pathname === `/bot/${bot.id}`) currentDeleted = true;
++      } catch (cause) {
++        failed.push({ name: bot.name, reason: errorMessage(cause) });
++      }
++    }
++    if (deleted.length) botsChanged();
++    const summary = bulkDeleteSummary(deleted, failed);
++    toast(summary);
++    if (currentDeleted) mainChatNavigate();
++    setBusy(false);
++    onFinished({ summary, failed: failed.length });
++  }
++  return (
++    <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
++      <DialogContent className="delete-plan-dialog" role="alertdialog">
++        <DialogTitle>{question.title}</DialogTitle>
++        <DialogDescription>{question.body}</DialogDescription>
++        <div className="delete-plan-actions">
++          <Button variant="ghost" disabled={busy} onClick={onClose}>
++            {question.cancelLabel}
++          </Button>
++          <Button variant="destructive" disabled={busy} onClick={() => void remove()}>
++            {busy ? 'Deleting…' : question.deleteLabel}
++          </Button>
++        </div>
++      </DialogContent>
++    </Dialog>
++  );
++}
+diff --git a/src/web/components/settings-nav.tsx b/src/web/components/settings-nav.tsx
+index 1339a65..80500dc 100644
+--- a/src/web/components/settings-nav.tsx
++++ b/src/web/components/settings-nav.tsx
+@@ -34,7 +34,10 @@ const sectionIcons = {
+   usage: Gauge,
+   vault: Vault,
+ };
+-const sections = settingsSections.map((item) => ({ ...item, icon: sectionIcons[item.id] }));
++const sections = settingsSections.map((item) => ({
++  ...item,
++  icon: sectionIcons[item.id as keyof typeof sectionIcons],
++}));
+ const groups = [
+   sections.filter((item) => item.id !== 'usage' && item.id !== 'vault'),
+   sections.filter((item) => item.id === 'usage' || item.id === 'vault'),
+diff --git a/src/web/components/settings-preferences.tsx b/src/web/components/settings-preferences.tsx
+index ec915f5..572b8f4 100644
+--- a/src/web/components/settings-preferences.tsx
++++ b/src/web/components/settings-preferences.tsx
+@@ -350,6 +350,7 @@ export function GeneralPreferences({
+       {desktop && native.settings && (
+         <section className="account-region" aria-labelledby={`${id}-desktop`}>
+           <h3 id={`${id}-desktop`}>Desktop app</h3>
++          {native.error && <Notice kind="error">{native.error}</Notice>}
+           <SettingRow
+             label="Keep My Agent running"
+             description="Starts My Agent when you sign in and brings it back if it stops."
+diff --git a/src/web/lib/app-cards.ts b/src/web/lib/app-cards.ts
+index f3894b4..4bcdf5b 100644
+--- a/src/web/lib/app-cards.ts
++++ b/src/web/lib/app-cards.ts
+@@ -1,7 +1,7 @@
+ // App cards in the chat: reads links to app pages from an answer and matches
+ // an answer back to an app when the assistant forgot the link. Same rules as
+ // the phone app (mobile/src/lib/app-cards.ts).
+-import { extractAnswerAppLinks } from './answer-links';
++import { extractAnswerAppLinks } from './answer-links.ts';
+ 
+ export interface AppLike {
+   id: string;
+diff --git a/src/web/lib/chat-delete.ts b/src/web/lib/chat-delete.ts
+index 00a5bf3..c0ff165 100644
+--- a/src/web/lib/chat-delete.ts
++++ b/src/web/lib/chat-delete.ts
+@@ -14,11 +14,11 @@ export interface DeleteChatQuestion {
+ 
+ /** One question for deleting a chat; says exactly what the server does. */
+ export function deleteChatQuestion(name: string, working: boolean): DeleteChatQuestion {
+-  const stops = working ? 'Its work stops now.' : 'Its work stops.';
++  const stops = working ? 'Now its work stops.' : 'Its work stops.';
+   return {
+     title: `Delete “${name}”?`,
+     body:
+-      `It disappears from My Agent, its work stops and its schedules are switched off. ` +
++      `It disappears from My Agent and its schedules are switched off. ` +
+       `Files, apps and notes it saved stay. ${stops} This cannot be undone.`,
+     cancelLabel: 'Cancel',
+     deleteLabel: 'Delete',
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index 51dd84b..8a928e0 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -1,13 +1,23 @@
+-export const sidebarItems = [
+-  { path: '/', label: 'Chat', key: '1' },
+-  { path: '/library', label: 'Library', key: '7' },
+-  { path: '/tasks', label: 'Scheduled', key: '2' },
+-  { path: '/apps', label: 'Connections', key: '3' },
+-  { path: '/phones', label: 'Phones', key: '8' },
+-  { path: '/channels', label: 'Channels', key: '4' },
+-  { path: '/usage', label: 'Usage', key: '5' },
+-  { path: '/vault', label: 'Vault', key: '6' },
+-] as const;
++import { appPages } from '../../shared/app-links';
++import sidebarRoutes from '../../shared/app-route-groups.json' with { type: 'json' };
++
++const sidebarKeys: Record<string, string> = {
++  '/': '1',
++  '/library': '7',
++  '/tasks': '2',
++  '/apps': '3',
++  '/phones': '8',
++  '/channels': '4',
++  '/usage': '5',
++  '/vault': '6',
++};
++
++export const sidebarItems = (sidebarRoutes.sidebar as string[]).map((path) => {
++  const route = path as keyof typeof appPages;
++  const label = appPages[route];
++  if (!label) throw new Error(`Side menu route is missing from app-pages.json: ${path}`);
++  return { path: route, label, key: sidebarKeys[path] ?? '' };
++});
+ 
+ type NavigationGuard = (path: string, proceed: () => void) => boolean;
+ let navigationGuard: NavigationGuard | null = null;
+diff --git a/src/web/lib/settings-sections.ts b/src/web/lib/settings-sections.ts
+index 05586be..85973b3 100644
+--- a/src/web/lib/settings-sections.ts
++++ b/src/web/lib/settings-sections.ts
+@@ -1,20 +1,28 @@
+-export const settingsSections = [
+-  { id: 'general', label: 'General', path: '/settings' },
+-  { id: 'notifications', label: 'Notifications', path: '/settings/notifications' },
+-  { id: 'models', label: 'Models', path: '/settings/models' },
+-  { id: 'voice', label: 'Voice & audio', path: '/settings/voice' },
+-  { id: 'memory', label: 'Memory', path: '/settings/memory' },
+-  { id: 'skills', label: 'Skills', path: '/settings/skills' },
+-  {
+-    id: 'computer',
+-    label: 'Computer use',
+-    path: '/settings/computer-use',
+-  },
+-  { id: 'phones', label: 'Phones', path: '/settings/phones' },
+-  { id: 'privacy', label: 'Privacy & data', path: '/settings/privacy' },
+-  { id: 'usage', label: 'Usage', path: '/usage' },
+-  { id: 'vault', label: 'Vault', path: '/vault' },
+-] as const;
++import { appPages } from '../../shared/app-links';
++import settingsRoutes from '../../shared/app-route-groups.json' with { type: 'json' };
++import type { AccountTab } from '../components/account-menu';
++
++const sectionIds: Record<string, string> = {
++  '/settings': 'general',
++  '/settings/notifications': 'notifications',
++  '/settings/models': 'models',
++  '/settings/voice': 'voice',
++  '/settings/memory': 'memory',
++  '/settings/skills': 'skills',
++  '/settings/computer-use': 'computer',
++  '/settings/phones': 'phones',
++  '/settings/privacy': 'privacy',
++  '/usage': 'usage',
++  '/vault': 'vault',
++};
++
++export const settingsSections = (settingsRoutes.settings as string[]).map((path) => {
++  const route = path as keyof typeof appPages;
++  const full = appPages[route];
++  if (!full) throw new Error(`Settings route is missing from app-pages.json: ${path}`);
++  const label = (full.startsWith('Settings > ') ? full.slice('Settings > '.length) : full) as AccountTab;
++  return { id: sectionIds[path] ?? '', label, path: route };
++});
+ 
+ export function isSettingsPage(path: string) {
+   return settingsSections.some((section) => section.path === path);
+diff --git a/vite.config.ts b/vite.config.ts
+index 796d649..35e7fe6 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -136,7 +136,8 @@ function startupAssets(): Plugin {
+       for (const key of Object.keys(bundle))
+         if (/^assets\/clay(?:-worker)?-[\w-]+\.js$/.test(key)) files.add(key);
+       // Task 2D: +1 KB for the Library, the one-click new chat and the app cards.
+-      await measure('chat', files, 1_790_000, 486_000);
++      // Task 2E: +1 KB for the bulk delete bar and the result line.
++      await measure('chat', files, 1_790_000, 487_000);
+       const analytics = chunks.find((chunk) =>
+         /[\\/]web[\\/]lib[\\/]analytics-client\.ts$/.test(chunk.facadeModuleId ?? ''),
+       );

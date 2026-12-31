@@ -1,0 +1,1344 @@
+// HTTP client for the Nod v0.11.4 API (see API.md).
+// Uses expo/fetch and always sends Authorization: Bearer <token>.
+// Never sends cookies or Origin, and never puts the token in a URL.
+
+import type { FullReminder } from '../lib/reminders-plan.ts';
+import type {
+  MediaJob,
+  MediaKeyStatus,
+  MediaKind,
+  MediaModel,
+  MediaSettings,
+} from '../lib/make.ts';
+import type {
+  AppState,
+  Artifact,
+  ArtifactEntry,
+  ArtifactSort,
+  ArtifactType,
+  Bot,
+  CatalogApp,
+  Connection,
+  ConnectResponse,
+  ArtifactVersion,
+  MemoryArea,
+  MemoryUpdate,
+  MemoryView,
+  Message,
+  MessageHistoryPage,
+  ModelSelection,
+  ModelsResponse,
+  OAuthStartResponse,
+  OAuthStatusResponse,
+  ScheduleIdea,
+  Schedule,
+  ScheduleHistory,
+  ChannelsAnswer,
+  CurrentBrowser,
+  SubmitMessageRequest,
+  SubmitMessageResponse,
+  TaskDetail,
+  TrustEntriesResponse,
+  WorkUsageResponse,
+} from './types';
+import { serverUrlFor } from '../lib/address.ts';
+import type { BrowserHandoffInput } from '../lib/browser.ts';
+import { newChatBody } from '../lib/chat-avatar.ts';
+import { renameEngineText, renameServerAnswer } from '../lib/engine-name.ts';
+import { uuidv4 } from '../lib/ids.ts';
+import {
+  MY_APPS_API,
+  MY_APPS_PREFIX,
+  APP_DELETED_MESSAGE,
+  NOT_SET_UP_MESSAGE,
+  WRONG_MY_APPS_KEY_MESSAGE,
+  bytesToBase64,
+  classifyMyAppsFailure,
+  parseMyAppDetail,
+  parseMyAppItems,
+  parseMyAppReminders,
+  parseMyAppsChanges,
+  parseMyAppsLayout,
+  parseMyAppsList,
+  type MyAppDetailAnswer,
+  type MyAppItemsAnswer,
+  type MyAppLayoutAnswer,
+  type MyAppLayoutRecord,
+  type MyAppRemindersAnswer,
+  type MyAppsListAnswer,
+} from '../lib/my-apps-api.ts';
+import {
+  FILE_READ_ERROR_MESSAGE,
+  FORM_PREPARE_ERROR_MESSAGE,
+  buildAudioForm,
+  buildUploadForm,
+  hasInvalidFormPart,
+  isFileReadError,
+  isPreRequestFailure,
+  makeFilePart,
+  type FilePart,
+  type ReadableSource,
+} from '../lib/upload-part.ts';
+
+export type ApiErrorKind = 'auth' | 'forbidden' | 'not_reachable' | 'http' | 'no_model' | 'file';
+
+export class ApiError extends Error {
+  readonly kind: ApiErrorKind;
+  readonly status: number | null;
+  /** Engine error code such as interaction_closed or question_not_found. */
+  readonly code: string | null;
+  constructor(kind: ApiErrorKind, message: string, status: number | null = null, code: string | null = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.kind = kind;
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export type MyAppsErrorKind = 'not_set_up' | 'wrong_key' | 'not_reachable' | 'timeout' | 'http' | 'conflict' | 'deleted';
+
+/** My apps failure that never signs the owner out of My Agent. */
+export class MyAppsError extends Error {
+  readonly kind: MyAppsErrorKind;
+  readonly status: number | null;
+  constructor(kind: MyAppsErrorKind, message: string, status: number | null = null) {
+    super(message);
+    this.name = 'MyAppsError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+export const MY_APPS_TIMEOUT_MESSAGE = 'My apps took too long to answer. Try again.';
+export const MY_APPS_BAD_ANSWER_MESSAGE = 'My apps sent an answer the app could not read. Try again.';
+
+export const NOT_REACHABLE_MESSAGE =
+  'Your PC is not reachable. Check that My Agent is running, this phone is on the same network, and the address is correct.';
+export const WRONG_TOKEN_MESSAGE = 'Wrong access key. Check the access key in My Agent and try again.';
+export const HOST_NOT_PERMITTED_MESSAGE = 'This host is not permitted.';
+export const NO_MODEL_MESSAGE = 'No model is connected. Open Model to sign in or add a key.';
+
+export interface SessionSource {
+  baseUrl: string;
+  token: string;
+}
+
+export interface UploadFile {
+  uri: string;
+  name: string;
+  type: string;
+}
+
+export interface ArtifactQuery {
+  before?: string;
+  q?: string;
+  type?: ArtifactType | '';
+  sort?: ArtifactSort | '';
+}
+
+/** The PC answers 429 with this text when the saved key is wrong and its wrong-key pause is active. */
+export const WRONG_KEYS_PAUSED_TEXT = 'Too many wrong keys';
+
+/** A 429 whose text is the wrong-key pause is a refused key, like 401. Other 429 answers stay as they are. */
+export function isPausedWrongKeyAnswer(status: number, serverText: string | undefined): boolean {
+  if (status !== 429) return false;
+  const text = serverText?.trim() ?? '';
+  return text.toLowerCase().includes(WRONG_KEYS_PAUSED_TEXT.toLowerCase());
+}
+
+export function mapStatusError(
+  status: number,
+  serverText: string | undefined,
+  code: string | null = null,
+): ApiError {
+  const text = serverText?.trim();
+  if (status === 401) return new ApiError('auth', text || WRONG_TOKEN_MESSAGE, status, code);
+  if (isPausedWrongKeyAnswer(status, text)) {
+    return new ApiError('auth', text || WRONG_TOKEN_MESSAGE, status, code);
+  }
+  if (status === 403) return new ApiError('forbidden', text || HOST_NOT_PERMITTED_MESSAGE, status, code);
+  if (status === 503) return new ApiError('no_model', text || NO_MODEL_MESSAGE, status, code);
+  return new ApiError('http', text || `The server answered with ${status}. Try again.`, status, code);
+}
+
+interface ErrorInfo {
+  text?: string;
+  code: string | null;
+}
+
+async function readErrorInfo(response: Response): Promise<ErrorInfo> {
+  try {
+    const text = await response.text();
+    if (!text) return { code: null };
+    try {
+      const payload = JSON.parse(text) as { error?: unknown; code?: unknown };
+      const code = typeof payload.code === 'string' && payload.code.trim() ? payload.code.trim() : null;
+      if (typeof payload.error === 'string' && payload.error.trim()) {
+        return { text: renameEngineText(payload.error.trim()), code };
+      }
+      return { code };
+    } catch {
+      // Not JSON: fall back to plain text when it looks short.
+    }
+    return { text: text.length < 300 ? renameEngineText(text.trim()) : undefined, code: null };
+  } catch {
+    return { code: null };
+  }
+}
+
+export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
+let sharedExpoFetch: FetchLike | null = null;
+
+async function loadExpoFetch(): Promise<FetchLike> {
+  if (!sharedExpoFetch) {
+    const module = await import('expo/fetch');
+    sharedExpoFetch = module.fetch as unknown as FetchLike;
+  }
+  return sharedExpoFetch;
+}
+
+/** One place owns the `/my-apps/api` prefix of every My apps call. */
+export function myAppsPath(path: string): string {
+  return `${MY_APPS_API}${path}`;
+}
+
+/** The health check is outside `/my-apps/api`: `GET /my-apps/health`. */
+export function myAppsHealthPath(): string {
+  return `${MY_APPS_PREFIX}/health`;
+}
+
+/** Paths of the My apps service. Its errors keep their own rule and never sign My Agent out. */
+function isMyAppsPath(path: string): boolean {
+  return path === MY_APPS_PREFIX || path.startsWith(`${MY_APPS_PREFIX}/`);
+}
+
+export class ApiClient {
+  private readonly session: () => SessionSource | null;
+  private readonly fetchImpl: FetchLike | null;
+  private readonly onAuthRefused: (() => void) | null;
+
+  constructor(
+    session: () => SessionSource | null,
+    fetchImpl: FetchLike | null = null,
+    onAuthRefused: (() => void) | null = null,
+  ) {
+    this.session = session;
+    this.fetchImpl = fetchImpl;
+    this.onAuthRefused = onAuthRefused;
+  }
+
+  /** One place turns a failed response into an error and reports a refused key of My Agent. */
+  private responseError(status: number, info: ErrorInfo, myApps: boolean): ApiError {
+    const error = mapStatusError(status, info.text, info.code);
+    if (!myApps && error.kind === 'auth' && this.onAuthRefused) {
+      try {
+        this.onAuthRefused();
+      } catch {
+        // The caller still gets the auth error even if the listener fails.
+      }
+    }
+    return error;
+  }
+
+  private async send(url: string, init: RequestInit): Promise<Response> {
+    const impl = this.fetchImpl ?? (await loadExpoFetch());
+    return impl(url, init);
+  }
+
+  private requireSession(): SessionSource {
+    const session = this.session();
+    if (!session) throw new ApiError('auth', WRONG_TOKEN_MESSAGE, 401);
+    return session;
+  }
+
+  private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const session = this.requireSession();
+    return { Authorization: `Bearer ${session.token}`, ...extra };
+  }
+
+  /** Full URL for a server path. Only the connected server's origin is allowed. */
+  url(path: string): string {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, path);
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    return url;
+  }
+
+  async request<T>(
+    path: string,
+    options: {
+      method?: string;
+      body?: unknown;
+      form?: FormData;
+      signal?: AbortSignal;
+      allowNoModel?: boolean;
+    } = {},
+  ): Promise<T> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, path);
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    const method = options.method ?? (options.body !== undefined || options.form ? 'POST' : 'GET');
+    const headers = this.authHeaders({ Accept: 'application/json' });
+    let body: string | FormData | undefined;
+    if (options.form) {
+      body = options.form;
+    } else if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(options.body);
+    }
+    let response: Response;
+    try {
+      if (options.form && hasInvalidFormPart(options.form)) {
+        // A part expo/fetch cannot turn into bytes never leaves the phone.
+        throw new ApiError('http', FORM_PREPARE_ERROR_MESSAGE);
+      }
+      response = await this.send(url, {
+        method,
+        headers,
+        body: body as BodyInit | undefined,
+        signal: options.signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (options.signal?.aborted) throw error;
+      // A file that could not be read from the phone is not an unreachable PC.
+      if (isFileReadError(error)) throw new ApiError('file', FILE_READ_ERROR_MESSAGE);
+      // Any error thrown while the body was being prepared (before the request
+      // went out) is also not an unreachable PC.
+      if (isPreRequestFailure(error)) {
+        const text = error instanceof Error && error.message ? error.message : FORM_PREPARE_ERROR_MESSAGE;
+        throw new ApiError('http', text);
+      }
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, isMyAppsPath(path));
+    }
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    if (!text) return undefined as T;
+    try {
+      return renameServerAnswer(JSON.parse(text) as T);
+    } catch {
+      throw new ApiError('http', 'The server sent a reply the app could not read. Try again.', response.status);
+    }
+  }
+
+  // Connection test
+  getState(signal?: AbortSignal): Promise<AppState> {
+    return this.request<AppState>('/api/state', { signal });
+  }
+
+  // --- The agent's browser (TASK-18C B) -----------------------------------
+
+  /** GET /api/browser: the turn that uses the browser now, or null. */
+  getCurrentBrowser(signal?: AbortSignal): Promise<{ currentBrowser: CurrentBrowser | null }> {
+    return this.request<{ currentBrowser: CurrentBrowser | null }>('/api/browser', { signal });
+  }
+
+  /** GET /api/browser/screen: one PNG picture of the browser, with its captured time. */
+  async getBrowserScreen(signal?: AbortSignal): Promise<{
+    base64: string;
+    type: string;
+    capturedAt: string | null;
+    screenState: string | null;
+  }> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, '/api/browser/screen');
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'GET',
+        headers: this.authHeaders({ Accept: 'image/png,image/jpeg,image/*' }),
+        signal,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return {
+      base64: bytesToBase64(bytes),
+      type: response.headers.get('content-type') || 'image/png',
+      capturedAt: response.headers.get('X-Screen-Captured-At'),
+      screenState: response.headers.get('X-Screen-State'),
+    };
+  }
+
+  /** GET /api/browser-handoff/stream: the live picture of an open handoff (length-prefixed frames). */
+  async openBrowserHandoffStream(turnId: string, view: string, signal: AbortSignal): Promise<Response> {
+    const session = this.requireSession();
+    const query = new URLSearchParams({ turnId, view });
+    const url = serverUrlFor(session.baseUrl, `/api/browser-handoff/stream?${query.toString()}`);
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'GET',
+        headers: this.authHeaders({ Accept: 'application/octet-stream', 'Cache-Control': 'no-store' }),
+        signal,
+      });
+    } catch (error) {
+      if (signal.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    return response;
+  }
+
+  /** POST /api/browser-handoff: pointer, wheel, key or text input while the owner has control. */
+  browserHandoffInputs(
+    turnId: string,
+    inputs: BrowserHandoffInput[],
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; copiedText?: string }> {
+    return this.request<{ ok: boolean; copiedText?: string }>('/api/browser-handoff', {
+      method: 'POST',
+      body: { turnId, inputs },
+      signal,
+    });
+  }
+
+  /** POST /api/browser-handoff/frame-ack: confirms a shown frame and returns the page origin. */
+  ackBrowserHandoffFrame(
+    turnId: string,
+    view: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; origin?: string }> {
+    return this.request<{ ok: boolean; origin?: string }>('/api/browser-handoff/frame-ack', {
+      method: 'POST',
+      body: { turnId, view },
+      signal,
+    });
+  }
+
+  /** POST /api/browser-handoff/done: gives control back to My Agent. */
+  finishBrowserHandoff(turnId: string): Promise<{ ok: boolean; savableLogin?: { host: string } }> {
+    return this.request<{ ok: boolean; savableLogin?: { host: string } }>('/api/browser-handoff/done', {
+      method: 'POST',
+      body: { turnId },
+    });
+  }
+
+  /** POST /api/browser-handoff/save-login: keeps the typed login in the Vault when the server allows it. */
+  saveBrowserHandoffLogin(turnId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/browser-handoff/save-login', {
+      method: 'POST',
+      body: { turnId },
+    });
+  }
+
+  /** POST /api/browser-handoff/navigate: back or reload of the page. */
+  navigateBrowserHandoff(turnId: string, action: 'back' | 'reload'): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/browser-handoff/navigate', {
+      method: 'POST',
+      body: { turnId, action },
+    });
+  }
+
+  // Live updates
+  async openEvents(signal: AbortSignal): Promise<Response> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, '/api/events');
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    const response = await this.send(url, {
+      method: 'GET',
+      headers: this.authHeaders({ Accept: 'text/event-stream', 'Cache-Control': 'no-cache' }),
+      signal,
+    });
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    return response;
+  }
+
+  // Chat
+  getMessages(params: { before?: string; beforeId?: string; threadId?: string }): Promise<MessageHistoryPage> {
+    const query = new URLSearchParams();
+    if (params.before) query.set('before', params.before);
+    if (params.beforeId) query.set('beforeId', params.beforeId);
+    if (params.threadId) query.set('threadId', params.threadId);
+    const suffix = query.toString();
+    return this.request<MessageHistoryPage>(`/api/messages${suffix ? `?${suffix}` : ''}`);
+  }
+
+  getBotMessages(botId: string, params: { before?: string; beforeId?: string } = {}): Promise<MessageHistoryPage> {
+    const query = new URLSearchParams();
+    if (params.before) query.set('before', params.before);
+    if (params.beforeId) query.set('beforeId', params.beforeId);
+    const suffix = query.toString();
+    return this.request<MessageHistoryPage>(
+      `/api/bots/${encodeURIComponent(botId)}/messages${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  createBot(name: string, model?: ModelSelection | null, job?: string): Promise<Bot> {
+    const body: { name: string; model?: ModelSelection; job?: string } = newChatBody(name, model ?? null);
+    if (job !== undefined) body.job = job;
+    return this.request<Bot>('/api/bots', { method: 'POST', body });
+  }
+
+  updateBot(
+    id: string,
+    change: { name?: string; job?: string; instructions?: string; avatar?: string; model?: ModelSelection },
+  ): Promise<Bot> {
+    return this.request<Bot>(`/api/bots/${encodeURIComponent(id)}`, { method: 'PATCH', body: change });
+  }
+
+  deleteBot(id: string): Promise<{ ok?: boolean }> {
+    return this.request<{ ok?: boolean }>(`/api/bots/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  postMessage(payload: SubmitMessageRequest): Promise<SubmitMessageResponse> {
+    return this.request<SubmitMessageResponse>('/api/messages', { method: 'POST', body: payload });
+  }
+
+  // Search and jump to a message (TASK-17A items 2 and 3)
+  searchMessages(q: string, botId?: string): Promise<Array<Message & { snippet?: string }>> {
+    const query = new URLSearchParams();
+    query.set('q', q);
+    if (botId) query.set('botId', botId);
+    return this.request<Array<Message & { snippet?: string }>>(`/api/messages/search?${query.toString()}`);
+  }
+
+  getMessagesAround(id: string, params: { botId?: string; limit?: number } = {}): Promise<Message[]> {
+    const query = new URLSearchParams();
+    if (params.botId) query.set('botId', params.botId);
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    const suffix = query.toString();
+    return this.request<Message[]>(
+      `/api/messages/around/${encodeURIComponent(id)}${suffix ? `?${suffix}` : ''}`,
+    );
+  }
+
+  // Interactions, dismiss, pass and reactions
+  selectInteraction(
+    interactionId: string,
+    optionIds: string[],
+  ): Promise<{
+    interactionId: string;
+    status: string;
+    selectedOptionIds: string[];
+    alreadySelected: boolean;
+    submitted?: SubmitMessageResponse;
+  }> {
+    return this.request(`/api/interactions/${encodeURIComponent(interactionId)}/select`, {
+      method: 'POST',
+      body: { optionIds },
+    });
+  }
+
+  dismissInteraction(interactionId: string): Promise<{
+    interactionId: string;
+    status: string;
+    alreadyCancelled: boolean;
+  }> {
+    return this.request(`/api/interactions/${encodeURIComponent(interactionId)}/dismiss`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  dismissQuestion(messageId: string): Promise<{ messageId: string; status: string }> {
+    return this.request(`/api/messages/${encodeURIComponent(messageId)}/dismiss`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  reactToMessage(
+    messageId: string,
+    reaction: string | null,
+  ): Promise<{ ok: boolean; reaction: string | null }> {
+    return this.request(`/api/messages/${encodeURIComponent(messageId)}/reaction`, {
+      method: 'POST',
+      body: { reaction },
+    });
+  }
+
+  passMessage(messageId: string): Promise<{
+    botId: string;
+    alreadySent: boolean;
+    submitted: SubmitMessageResponse;
+  }> {
+    return this.request(`/api/messages/${encodeURIComponent(messageId)}/pass`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  // Start fresh (TASK-17A item 4)
+  restartContext(threadId: string, turnId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/conversation/restart-context', {
+      method: 'POST',
+      body: { threadId, turnId },
+    });
+  }
+
+  resetConversation(
+    threadId: string,
+    forget = false,
+  ): Promise<{ ok: boolean; threadId: string; previousThreadId: string }> {
+    return this.request<{ ok: boolean; threadId: string; previousThreadId: string }>(
+      '/api/conversation/reset',
+      { method: 'POST', body: forget ? { threadId, forget: true } : { threadId } },
+    );
+  }
+
+  // Link previews (TASK-17A item 6)
+  linkPreviewOpened(
+    url: string,
+    source: 'text' | 'preview' | 'tooltip' | 'player',
+  ): Promise<void> {
+    return this.request<void>('/api/link-preview/opened', { method: 'POST', body: { url, source } });
+  }
+
+  /**
+   * One file part expo/fetch accepts: an expo-file-system File (it has bytes(),
+   * for file:// and content:// addresses) with our file name and type in the
+   * part header (TASK-19D 1). A file that cannot be read throws ApiError 'file'
+   * with "This file could not be read".
+   */
+  private async filePart(file: UploadFile): Promise<FilePart> {
+    let source: ReadableSource;
+    try {
+      const module = await import('expo-file-system');
+      source = new module.File(file.uri) as unknown as ReadableSource;
+    } catch {
+      throw new ApiError('file', FILE_READ_ERROR_MESSAGE);
+    }
+    return makeFilePart(source, { name: file.name, type: file.type });
+  }
+
+  async postAudio(messageJson: SubmitMessageRequest, file: UploadFile): Promise<SubmitMessageResponse> {
+    // Exactly two parts, in this order: message, then file.
+    const part = await this.filePart(file);
+    const form = buildAudioForm(messageJson, part);
+    return this.request<SubmitMessageResponse>('/api/messages/audio', { method: 'POST', form });
+  }
+
+  stopThread(body: { botId?: string; all?: boolean } = {}): Promise<unknown> {
+    return this.request('/api/thread/stop', { method: 'POST', body });
+  }
+
+  async uploadFile(file: UploadFile): Promise<Artifact> {
+    const part = await this.filePart(file);
+    const form = buildUploadForm(part);
+    return this.request<Artifact>('/api/uploads', { method: 'POST', form });
+  }
+
+  // Files: metadata, versions, save and delete (TASK-17A item 7)
+  getArtifactMetadata(id: string): Promise<Artifact> {
+    return this.request<Artifact>(`/api/artifacts/${encodeURIComponent(id)}/metadata`);
+  }
+
+  getArtifactVersions(id: string): Promise<{ versions: ArtifactVersion[] }> {
+    return this.request<{ versions: ArtifactVersion[] }>(
+      `/api/artifacts/${encodeURIComponent(id)}/versions`,
+    );
+  }
+
+  /** Saves a new version (PUT /api/artifacts/:id). A stale version answers 409. */
+  saveArtifactVersion(
+    id: string,
+    file: { name: string; type: string; bytes: Uint8Array },
+  ): Promise<Artifact> {
+    const form = new FormData();
+    form.append('file', new Blob([file.bytes as unknown as BlobPart], { type: file.type }), file.name);
+    return this.request<Artifact>(`/api/artifacts/${encodeURIComponent(id)}`, { method: 'PUT', form });
+  }
+
+  deleteArtifact(id: string): Promise<{ ok?: boolean }> {
+    return this.request<{ ok?: boolean }>(`/api/artifacts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // Work (goals)
+  getTask(id: string): Promise<TaskDetail> {
+    return this.request<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`);
+  }
+
+  stopTask(id: string): Promise<unknown> {
+    return this.request(`/api/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} });
+  }
+
+  getSchedules(): Promise<Schedule[]> {
+    return this.request<Schedule[]>('/api/schedules');
+  }
+
+  /** Schedule ideas the server already gives, for the Suggested section of Tasks. */
+  getScheduleIdeas(): Promise<{ ideas: ScheduleIdea[] }> {
+    return this.request<{ ideas: ScheduleIdea[] }>('/api/schedules/ideas');
+  }
+
+  updateSchedule(id: string, body: { enabled: boolean; expectedRevision: number }): Promise<Schedule | unknown> {
+    return this.request(`/api/schedules/${encodeURIComponent(id)}`, { method: 'PATCH', body });
+  }
+
+  runSchedule(id: string): Promise<unknown> {
+    return this.request(`/api/schedules/${encodeURIComponent(id)}/run`, { method: 'POST', body: {} });
+  }
+
+  deleteSchedule(id: string): Promise<unknown> {
+    return this.request(`/api/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  // Schedule runs and channels
+  getScheduleRuns(): Promise<ScheduleHistory> {
+    return this.request<ScheduleHistory>('/api/schedule-runs');
+  }
+
+  getChannels(): Promise<ChannelsAnswer> {
+    return this.request<ChannelsAnswer>('/api/channels');
+  }
+
+  // Library
+  getArtifacts(query: ArtifactQuery): Promise<{ artifacts: ArtifactEntry[] }> {
+    const params = new URLSearchParams();
+    if (query.before) params.set('before', query.before);
+    if (query.q) params.set('q', query.q);
+    if (query.type) params.set('type', query.type);
+    if (query.sort) params.set('sort', query.sort);
+    const suffix = params.toString();
+    return this.request<{ artifacts: ArtifactEntry[] }>(`/api/artifacts${suffix ? `?${suffix}` : ''}`);
+  }
+
+  // Apps
+  getApps(): Promise<Connection[]> {
+    return this.request<Connection[]>('/api/apps');
+  }
+
+  getAppCatalog(): Promise<CatalogApp[]> {
+    return this.request<CatalogApp[]>('/api/apps/catalog');
+  }
+
+  connectApp(slug: string): Promise<ConnectResponse> {
+    return this.request<ConnectResponse>(`/api/apps/${encodeURIComponent(slug)}/connect`, {
+      method: 'POST',
+      body: { returnTo: 'window' },
+    });
+  }
+
+  disconnectApp(slug: string, connectionId: string): Promise<unknown> {
+    return this.request(
+      `/api/apps/${encodeURIComponent(slug)}/accounts/${encodeURIComponent(connectionId)}/disconnect`,
+      { method: 'POST', body: {} },
+    );
+  }
+
+  // Memory
+  getMemory(): Promise<MemoryView> {
+    return this.request<MemoryView>('/api/memory');
+  }
+
+  editNote(area: MemoryArea, slug: string, text: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(
+      `/api/memory/notes/${encodeURIComponent(area)}/${encodeURIComponent(slug)}`,
+      { method: 'PATCH', body: { text } },
+    );
+  }
+
+  forgetNote(area: MemoryArea, slug: string): Promise<MemoryUpdate | unknown> {
+    return this.request(
+      `/api/memory/notes/${encodeURIComponent(area)}/${encodeURIComponent(slug)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  addNote(area: MemoryArea, text: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/notes', { method: 'POST', body: { area, text } });
+  }
+
+  // Model
+  getModels(): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>('/api/models');
+  }
+
+  startOAuth(provider: string): Promise<OAuthStartResponse> {
+    return this.request<OAuthStartResponse>('/api/models/oauth', {
+      method: 'POST',
+      body: { provider },
+    });
+  }
+
+  oauthStatus(attempt: string): Promise<OAuthStatusResponse> {
+    return this.request<OAuthStatusResponse>(`/api/models/oauth/status/${encodeURIComponent(attempt)}`);
+  }
+
+  cancelOAuth(attempt: string): Promise<unknown> {
+    return this.request(`/api/models/oauth/${encodeURIComponent(attempt)}`, { method: 'DELETE' });
+  }
+
+  selectModel(selection: ModelSelection): Promise<unknown> {
+    return this.request('/api/models/selection', { method: 'PUT', body: selection });
+  }
+
+  // Activity and cost
+  getTrustEntries(before?: { at: string; id: string } | null): Promise<TrustEntriesResponse> {
+    const query = new URLSearchParams();
+    if (before?.at) query.set('before', before.at);
+    if (before?.id) query.set('beforeId', before.id);
+    const suffix = query.toString();
+    return this.request<TrustEntriesResponse>(`/api/trust/entries${suffix ? `?${suffix}` : ''}`);
+  }
+
+  getWorkUsage(): Promise<WorkUsageResponse> {
+    return this.request<WorkUsageResponse>('/api/usage/work');
+  }
+
+  // --- My apps -------------------------------------------------------------
+  // The service lives at <server>/my-apps/api/... and uses the same access key.
+  // Time limits are applied here. A 401 never signs the owner out of My Agent.
+
+  private async myAppsTimed<T>(
+    path: string,
+    options: { method?: string; body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, options.timeoutMs ?? 20000);
+    const external = options.signal;
+    const forward = () => controller.abort();
+    if (external) {
+      if (external.aborted) controller.abort();
+      else external.addEventListener('abort', forward, { once: true });
+    }
+    try {
+      return await this.request<T>(myAppsPath(path), {
+        method: options.method,
+        body: options.body,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (timedOut) throw new MyAppsError('timeout', MY_APPS_TIMEOUT_MESSAGE);
+      if (external?.aborted) throw error;
+      if (error instanceof ApiError) {
+        if (error.kind === 'not_reachable') {
+          throw new MyAppsError('not_reachable', NOT_REACHABLE_MESSAGE);
+        }
+        if (error.kind === 'auth' || error.status === 401) {
+          throw new MyAppsError('wrong_key', WRONG_MY_APPS_KEY_MESSAGE, 401);
+        }
+        if (error.status === 404 || error.status === 502 || error.status === 503 || error.status === 504) {
+          throw new MyAppsError('not_set_up', NOT_SET_UP_MESSAGE, error.status);
+        }
+        if (error.status === 409) throw new MyAppsError('conflict', error.message, 409);
+        if (error.kind === 'http' && error.message.includes('could not read')) {
+          throw new MyAppsError('not_set_up', NOT_SET_UP_MESSAGE, error.status);
+        }
+        throw new MyAppsError('http', error.message, error.status);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      if (external) external.removeEventListener('abort', forward);
+    }
+  }
+
+  private sourceUrl(path: string): string {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, path);
+    if (!url) throw new MyAppsError('http', 'This address is not on your server.', 400);
+    return url;
+  }
+
+  /** Checks that My apps answers on this PC. 200 is enough. */
+  async myAppsHealth(signal?: AbortSignal): Promise<void> {
+    const session = this.requireSession();
+    const url = this.sourceUrl(myAppsHealthPath());
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 8000);
+    const forward = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', forward, { once: true });
+    }
+    try {
+      const response = await this.send(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${session.token}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const body = await response.text().catch(() => '');
+      if (!response.ok) {
+        const failure = classifyMyAppsFailure(response.status, body, response.headers.get('content-type'));
+        throw new MyAppsError(
+          failure.kind === 'wrong_key' ? 'wrong_key' : failure.kind === 'not_set_up' ? 'not_set_up' : 'http',
+          failure.message,
+          response.status,
+        );
+      }
+      const contentType = response.headers.get('content-type');
+      if ((contentType && contentType.toLowerCase().includes('text/html')) || body.trimStart().startsWith('<')) {
+        throw new MyAppsError('not_set_up', NOT_SET_UP_MESSAGE, response.status);
+      }
+    } catch (error) {
+      if (error instanceof MyAppsError) throw error;
+      if (timedOut) throw new MyAppsError('timeout', MY_APPS_TIMEOUT_MESSAGE);
+      if (signal?.aborted) throw error;
+      throw new MyAppsError('not_reachable', NOT_REACHABLE_MESSAGE);
+    } finally {
+      clearTimeout(timeout);
+      if (signal) signal.removeEventListener('abort', forward);
+    }
+  }
+
+  async getMyApps(signal?: AbortSignal): Promise<MyAppsListAnswer> {
+    const raw = await this.myAppsTimed<unknown>('/apps', { signal });
+    const parsed = parseMyAppsList(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  /**
+   * A 404 on one app while the service's health check still answers means the
+   * app was deleted on the PC, not that My apps is missing.
+   */
+  private async mapAppReadError(error: unknown): Promise<never> {
+    if (error instanceof MyAppsError && error.kind === 'not_set_up' && error.status === 404) {
+      try {
+        await this.myAppsHealth();
+      } catch {
+        throw error;
+      }
+      throw new MyAppsError('deleted', APP_DELETED_MESSAGE, 404);
+    }
+    throw error;
+  }
+
+  async getMyApp(id: string, signal?: AbortSignal): Promise<MyAppDetailAnswer> {
+    let raw: unknown;
+    try {
+      raw = await this.myAppsTimed<unknown>(`/apps/${encodeURIComponent(id)}`, { signal });
+    } catch (caught) {
+      return this.mapAppReadError(caught);
+    }
+    const parsed = parseMyAppDetail(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  deleteMyApp(id: string): Promise<{ ok: boolean; revision: number }> {
+    return this.myAppsTimed(`/apps/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  patchMyApp(id: string, patch: { appears: unknown }): Promise<unknown> {
+    return this.myAppsTimed(`/apps/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch });
+  }
+
+  async getMyAppItems(id: string, signal?: AbortSignal): Promise<MyAppItemsAnswer> {
+    let raw: unknown;
+    try {
+      raw = await this.myAppsTimed<unknown>(`/apps/${encodeURIComponent(id)}/items`, { signal });
+    } catch (caught) {
+      return this.mapAppReadError(caught);
+    }
+    const parsed = parseMyAppItems(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  addMyAppItem(
+    appId: string,
+    body: { id?: string; collection: string; fields: Record<string, unknown> },
+  ): Promise<unknown> {
+    return this.myAppsTimed(`/apps/${encodeURIComponent(appId)}/items`, {
+      method: 'POST',
+      body,
+    });
+  }
+
+  updateMyAppItem(appId: string, itemId: string, fields: Record<string, unknown>): Promise<unknown> {
+    return this.myAppsTimed(
+      `/apps/${encodeURIComponent(appId)}/items/${encodeURIComponent(itemId)}`,
+      { method: 'PATCH', body: { fields } },
+    );
+  }
+
+  deleteMyAppItem(appId: string, itemId: string): Promise<unknown> {
+    return this.myAppsTimed(
+      `/apps/${encodeURIComponent(appId)}/items/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /** Waits up to 25 seconds on the server; the client gives it 32 seconds. */
+  async getMyAppsChanges(since: number, signal?: AbortSignal): Promise<number> {
+    const raw = await this.myAppsTimed<unknown>(`/changes?since=${encodeURIComponent(String(since))}`, {
+      signal,
+      timeoutMs: 32000,
+    });
+    const revision = parseMyAppsChanges(raw);
+    if (revision === null) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return revision;
+  }
+
+  async getMyAppReminders(signal?: AbortSignal): Promise<MyAppRemindersAnswer> {
+    const raw = await this.myAppsTimed<unknown>('/reminders', { signal });
+    const parsed = parseMyAppReminders(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  deleteMyAppReminder(id: string): Promise<unknown> {
+    return this.myAppsTimed(`/reminders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async getMyAppsLayout(signal?: AbortSignal): Promise<MyAppLayoutAnswer> {
+    const raw = await this.myAppsTimed<unknown>('/layout?builtins=2', { signal });
+    const parsed = parseMyAppsLayout(raw);
+    if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return parsed;
+  }
+
+  /** The real service reads and writes the flat form { revision, tabs, hidden }. */
+  putMyAppsLayout(layout: MyAppLayoutRecord, revision: number): Promise<unknown> {
+    return this.myAppsTimed('/layout?builtins=2', {
+      method: 'PUT',
+      body: { revision, tabs: layout.tabs, hidden: layout.hidden },
+    });
+  }
+
+  // --- Reminders full, To do and media (TASK-15) ---------------------------
+
+  async getMyAppsRemindersFull(signal?: AbortSignal): Promise<{ revision: number; reminders: FullReminder[] }> {
+    const raw = await this.myAppsTimed<{ revision?: unknown; reminders?: unknown }>('/reminders?full=1', { signal });
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.reminders)) {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    return {
+      revision: typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? raw.revision : 0,
+      reminders: raw.reminders as FullReminder[],
+    };
+  }
+
+  async updateMyAppReminderFull(
+    id: string,
+    patch: Record<string, unknown>,
+    meta: { clientId?: string; at?: string } = {},
+  ): Promise<unknown> {
+    return this.myAppsTimed(`/reminders/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { ...patch, ...meta },
+    });
+  }
+
+  async getMyAppsTodos(signal?: AbortSignal): Promise<{ revision: number; todos: FullReminder[]; dailyAt: string | null }> {
+    const raw = await this.myAppsTimed<{ revision?: unknown; todos?: unknown; dailyAt?: unknown }>('/todos', { signal });
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.todos)) {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    return {
+      revision: typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? raw.revision : 0,
+      todos: raw.todos as FullReminder[],
+      dailyAt: typeof raw.dailyAt === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.dailyAt) ? raw.dailyAt : null,
+    };
+  }
+
+  async patchMyAppsTodoSettings(body: { dailyAt: string | null }): Promise<unknown> {
+    return this.myAppsTimed('/todos/settings', { method: 'PATCH', body });
+  }
+
+  async createMyAppReminder(
+    body: Record<string, unknown>,
+    meta: { clientId?: string; at?: string } = {},
+  ): Promise<{ reminder: FullReminder; revision?: number }> {
+    return this.myAppsTimed<{ reminder: FullReminder; revision?: number }>('/reminders', {
+      method: 'POST',
+      body: { ...body, ...meta },
+    });
+  }
+
+  async createMyAppsTodo(
+    body: { text: string; due?: string | null; note?: string; againEvery?: number | null; againUntil?: string | null },
+    meta: { clientId?: string; at?: string } = {},
+  ): Promise<{ reminder: FullReminder; revision?: number }> {
+    return this.createMyAppReminder(
+      {
+        kind: 'todo',
+        text: body.text,
+        ...(body.due ? { due: body.due } : {}),
+        ...(body.note ? { note: body.note } : {}),
+        ...(body.againEvery ? { againEvery: body.againEvery } : {}),
+        ...(body.againEvery && body.againUntil ? { againUntil: body.againUntil } : {}),
+      },
+      meta,
+    );
+  }
+
+  async patchMyAppsTodo(
+    id: string,
+    patch: Record<string, unknown>,
+    meta: { clientId?: string; at?: string } = {},
+  ): Promise<{ reminder: FullReminder; revision?: number }> {
+    return this.myAppsTimed<{ reminder: FullReminder; revision?: number }>(`/reminders/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { ...patch, ...meta },
+    });
+  }
+
+  async deleteMyAppsTodo(id: string): Promise<unknown> {
+    return this.myAppsTimed(`/reminders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async doneMyAppsTodo(id: string, meta: { clientId?: string; at?: string } = {}, undo = false): Promise<unknown> {
+    return this.myAppsTimed(`/reminders/${encodeURIComponent(id)}/${undo ? 'undo' : 'done'}`, {
+      method: 'POST',
+      body: meta,
+    });
+  }
+
+  async doneMyAppReminder(id: string, meta: { clientId?: string; at?: string; date?: string } = {}, undo = false): Promise<unknown> {
+    return this.myAppsTimed(`/reminders/${encodeURIComponent(id)}/${undo ? 'undo' : 'done'}`, { method: 'POST', body: meta });
+  }
+
+  async snoozeMyAppReminder(
+    id: string,
+    body: { date: string; time: string },
+    meta: { clientId?: string; at?: string } = {},
+  ): Promise<unknown> {
+    return this.myAppsTimed(`/reminders/${encodeURIComponent(id)}/snooze`, {
+      method: 'POST',
+      body: { ...body, clientId: meta.clientId ?? uuidv4(), at: meta.at ?? new Date().toISOString() },
+    });
+  }
+
+  async getMediaModels(kind: MediaKind, refresh = false, signal?: AbortSignal): Promise<{ kind: MediaKind; stale: boolean; fetchedAt?: string; models: MediaModel[] }> {
+    const raw = await this.myAppsTimed<{ models?: unknown }>(`/media/models?kind=${kind}${refresh ? '&refresh=1' : ''}`, { signal, timeoutMs: 30000 });
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.models)) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return raw as { kind: MediaKind; stale: boolean; fetchedAt?: string; models: MediaModel[] };
+  }
+
+  getMediaKeyStatus(signal?: AbortSignal): Promise<MediaKeyStatus> {
+    return this.myAppsTimed<MediaKeyStatus>('/media/key', { signal });
+  }
+
+  connectMediaKey(): Promise<{ url?: unknown; expiresAt?: unknown }> {
+    return this.myAppsTimed<{ url?: unknown; expiresAt?: unknown }>('/media/key/connect', { method: 'POST', body: {} });
+  }
+
+  putMediaKey(key: string): Promise<MediaKeyStatus | unknown> {
+    return this.myAppsTimed('/media/key', { method: 'PUT', body: { key } });
+  }
+
+  deleteMediaKey(): Promise<unknown> {
+    return this.myAppsTimed('/media/key', { method: 'DELETE' });
+  }
+
+  getMediaSettings(signal?: AbortSignal): Promise<MediaSettings> {
+    return this.myAppsTimed<MediaSettings>('/media/settings', { signal });
+  }
+
+  patchMediaSettings(patch: Partial<Pick<MediaSettings, 'defaultPictureModel' | 'defaultVideoModel' | 'dailyLimitUsd' | 'monthlyLimitUsd'>>): Promise<MediaSettings | unknown> {
+    return this.myAppsTimed('/media/settings', { method: 'PATCH', body: patch });
+  }
+
+
+  async uploadMediaPicture(bytes: Uint8Array, mimeType: string, signal?: AbortSignal, attachedInChat = false): Promise<{ upload: { id: string; type: string; size: number; createdAt?: string }; revision?: number }> {
+    const session = this.requireSession();
+    const url = this.sourceUrl(myAppsPath('/media/uploads'));
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 60000);
+    const forward = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', forward, { once: true });
+    }
+    try {
+      const response = await this.send(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.token}`, 'Content-Type': mimeType, Accept: 'application/json', ...(attachedInChat ? { 'X-Attached-In-Chat': '1' } : {}) },
+        body: bytes as unknown as BodyInit,
+        signal: controller.signal,
+      });
+      const text = await response.text().catch(() => '');
+      if (!response.ok) {
+        let message: string | undefined;
+        try {
+          const payload = JSON.parse(text) as { error?: unknown };
+          if (typeof payload.error === 'string') message = payload.error;
+        } catch {
+          // Not JSON.
+        }
+        if (response.status === 401) throw new MyAppsError('wrong_key', WRONG_MY_APPS_KEY_MESSAGE, 401);
+        if (response.status === 404) throw new MyAppsError('not_set_up', NOT_SET_UP_MESSAGE, 404);
+        throw new MyAppsError('http', message || `The server answered with ${response.status}.`, response.status);
+      }
+      const parsed = JSON.parse(text) as { upload?: { id?: string; type?: string; size?: number; createdAt?: string } };
+      if (!parsed || !parsed.upload || typeof parsed.upload.id !== 'string') throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+      return { upload: { id: parsed.upload.id, type: parsed.upload.type ?? mimeType, size: parsed.upload.size ?? bytes.length, createdAt: parsed.upload.createdAt } };
+    } catch (error) {
+      if (error instanceof MyAppsError) throw error;
+      if (timedOut) throw new MyAppsError('timeout', MY_APPS_TIMEOUT_MESSAGE);
+      if (signal?.aborted) throw error;
+      throw new MyAppsError('not_reachable', NOT_REACHABLE_MESSAGE);
+    } finally {
+      clearTimeout(timeout);
+      if (signal) signal.removeEventListener('abort', forward);
+    }
+  }
+
+  async getMediaJobs(signal?: AbortSignal): Promise<MediaJob[]> {
+    const raw = await this.myAppsTimed<{ jobs?: unknown } | unknown[]>('/media/jobs', { signal });
+    if (Array.isArray(raw)) return raw as MediaJob[];
+    if (raw && typeof raw === 'object' && Array.isArray((raw as { jobs?: unknown }).jobs)) return (raw as { jobs: MediaJob[] }).jobs;
+    throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+  }
+
+  async getMediaJob(id: string): Promise<MediaJob> {
+    const raw = await this.myAppsTimed<{ job?: MediaJob }>(`/media/jobs/${encodeURIComponent(id)}`);
+    if (!raw || !raw.job) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return raw.job;
+  }
+
+  async confirmMediaJob(id: string, body: { estimate: number | null }): Promise<MediaJob> {
+    const raw = await this.myAppsTimed<{ job?: MediaJob }>(`/media/jobs/${encodeURIComponent(id)}/confirm`, { method: 'POST', body });
+    if (!raw || !raw.job) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return raw.job;
+  }
+
+  async stopMediaJob(id: string): Promise<MediaJob> {
+    const raw = await this.myAppsTimed<{ job?: MediaJob }>(`/media/jobs/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} });
+    if (!raw || !raw.job) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return raw.job;
+  }
+
+  async retryMediaJob(id: string): Promise<MediaJob> {
+    const raw = await this.myAppsTimed<{ job?: MediaJob }>(`/media/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', body: {} });
+    if (!raw || !raw.job) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return raw.job;
+  }
+
+  deleteMediaItem(id: string): Promise<unknown> {
+    return this.myAppsTimed(`/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async getMyAppPicture(appId: string, pictureId: string, signal?: AbortSignal): Promise<{ type: string; base64: string }> {
+    const session = this.requireSession();
+    const url = this.sourceUrl(
+      myAppsPath(`/apps/${encodeURIComponent(appId)}/pictures/${encodeURIComponent(pictureId)}`),
+    );
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 30000);
+    const forward = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', forward, { once: true });
+    }
+    try {
+      const response = await this.send(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${session.token}`, Accept: 'image/*' },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const body = await response.text().catch(() => '');
+        const failure = classifyMyAppsFailure(response.status, body, response.headers.get('content-type'));
+        throw new MyAppsError(
+          failure.kind === 'wrong_key' ? 'wrong_key' : failure.kind === 'not_set_up' ? 'not_set_up' : 'http',
+          failure.message,
+          response.status,
+        );
+      }
+      const buffer = await response.arrayBuffer();
+      return {
+        type: response.headers.get('content-type') || 'image/jpeg',
+        base64: bytesToBase64(new Uint8Array(buffer)),
+      };
+    } catch (error) {
+      if (error instanceof MyAppsError) throw error;
+      if (timedOut) throw new MyAppsError('timeout', MY_APPS_TIMEOUT_MESSAGE);
+      if (signal?.aborted) throw error;
+      throw new MyAppsError('not_reachable', NOT_REACHABLE_MESSAGE);
+    } finally {
+      clearTimeout(timeout);
+      if (signal) signal.removeEventListener('abort', forward);
+    }
+  }
+
+  async uploadMyAppPicture(appId: string, bytes: Uint8Array, mimeType: string): Promise<string> {
+    const session = this.requireSession();
+    const url = this.sourceUrl(myAppsPath(`/apps/${encodeURIComponent(appId)}/pictures`));
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 30000);
+    try {
+      const response = await this.send(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'Content-Type': mimeType,
+          Accept: 'application/json',
+        },
+        body: bytes as unknown as BodyInit,
+        signal: controller.signal,
+      });
+      const text = await response.text().catch(() => '');
+      if (!response.ok) {
+        const failure = classifyMyAppsFailure(response.status, text, response.headers.get('content-type'));
+        throw new MyAppsError(
+          failure.kind === 'wrong_key' ? 'wrong_key' : failure.kind === 'not_set_up' ? 'not_set_up' : 'http',
+          failure.message,
+          response.status,
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+      }
+      const record = parsed as { id?: unknown; reference?: unknown };
+      if (typeof record.reference === 'string' && record.reference.startsWith('picture:')) return record.reference;
+      if (typeof record.id === 'string' && record.id) return `picture:${record.id}`;
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    } catch (error) {
+      if (error instanceof MyAppsError) throw error;
+      if (timedOut) throw new MyAppsError('timeout', MY_APPS_TIMEOUT_MESSAGE);
+      throw new MyAppsError('not_reachable', NOT_REACHABLE_MESSAGE);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+/** Builds a client bound to an explicit address and token (used by the Connect screen). */
+export function createClientFor(baseUrl: string, token: string): ApiClient {
+  return new ApiClient(() => ({ baseUrl, token }));
+}
+
+export function defaultEffort(efforts: readonly string[]): ModelSelection['effort'] {
+  const list = efforts as readonly ModelSelection['effort'][];
+  return list.includes('medium') ? 'medium' : (list[0] ?? 'medium');
+}

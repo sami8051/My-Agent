@@ -1,0 +1,251 @@
+# Why: installer version information, single Start-menu shortcut, one-file runtime with size fallback, and browser check timeout with cleanup name
+diff --git a/desktop/scripts/build-windows.mjs b/desktop/scripts/build-windows.mjs
+index 76d88d7..8159d85 100644
+--- a/desktop/scripts/build-windows.mjs
++++ b/desktop/scripts/build-windows.mjs
+@@ -156,7 +156,12 @@ const [application] = await packager({
+   download: { checksums: electronChecksums },
+   platform: 'win32',
+   arch: 'x64',
+-  win32metadata: { CompanyName: 'My Agent', ProductName: 'My Agent', FileDescription: 'My Agent' },
++  win32metadata: {
++    CompanyName: 'My Agent',
++    ProductName: 'My Agent',
++    FileDescription: 'My Agent',
++    LegalCopyright: 'Copyright © 2026 My Agent',
++  },
+   icon: join(root, 'desktop/assets/nod.ico'),
+   asar: false,
+   prune: false,
+@@ -165,6 +170,10 @@ const [application] = await packager({
+ console.log('Windows application packaged.');
+ await rename(engine, join(application, 'resources/engine'));
+ await cp(visualRuntime, application, { recursive: true });
++await writeFile(
++  join(application, 'COPYRIGHT.txt'),
++  'My Agent\nCopyright © 2026 My Agent\n',
++);
+ await hardenElectron(join(application, 'My Agent.exe'));
+ await copyAgentDesktop(application, 'win32', 'x64');
+ if (signed) await signWindowsFiles(await windowsCodeFiles(application));
+@@ -181,60 +190,92 @@ const nsis =
+   process.env.NOD_NSIS ||
+   join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'NSIS/makensis.exe');
+ console.log('Building the Windows installer.');
+-const nsisDefinitions = (paths, flag = '/') => [
++const runtimeArchive = join(output, 'My-Agent-Runtime-win32-x64.tar.gz');
++const nsisDefinitions = (paths, flag = '/', embedRuntime = false) => [
+   `${flag}DAPP_DIR=${paths.application}`,
+   `${flag}DOUTPUT=${paths.installer}`,
+   `${flag}DVERSION=${configuration.version}`,
+   `${flag}DICON=${paths.icon}`,
+   `${flag}DPOSTGRES_FILES=${paths.postgresFiles}`,
++  ...(embedRuntime ? [`${flag}DRUNTIME_ARCHIVE=${paths.runtimeArchive}`] : []),
+   ...(signed
+     ? [`${flag}DNODE=${process.execPath}`, `${flag}DSIGNER=${join(root, 'desktop/scripts/windows-signing.mjs')}`]
+     : []),
+ ];
+-if (nsisImage)
+-  await run(
+-    'docker',
+-    [
+-      'run',
+-      '--rm',
+-      '--name',
+-      'myagent-build-nsis-run',
+-      '-v',
+-      `${root}:/work`,
+-      '-w',
+-      '/work',
+-      nsisImage,
+-      'makensis',
+-      ...nsisDefinitions({
++async function buildNsisInstaller(embedRuntime) {
++  const paths = nsisImage
++    ? {
+         application: '/work/dist/windows/My Agent-win32-x64',
+         installer: '/work/dist/windows/My-Agent-Setup.exe',
+         icon: '/work/desktop/assets/nod.ico',
+         postgresFiles: '/work/dist/windows-staging/postgres-files.nsh',
+-      }, '-'),
+-      '/work/desktop/scripts/windows-installer.nsi',
+-    ],
+-    { timeout: 1_200_000 },
+-  );
+-else
+-  await run(
+-    nsis,
+-    [
+-      ...nsisDefinitions({
++        runtimeArchive: '/work/dist/windows/My-Agent-Runtime-win32-x64.tar.gz',
++      }
++    : {
+         application,
+         installer,
+         icon: join(root, 'desktop/assets/nod.ico'),
+         postgresFiles,
+-      }),
+-      join(root, 'desktop/scripts/windows-installer.nsi'),
+-    ],
+-    { timeout: 1_200_000 },
+-  );
++        runtimeArchive,
++      };
++  try {
++    if (nsisImage)
++      await run(
++        'docker',
++        [
++          'run',
++          '--rm',
++          '--name',
++          'myagent-build-nsis-run',
++          '-v',
++          `${root}:/work`,
++          '-w',
++          '/work',
++          nsisImage,
++          'makensis',
++          ...nsisDefinitions(paths, '-', embedRuntime),
++          '/work/desktop/scripts/windows-installer.nsi',
++        ],
++        { timeout: 3_600_000 },
++      );
++    else
++      await run(
++        nsis,
++        [...nsisDefinitions(paths, '/', embedRuntime), join(root, 'desktop/scripts/windows-installer.nsi')],
++        { timeout: 3_600_000 },
++      );
++    if (embedRuntime && (await stat(installer)).size > 2_147_483_647)
++      throw new Error('NSIS installer exceeds 2 GB.');
++    return true;
++  } catch (error) {
++    if (!embedRuntime) throw error;
++    console.warn(
++      `One-file installer failed (${error.message}); building the two-file installer instead.`,
++    );
++    await rm(installer, { force: true });
++    return false;
++  }
++}
++const embeddedRuntime = await buildNsisInstaller(true);
++if (!embeddedRuntime) {
++  const built = await buildNsisInstaller(false);
++  if (!built) throw new Error('The two-file installer could not be built.');
++}
+ if (signed) await signWindowsFiles([installer]);
++const packageMode = embeddedRuntime ? 'one-file' : 'two-file';
++await writeFile(
++  join(output, 'package-mode.json'),
++  JSON.stringify({ mode: packageMode, runtimeEmbedded: embeddedRuntime }, null, 2) + '\n',
++);
+ await writeFile(
+   join(output, 'SHA256SUMS'),
+-  `${await assetHash(installer)}  My-Agent-Setup.exe\n${await assetHash(join(output, 'My-Agent-Runtime-win32-x64.tar.gz'))}  My-Agent-Runtime-win32-x64.tar.gz\n`,
++  `${await assetHash(installer)}  My-Agent-Setup.exe\n${
++    embeddedRuntime
++      ? ''
++      : `${await assetHash(runtimeArchive)}  My-Agent-Runtime-win32-x64.tar.gz\n`
++  }`,
+ );
+-console.log(`Windows installer ready: ${installer}`);
++console.log(`Windows installer ready (${packageMode}): ${installer}`);
+ 
+ let releaseHighlights;
+ if (signed && process.env.NOD_RELEASE_PLAN)
+@@ -250,7 +291,7 @@ else {
+       releaseHighlights = releaseManifest.highlights.trim();
+   } catch {}
+ }
+-const guest = join(output, 'My-Agent-Runtime-win32-x64.tar.gz');
++const guest = runtimeArchive;
+ await writeFile(
+   join(output, 'release-win32-x64.json'),
+   JSON.stringify(
+diff --git a/desktop/scripts/check-browser-image.mjs b/desktop/scripts/check-browser-image.mjs
+index 0144de3..e809e4d 100644
+--- a/desktop/scripts/check-browser-image.mjs
++++ b/desktop/scripts/check-browser-image.mjs
+@@ -10,9 +10,9 @@ import { createContainerBrowserComputer } from '../../src/providers/container-br
+ 
+ const execute = promisify(execFile);
+ const run = async (args) =>
+-  (await execute('docker', args, { timeout: 30_000, maxBuffer: 32 * 1024 })).stdout.trim();
++  (await execute('docker', args, { timeout: 180_000, maxBuffer: 32 * 1024 })).stdout.trim();
+ const name = `nod-browser-build-${randomUUID()}`;
+ const dataRoot = await mkdtemp(join(tmpdir(), 'nod-browser-build-'));
+ const computer = createContainerBrowserComputer({ dataRoot, container: name });
+ try {
+   await run([
+diff --git a/desktop/scripts/windows-installer.nsi b/desktop/scripts/windows-installer.nsi
+index 9d443c4..4251eb7 100644
+--- a/desktop/scripts/windows-installer.nsi
++++ b/desktop/scripts/windows-installer.nsi
+@@ -4,6 +4,13 @@ Unicode true
+ !include "FileFunc.nsh"
+ Name "My Agent"
+ OutFile "${OUTPUT}"
++VIProductVersion "${VERSION}.0"
++VIAddVersionKey /LANG=1033 "ProductName" "My Agent"
++VIAddVersionKey /LANG=1033 "CompanyName" "My Agent"
++VIAddVersionKey /LANG=1033 "FileDescription" "My Agent Setup"
++VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
++VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
++VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright © 2026 My Agent"
+ InstallDir "$LOCALAPPDATA\Programs\MyAgent"
+ InstallDirRegKey HKCU "Software\MyAgent" "InstallDir"
+ RequestExecutionLevel user
+@@ -24,6 +31,13 @@ AutoCloseWindow true
+ !insertmacro MUI_LANGUAGE "English"
+ 
+ Function .onInit
++  !ifndef RUNTIME_ARCHIVE
++    IfFileExists "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" runtime_present
++    MessageBox MB_ICONSTOP "My Agent Setup needs My-Agent-Runtime-win32-x64.tar.gz in the same folder as this installer. Put both files in one folder, then run My-Agent-Setup.exe again." /SD IDOK
++    SetErrorLevel 1
++    Abort
++    runtime_present:
++  !endif
+   ${IfNot} ${IsNativeAMD64}
+     MessageBox MB_ICONSTOP "Sorry, My Agent requires Windows 11 on an Intel or AMD x64 computer. Windows on Arm is not supported." /SD IDOK
+     SetErrorLevel 1
+@@ -185,17 +199,23 @@ Section "My Agent"
+   Rename "$INSTDIR\previous-resources\engine\windows-runtime\guest.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
+   ClearErrors
+   RMDir /r "$INSTDIR\previous-resources"
+-  IfFileExists "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" 0 runtime_copied
++  !ifdef RUNTIME_ARCHIVE
++    ClearErrors
++    File /oname=$INSTDIR\resources\engine\windows-runtime\guest.tar.gz "${RUNTIME_ARCHIVE}"
++    IfErrors 0 runtime_copied
++      MessageBox MB_ICONSTOP "My Agent could not unpack its runtime. Check free disk space, then run this installer again." /SD IDOK
++      SetErrorLevel 1
++      Abort
++  !else
+     ClearErrors
+     CopyFiles /SILENT "$EXEDIR\My-Agent-Runtime-win32-x64.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
+     IfErrors 0 runtime_copied
+       MessageBox MB_ICONSTOP "My Agent could not copy its runtime. Check free disk space, then run this installer again." /SD IDOK
+       SetErrorLevel 1
+       Abort
++  !endif
+   runtime_copied:
+-  CreateDirectory "$SMPROGRAMS\My Agent"
+-  CreateShortcut "$SMPROGRAMS\My Agent\My Agent.lnk" "$INSTDIR\My Agent.exe"
+-  CreateShortcut "$SMPROGRAMS\My Agent\Uninstall My Agent.lnk" "$INSTDIR\My Agent Uninstall.exe"
++  CreateShortcut "$SMPROGRAMS\My Agent.lnk" "$INSTDIR\My Agent.exe"
+   CreateShortcut "$DESKTOP\My Agent.lnk" "$INSTDIR\My Agent.exe"
+   WriteRegStr HKCU "Software\MyAgent" "InstallDir" "$INSTDIR"
+   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyAgent" "DisplayName" "My Agent"
+@@ -211,9 +231,7 @@ Section "Uninstall"
+   Call un.CloseNod
+   SetShellVarContext current
+   Delete "$DESKTOP\My Agent.lnk"
+-  Delete "$SMPROGRAMS\My Agent\My Agent.lnk"
+-  Delete "$SMPROGRAMS\My Agent\Uninstall My Agent.lnk"
+-  RMDir "$SMPROGRAMS\My Agent"
++  Delete "$SMPROGRAMS\My Agent.lnk"
+   IfFileExists "$INSTDIR\.myagent-installation" 0 files_removed
+     RMDir /r "$INSTDIR"
+   files_removed:

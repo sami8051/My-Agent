@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Shopping list</title>
+<style>
+  /* Fallbacks are used only when the phone does not set a theme. */
+  html:not([data-theme]) {
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --ink: #1a1f26;
+    --muted: #5c6673;
+    --line: #dde2e9;
+    --accent: #2563eb;
+    --on-accent: #ffffff;
+    --danger: #c62828;
+    --radius: 14px;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    html:not([data-theme]) {
+      --bg: #10141a;
+      --surface: #1a2029;
+      --ink: #edf1f6;
+      --muted: #97a3b2;
+      --line: #2b3440;
+      --accent: #6ea8ff;
+      --on-accent: #081120;
+      --danger: #ff8a80;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font);
+    font-size: 16px;
+    line-height: 1.4;
+    padding: 14px 12px calc(28px + env(safe-area-inset-bottom, 0px));
+    -webkit-tap-highlight-color: transparent;
+  }
+  main { max-width: 520px; margin: 0 auto; display: grid; gap: 12px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 2px 2px 0; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
+  #summary { margin: 0; flex: 0 0 auto; color: var(--muted); font-size: 14px; }
+  #updated { margin: -6px 2px 0; color: var(--muted); font-size: 13px; }
+
+  .add { display: flex; gap: 8px; }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .action {
+    min-height: 48px;
+    padding: 0 16px;
+    font: inherit;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .action:disabled { opacity: 0.55; cursor: default; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .thumb {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    align-self: center;
+    object-fit: cover;
+    border-radius: 10px;
+  }
+  .add input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 48px;
+    padding: 0 14px;
+    font: inherit;
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .add input::placeholder { color: var(--muted); }
+  .add input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .add button {
+    flex: 0 0 auto;
+    min-height: 48px;
+    min-width: 76px;
+    padding: 0 18px;
+    font: inherit;
+    font-weight: 600;
+    border: 0;
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: var(--on-accent);
+    cursor: pointer;
+  }
+  .add button:disabled { opacity: 0.45; cursor: default; }
+
+  .notice {
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: var(--radius);
+    border: 1px solid var(--danger);
+    color: var(--danger);
+    background: var(--surface);
+    font-size: 14px;
+  }
+
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  li.row {
+    display: flex;
+    align-items: stretch;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .check {
+    flex: 0 0 56px;
+    min-height: 52px;
+    display: grid;
+    place-items: center;
+    position: relative;
+    cursor: pointer;
+  }
+  .check input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+  }
+  .box {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    border: 2px solid var(--muted);
+    display: grid;
+    place-items: center;
+    color: var(--on-accent);
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+  .check input:checked + .box { background: var(--accent); border-color: var(--accent); }
+  .check input:checked + .box::after { content: "\2713"; }
+  .check input:focus-visible + .box { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .name {
+    flex: 1 1 auto;
+    min-width: 0;
+    align-self: center;
+    padding: 12px 4px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-size: 16px;
+  }
+  li.done .name { color: var(--muted); text-decoration: line-through; }
+
+  .del {
+    flex: 0 0 52px;
+    min-height: 52px;
+    border: 0;
+    border-left: 1px solid var(--line);
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 22px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .del:active { color: var(--danger); }
+  .del:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  .empty {
+    display: grid;
+    justify-items: center;
+    gap: 6px;
+    padding: 34px 18px 30px;
+    text-align: center;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px dashed var(--line);
+    border-radius: var(--radius);
+  }
+  .empty svg { width: 52px; height: 52px; color: var(--muted); }
+  .empty strong { color: var(--ink); font-size: 16px; }
+
+  [hidden] { display: none !important; }
+  @media (prefers-reduced-motion: reduce) { .box { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Shopping list</h1>
+    <p id="summary" aria-live="polite">Loading…</p>
+  </header>
+  <p id="updated" hidden></p>
+
+  <div class="add">
+    <input id="new-item" type="text" dir="auto" maxlength="120" placeholder="Add an item" enterkeyhint="done" autocomplete="off" aria-label="New item">
+    <button id="add-button" type="button">Add</button>
+  </div>
+
+  <div class="actions">
+    <button id="check-prices" type="button" class="action">Check prices</button>
+    <span id="action-status" class="muted" aria-live="polite"></span>
+  </div>
+
+  <p id="notice" class="notice" role="alert" hidden></p>
+
+  <ul id="list" aria-label="Shopping items" hidden></ul>
+
+  <div id="empty" class="empty" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M5 8h14l-1.2 11.1a2 2 0 0 1-2 1.9H8.2a2 2 0 0 1-2-1.9z"/>
+      <path d="M9 8V6a3 3 0 0 1 6 0v2"/>
+      <path d="M9.5 12.5h5"/>
+    </svg>
+    <strong>Your list is empty</strong>
+    <span>Type an item above and tap Add.</span>
+  </div>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var api = window.myApp;
+  var COLLECTION = 'items';
+
+  var listEl = document.getElementById('list');
+  var emptyEl = document.getElementById('empty');
+  var summaryEl = document.getElementById('summary');
+  var updatedEl = document.getElementById('updated');
+  var noticeEl = document.getElementById('notice');
+  var inputEl = document.getElementById('new-item');
+  var addButton = document.getElementById('add-button');
+  var checkButton = document.getElementById('check-prices');
+  var actionStatusEl = document.getElementById('action-status');
+
+  var items = [];
+  var adding = false;
+  var working = false;
+  var lastRefreshed = null;
+
+  function showNotice(text) {
+    noticeEl.textContent = text;
+    noticeEl.hidden = false;
+  }
+
+  function clearNotice() {
+    noticeEl.textContent = '';
+    noticeEl.hidden = true;
+  }
+
+  function updateAddButton() {
+    addButton.disabled = adding || !api || inputEl.value.trim() === '';
+  }
+
+  function setWorking(value) {
+    working = value;
+    checkButton.disabled = value;
+    actionStatusEl.textContent = value ? 'Working…' : '';
+  }
+
+  function showInfo() {
+    if (!api || typeof api.info !== 'function') return Promise.resolve();
+    return api.info().then(function (info) {
+      var refreshedAt = info && info.refreshedAt ? info.refreshedAt : null;
+      if (refreshedAt) {
+        updatedEl.textContent = 'Updated ' + new Date(refreshedAt).toLocaleString();
+        updatedEl.hidden = false;
+      } else {
+        updatedEl.hidden = true;
+      }
+      if (working && refreshedAt !== lastRefreshed) setWorking(false);
+      lastRefreshed = refreshedAt;
+    }).catch(function () {});
+  }
+
+  function nameOf(item) {
+    return typeof item.name === 'string' ? item.name : 'Untitled item';
+  }
+
+  function sortItems(list) {
+    return list.slice().sort(function (a, b) {
+      var doneA = a.done === true ? 1 : 0;
+      var doneB = b.done === true ? 1 : 0;
+      if (doneA !== doneB) return doneA - doneB;
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+  }
+
+  function replaceLocal(item) {
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].id === item.id) {
+        items[i] = item;
+        return;
+      }
+    }
+    items.push(item);
+  }
+
+  function toggle(item, checkbox) {
+    clearNotice();
+    var nextDone = !(item.done === true);
+    checkbox.checked = nextDone;
+    api.update(item.id, { done: nextDone }).then(function (updated) {
+      replaceLocal(updated);
+      render();
+    }).catch(function () {
+      checkbox.checked = item.done === true;
+      showNotice('Could not change that item. Try again.');
+    });
+  }
+
+  function remove(item) {
+    clearNotice();
+    api.remove(item.id).then(function () {
+      items = items.filter(function (other) { return other.id !== item.id; });
+      render();
+    }).catch(function () {
+      showNotice('Could not remove that item. Try again.');
+    });
+  }
+
+  function renderRow(item) {
+    var li = document.createElement('li');
+    li.className = 'row' + (item.done === true ? ' done' : '');
+    li.setAttribute('data-id', item.id);
+
+    var label = document.createElement('label');
+    label.className = 'check';
+
+    var checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = item.done === true;
+    checkbox.setAttribute('aria-label', 'Done: ' + nameOf(item));
+    checkbox.addEventListener('change', function () { toggle(item, checkbox); });
+
+    var box = document.createElement('span');
+    box.className = 'box';
+    box.setAttribute('aria-hidden', 'true');
+
+    label.appendChild(checkbox);
+    label.appendChild(box);
+
+    var name = document.createElement('span');
+    name.className = 'name';
+    name.dir = 'auto';
+    name.textContent = nameOf(item);
+
+    var del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del';
+    del.textContent = '\u00D7';
+    del.setAttribute('aria-label', 'Delete: ' + nameOf(item));
+    del.addEventListener('click', function () { remove(item); });
+
+    li.appendChild(label);
+    if (typeof item.picture === 'string' && item.picture.indexOf('picture:') === 0) {
+      var img = document.createElement('img');
+      img.className = 'thumb';
+      img.alt = '';
+      if (typeof api.picture === 'function') {
+        api.picture(item.picture).then(function (url) {
+          if (url) img.src = url;
+        }).catch(function () {});
+      }
+      li.appendChild(img);
+    }
+    li.appendChild(name);
+    li.appendChild(del);
+    return li;
+  }
+
+  function render() {
+    var sorted = sortItems(items);
+    var doneCount = sorted.filter(function (item) { return item.done === true; }).length;
+
+    summaryEl.textContent = sorted.length === 0
+      ? 'Nothing to buy'
+      : doneCount + ' of ' + sorted.length + ' done';
+
+    listEl.textContent = '';
+    sorted.forEach(function (item) { listEl.appendChild(renderRow(item)); });
+    listEl.hidden = sorted.length === 0;
+    emptyEl.hidden = sorted.length !== 0;
+  }
+
+  function refresh() {
+    if (!api) return Promise.resolve();
+    return api.items(COLLECTION).then(function (list) {
+      items = Array.isArray(list) ? list : [];
+      if (working) setWorking(false);
+      render();
+      return showInfo();
+    }).catch(function () {
+      showNotice('Could not load your list. Try again.');
+    });
+  }
+
+  function addItem() {
+    var name = inputEl.value.trim();
+    if (!name || adding || !api) return;
+    adding = true;
+    updateAddButton();
+    clearNotice();
+    api.add(COLLECTION, { name: name, done: false }).then(function (item) {
+      inputEl.value = '';
+      adding = false;
+      updateAddButton();
+      replaceLocal(item);
+      render();
+      inputEl.focus();
+    }).catch(function () {
+      adding = false;
+      updateAddButton();
+      showNotice('Could not add that item. Try again.');
+    });
+  }
+
+  addButton.addEventListener('click', addItem);
+  inputEl.addEventListener('input', updateAddButton);
+  inputEl.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      addItem();
+    }
+  });
+  checkButton.addEventListener('click', function () {
+    if (!api || working || typeof api.run !== 'function') return;
+    clearNotice();
+    setWorking(true);
+    api.run('check-prices').then(function (result) {
+      if (!result || result.sent !== true) {
+        setWorking(false);
+        showNotice('Nothing was sent.');
+      }
+    }).catch(function () {
+      setWorking(false);
+      showNotice('Could not start the check. Try again.');
+    });
+  });
+
+  if (!api) {
+    showNotice('Open this page in My apps to use your list.');
+    inputEl.disabled = true;
+    checkButton.disabled = true;
+    summaryEl.textContent = '';
+    updateAddButton();
+    return;
+  }
+
+  api.onChange(function () { refresh(); });
+  updateAddButton();
+  refresh();
+  showInfo();
+})();
+</script>
+</body>
+</html>

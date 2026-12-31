@@ -1,0 +1,830 @@
+diff --git a/desktop/main/app-links.mjs b/desktop/main/app-links.mjs
+index 2269c4d..1ea2aa5 100644
+--- a/desktop/main/app-links.mjs
++++ b/desktop/main/app-links.mjs
+@@ -16,6 +16,6 @@ export function appWindowPath(pathname, pages) {
+     /^\/(vault|credentials|payments|approvals|browser-connect)\/[A-Za-z0-9_-]+\/?$/.test(
+       pathname,
+     ) ||
+-    new RegExp(`^/bot/${uuid}$`, 'i').test(pathname)
++    new RegExp(`^/(bot|my-apps)/${uuid}$`, 'i').test(pathname)
+   );
+ }
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 4737f39..49dd7ad 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -3,6 +3,7 @@ import {
+   autoUpdater,
+   BrowserWindow,
+   clipboard,
++  desktopCapturer,
+   dialog,
+   ipcMain,
+   Menu,
+@@ -81,6 +82,7 @@ import { connectFlatpakPortal, createFlatpakUpdater } from './flatpak-update.mjs
+ import { clearInstalledWindowsUpdates, startWindowsInstall } from './windows-update.mjs';
+ import { appOpenPath, appWindowPath } from './app-links.mjs';
+ import { testProfilePageHook } from './test-profile-hook.mjs';
++import { runTestAppViewScenario } from './test-app-view.mjs';
+ import { trustSystemCertificates } from './system-certificates.mjs';
+ import {
+   launchedInBackground,
+@@ -92,7 +94,7 @@ import {
+ import { createStartupFeedbackClient } from './feedback-client.mjs';
+ import { createSystemAwake } from './system-awake.mjs';
+ import { createPhoneAccess } from './myagent/phone-access.mjs';
+-import { checkAppViewRect } from './myagent/my-apps-rect.mjs';
++import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+   PAGE_THEME,
+   buildHostPageDetails,
+@@ -3043,13 +3045,17 @@ const APP_VIEW_MEASURE = `(() => {
+   const html = document.documentElement;
+   const desktop = html.dataset.desktop === 'true';
+   const side = sidebar ? sidebar.getBoundingClientRect() : null;
++  // A narrow window turns the side menu into a top bar.
++  const sideLeft = Boolean(side && side.width <= side.height);
+   const top = bar ? bar.getBoundingClientRect() : null;
+   const controlsWidth = desktop
+     ? parseFloat(getComputedStyle(html).getPropertyValue('--window-controls-width')) || 0
+     : 0;
++  // Raw page values: the main process rounds them once with the page rectangle.
+   return {
+-    sidebarRight: side ? Math.ceil(side.right) : 0,
+-    barBottom: top ? Math.ceil(top.bottom) : 0,
++    sidebarRight: sideLeft ? side.right : 0,
++    sidebarBottom: side && !sideLeft ? side.bottom : 0,
++    barBottom: top ? top.bottom : 0,
+     controlsWidth,
+     controlsHeight: desktop ? 48 : 0,
+   };
+@@ -3092,24 +3098,31 @@ async function applyAppViewRect(payload) {
+     typeof engineWindow.webContents.getZoomFactor === 'function'
+       ? engineWindow.webContents.getZoomFactor()
+       : 1;
+-  const scaled = {
+-    x: Math.round(Number(rect.x) * zoom),
+-    y: Math.round(Number(rect.y) * zoom),
+-    width: Math.round(Number(rect.width) * zoom),
+-    height: Math.round(Number(rect.height) * zoom),
+-  };
++  const scaled = roundAppViewRect(rect, zoom);
+   const content = engineWindow.getContentBounds();
++  const sidebarRight = roundAppViewArea(areas.sidebarRight, zoom);
++  const barBottom = Math.max(
++    roundAppViewArea(areas.barBottom, zoom),
++    roundAppViewArea(areas.sidebarBottom, zoom),
++  );
++  const controlsWidth = roundAppViewArea(areas.controlsWidth, zoom);
++  const controlsHeight = roundAppViewArea(areas.controlsHeight, zoom);
+   const check = checkAppViewRect({
+     rect: scaled,
+     windowWidth: content.width,
+     windowHeight: content.height,
+-    sidebarRight: Math.ceil((Number(areas.sidebarRight) || 0) * zoom),
+-    barBottom: Math.ceil((Number(areas.barBottom) || 0) * zoom),
+-    controlsWidth: Math.ceil((Number(areas.controlsWidth) || 0) * zoom),
+-    controlsHeight: Math.ceil((Number(areas.controlsHeight) || 0) * zoom),
++    sidebarRight,
++    barBottom,
++    controlsWidth,
++    controlsHeight,
++    // The page viewport can round up by one CSS pixel at a zoom factor.
++    edge: Math.ceil(zoom) + 1,
+   });
+   if (!check.ok) {
+     setAppViewVisible(state, false);
++    void writeDiagnostic(
++      `The app view was refused: ${check.reason}. rect=${JSON.stringify(scaled)} window=${content.width}x${content.height} zoom=${zoom} sidebarRight=${sidebarRight} barBottom=${barBottom} controls=${controlsWidth}x${controlsHeight}`,
++    ).catch(() => {});
+     return { ok: false, reason: check.reason };
+   }
+   state.bounds = check.bounds;
+@@ -3151,6 +3164,14 @@ function closeMyAppView(reason = 'close') {
+   if (state.onResize && engineWindow && !engineWindow.isDestroyed()) {
+     engineWindow.removeListener('resize', state.onResize);
+   }
++  try {
++    // Keyboard focus goes back to the shell after the app view leaves.
++    if (engineWindow && !engineWindow.isDestroyed() && !engineWindow.webContents.isDestroyed()) {
++      engineWindow.webContents.focus();
++    }
++  } catch {
++    // Focus is best effort.
++  }
+   notifyEngines('myagent:apps:closed', { id: state.appId, reason });
+ }
+ 
+@@ -3211,7 +3232,7 @@ async function openMyAppView(idInput, themeInput) {
+   const contents = view.webContents;
+   applyAppViewGuards(contents, {
+     currentUrl: () => hostUrl,
+-    onClose: () => closeMyAppView('escape'),
++    onClose: (reason) => closeMyAppView(reason === 'back' ? 'back' : 'escape'),
+   });
+   contents.on('render-process-gone', () => closeMyAppView('gone'));
+   engineWindow.contentView.addChildView(view);
+@@ -4679,7 +4700,7 @@ async function runTestProfilePages(hook) {
+       result.errors.push(`phone access: ${error?.message || error}`);
+     }
+     const window = new BrowserWindow({
+-      show: false,
++      show: Boolean(hook.appViewShots),
+       width: 1000,
+       height: 800,
+       webPreferences: {
+@@ -4806,6 +4827,24 @@ async function runTestProfilePages(hook) {
+     } catch (error) {
+       result.aboutError = String(error?.message || error);
+     }
++    if (hook.appViewShots) {
++      try {
++        result.appView = await runTestAppViewScenario({
++          window,
++          shotsDir: hook.appViewShots,
++          origin: hook.origin,
++          appId: hook.appId,
++          appName: hook.appName,
++          missingId: randomUUID(),
++          getViewState: () => myAppViewState,
++          desktopCapturer,
++          nativeImage,
++          screen,
++        });
++      } catch (error) {
++        result.errors.push(`app view scenario: ${String(error?.stack || error?.message || error)}`);
++      }
++    }
+   } catch (error) {
+     result.errors.push(String(error?.stack || error?.message || error));
+   }
+diff --git a/desktop/main/test-app-view.mjs b/desktop/main/test-app-view.mjs
+new file mode 100644
+index 0000000..3775d15
+--- /dev/null
++++ b/desktop/main/test-app-view.mjs
+@@ -0,0 +1,535 @@
++// Test-only scenario for the real window and the opened app view (TASK-2L).
++// It runs only in a test-profile copy with the stand-in engine. It drives the
++// real page, the real preload and the real main-process handlers, takes
++// pictures of the window and returns what it saw.
++import { mkdir, writeFile } from 'node:fs/promises';
++import { join } from 'node:path';
++
++const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++
++async function waitMain(check, label, timeout = 10_000) {
++  const end = Date.now() + timeout;
++  let last;
++  while (Date.now() < end) {
++    try {
++      last = await check();
++    } catch {
++      last = false;
++    }
++    if (last) return last;
++    await sleep(60);
++  }
++  throw new Error(`timeout: ${label}`);
++}
++
++const PAGE_HELPERS = `
++  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++  const waitFor = async (fn, label, timeout = 10000) => {
++    const end = Date.now() + timeout;
++    for (;;) {
++      let value = false;
++      try { value = await fn(); } catch { value = false; }
++      if (value) return value;
++      if (Date.now() > end) throw new Error('timeout: ' + label);
++      await sleep(50);
++    }
++  };
++  const measure = () => {
++    const side = document.querySelector('aside.sidebar');
++    const bar = document.querySelector('[data-app-view-bar]');
++    const area = document.querySelector('.my-app-view-area');
++    const s = side ? side.getBoundingClientRect() : null;
++    const sideLeft = Boolean(s && s.width <= s.height);
++    const a = area ? area.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
++    return {
++      sidebarRight: sideLeft ? Math.ceil(s.right) : 0,
++      sidebarBottom: s && !sideLeft ? Math.ceil(s.bottom) : 0,
++      sidebarTop: Boolean(s && !sideLeft),
++      barBottom: bar ? Math.ceil(bar.getBoundingClientRect().bottom) : 0,
++      area: { x: Math.round(a.left), y: Math.round(a.top), width: Math.round(a.width), height: Math.round(a.height) },
++    };
++  };
++  const appBarInfo = () => {
++    const bar = document.querySelector('[data-app-view-bar]');
++    if (!bar) throw new Error('no app view bar');
++    return {
++      path: location.pathname,
++      title: bar.querySelector('h1')?.textContent.trim() || '',
++      back: bar.querySelector('button[aria-label="Back"]')?.innerText.replace(/\\s+/g, ' ').trim() || '',
++      menuButton: Boolean(bar.querySelector('button[aria-label="App menu"]')),
++      ...measure(),
++    };
++  };
++  const openFromLibrary = async () => {
++    await waitFor(() => document.querySelector('a.bot-foot-item[href="/library"]'), 'library link');
++    document.querySelector('a.bot-foot-item[href="/library"]').click();
++    await waitFor(() => location.pathname === '/library' && document.querySelector('[data-app-focus="library-app-' + A.appId + '"]'), 'library app tile');
++    document.querySelector('[data-app-focus="library-app-' + A.appId + '"]').click();
++    await waitFor(() => location.pathname === '/my-apps/' + A.appId && document.querySelector('[data-app-view-bar]'), 'app route and bar');
++    await waitFor(() => !document.querySelector('.my-app-view-loading') && document.querySelector('[data-app-view-bar] h1')?.textContent.trim() === A.appName, 'app name in bar');
++    return appBarInfo();
++  };
++`;
++
++export async function runTestAppViewScenario({
++  window,
++  shotsDir,
++  origin,
++  appId,
++  appName,
++  missingId,
++  getViewState,
++  desktopCapturer,
++  nativeImage,
++  screen,
++}) {
++  const result = { steps: [], shots: [], errors: [] };
++  await mkdir(shotsDir, { recursive: true });
++  const page = (body, args = {}) =>
++    window.webContents.executeJavaScript(
++      `(async () => { ${PAGE_HELPERS} const A = ${JSON.stringify({ appId, appName, missingId, origin, ...args })}; ${body} })()`,
++      true,
++    );
++  const step = async (name, work) => {
++    const started = Date.now();
++    try {
++      const detail = (await work()) || {};
++      result.steps.push({ name, ok: true, ms: Date.now() - started, ...detail });
++    } catch (error) {
++      const message = String(error?.message || error);
++      result.steps.push({ name, ok: false, ms: Date.now() - started, error: String(error?.stack || message) });
++      result.errors.push(`${name}: ${message}`);
++      throw error;
++    }
++  };
++  const shot = async (name) => {
++    await sleep(450);
++    try {
++      const content = window.getContentBounds();
++      const size = {
++        width: Math.max(1, Math.round(content.width)),
++        height: Math.max(1, Math.round(content.height)),
++      };
++      const sources = await desktopCapturer.getSources({
++        types: ['window'],
++        thumbnailSize: size,
++        fetchWindowIcons: false,
++      });
++      const mediaId = typeof window.getMediaSourceId === 'function' ? window.getMediaSourceId() : '';
++      const title = window.getTitle();
++      const source =
++        (mediaId && sources.find((item) => item.id === mediaId)) ||
++        sources.find((item) => item.name === title) ||
++        sources.find((item) => typeof item.name === 'string' && item.name.includes('My Agent'));
++      if (!source) {
++        throw new Error(`no window picture of "${title}" in ${JSON.stringify(sources.map((item) => item.name))}`);
++      }
++      const image = source.thumbnail;
++      if (image.isEmpty() || image.getSize().width === 0) {
++        throw new Error(`the picture of "${source.name}" is empty`);
++      }
++      // The window picture does not include the child app view, so draw the
++      // real app view picture over its place in the window picture.
++      let finalImage = image;
++      const shown = getViewState();
++      if (shown && shown.visible && shown.bounds) {
++        let appImage = null;
++        for (let attempt = 0; attempt < 15 && !appImage; attempt += 1) {
++          try {
++            const picture = await shown.view.webContents.capturePage();
++            if (!picture.isEmpty()) appImage = picture;
++            else await sleep(200);
++          } catch {
++            await sleep(200);
++          }
++        }
++        if (!appImage) throw new Error('the picture of the app view is empty');
++        {
++          const win = window.getBounds();
++          const content = window.getContentBounds();
++          const thumb = image.getSize();
++          const b = shown.bounds;
++          const sx = thumb.width / win.width;
++          const sy = thumb.height / win.height;
++          const box = {
++            x: Math.round((content.x - win.x + b.x) * sx),
++            y: Math.round((content.y - win.y + b.y) * sy),
++            width: Math.round(b.width * sx),
++            height: Math.round(b.height * sy),
++          };
++          const dataUrl = await window.webContents.executeJavaScript(
++            `(async () => {
++              const load = (src) => new Promise((resolve, reject) => {
++                const img = new Image();
++                img.onload = () => resolve(img);
++                img.onerror = () => reject(new Error('picture load failed'));
++                img.src = src;
++              });
++              const shell = await load(${JSON.stringify(image.toDataURL())});
++              const app = await load(${JSON.stringify(appImage.toDataURL())});
++              const canvas = document.createElement('canvas');
++              canvas.width = ${thumb.width};
++              canvas.height = ${thumb.height};
++              const ctx = canvas.getContext('2d');
++              ctx.drawImage(shell, 0, 0, canvas.width, canvas.height);
++              ctx.drawImage(app, ${box.x}, ${box.y}, ${box.width}, ${box.height});
++              return canvas.toDataURL('image/png');
++            })()`,
++            true,
++          );
++          const composed = nativeImage.createFromDataURL(dataUrl);
++          if (!composed.isEmpty()) finalImage = composed;
++        }
++      }
++      const px = finalImage.getSize();
++      const png = finalImage.toPNG();
++      await writeFile(join(shotsDir, name), png);
++      result.shots.push({ name, bytes: png.length, width: px.width, height: px.height, source: source.name });
++    } catch (error) {
++      const message = `shot ${name}: ${error?.message || error}`;
++      result.errors.push(message);
++      result.shots.push({ name, error: String(error?.message || error) });
++    }
++  };
++  const viewWait = async (predicate, label, timeout) => {
++    await waitMain(() => {
++      const state = getViewState();
++      return Boolean(state && predicate(state));
++    }, label, timeout);
++    const state = getViewState();
++    if (!state || !predicate(state)) throw new Error(`${label}: the state changed`);
++    return state;
++  };
++  const viewGone = (label = 'app view closed') => waitMain(() => !getViewState(), label);
++  const assertBounds = (state, measured, label) => {
++    const box = window.getContentBounds();
++    const b = state.bounds;
++    if (!state.visible) throw new Error(`${label}: the app view is not visible`);
++    if (!b || typeof b !== 'object') throw new Error(`${label}: no app view bounds`);
++    if (!(b.x >= measured.sidebarRight)) {
++      throw new Error(`${label}: view x ${b.x} is over the side menu (${measured.sidebarRight})`);
++    }
++    const barBottom = Math.max(measured.barBottom, measured.sidebarBottom || 0);
++    if (!(b.y >= barBottom)) {
++      throw new Error(`${label}: view y ${b.y} is over the bar (${barBottom})`);
++    }
++    if (b.x + b.width > box.width + 1) {
++      throw new Error(`${label}: view right ${b.x + b.width} is past the window ${box.width}`);
++    }
++    if (b.y + b.height > box.height + 1) {
++      throw new Error(`${label}: view bottom ${b.y + b.height} is past the window ${box.height}`);
++    }
++    if (
++      Math.abs(b.x - measured.area.x) > 1 ||
++      Math.abs(b.y - measured.area.y) > 1 ||
++      Math.abs(b.width - measured.area.width) > 1 ||
++      Math.abs(b.height - measured.area.height) > 1
++    ) {
++      throw new Error(
++        `${label}: view bounds ${JSON.stringify(b)} do not match the page area ${JSON.stringify(measured.area)}`,
++      );
++    }
++    return { bounds: b, window: { width: box.width, height: box.height }, measured };
++  };
++
++  try {
++    await step('prepare the window with the light theme', async () => {
++      const work = screen.getPrimaryDisplay().workAreaSize;
++      const width = Math.max(860, Math.min(1060, work.width - 80));
++      const height = Math.max(600, Math.min(700, work.height - 100));
++      window.setBounds({ x: 10, y: 10, width, height });
++      window.show();
++      window.focus();
++      await sleep(500);
++      const info = await page(`
++        if (location.pathname !== '/') {
++          history.pushState({}, '', '/');
++          window.dispatchEvent(new PopStateEvent('popstate'));
++        }
++        try { await window.nodDesktop.saveSettings({ theme: 'light' }); }
++        catch (error) { throw new Error('theme: ' + (error?.message || error)); }
++        await waitFor(() => document.querySelector('a.bot-foot-item[href="/library"]'), 'sidebar link');
++        await sleep(350);
++        return { path: location.pathname, theme: document.documentElement.dataset.theme || '' };
++      `);
++      return { ...info, width, height };
++    });
++
++    await step('library: open an app and return with Back', async () => {
++      const info = await page(`return await openFromLibrary();`);
++      let state;
++      try {
++        state = await viewWait((s) => s.visible === true, 'view visible from the library', 5000);
++      } catch (error) {
++        const diag = await page(`
++          const box = document.querySelector('.my-app-view-area')?.getBoundingClientRect();
++          const rect = box ? { x: Math.round(box.left), y: Math.round(box.top), width: Math.round(box.width), height: Math.round(box.height) } : null;
++          const result = rect ? await window.myAgentDesktop.apps.setRect({ id: A.appId, rect }).catch((e) => ({ error: String(e?.message || e) })) : null;
++          const areas = {
++            sidebarRight: Math.ceil(document.querySelector('aside.sidebar')?.getBoundingClientRect().right || 0),
++            barBottom: Math.ceil(document.querySelector('[data-app-view-bar]')?.getBoundingClientRect().bottom || 0),
++            controlsWidth: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--window-controls-width')) || 0,
++            innerWidth, innerHeight, rect,
++          };
++          return { areas, result, current: await window.myAgentDesktop.apps.current().catch((e) => ({ error: String(e?.message || e) })) };
++        `).catch((e) => ({ error: String(e?.message || e) }));
++        const mainDiag = {
++          content: window.getContentBounds(),
++          bounds: window.getBounds(),
++          zoom: window.webContents.getZoomFactor(),
++          scale: screen.getPrimaryDisplay().scaleFactor,
++          work: screen.getPrimaryDisplay().workAreaSize,
++          current: getViewState() ? { visible: getViewState().visible, bounds: getViewState().bounds } : null,
++        };
++        error.message += `; info=${JSON.stringify(info)}; diag=${JSON.stringify(diag)}; main=${JSON.stringify(mainDiag)}`;
++        throw error;
++      }
++      const bounds = assertBounds(state, info, 'library open');
++      const appFrame = state.view.webContents.mainFrame.frames[0];
++      const viewText = appFrame
++        ? await appFrame
++            .executeJavaScript('document.body.innerText', true)
++            .catch((error) => `error: ${error?.message || error}`)
++        : 'error: no app frame';
++      await shot('01-library-app-open.png');
++      const back = await page(`
++        const button = document.querySelector('[data-app-view-bar] button[aria-label="Back"]');
++        if (!button) throw new Error('no Back button');
++        button.click();
++        await waitFor(() => location.pathname === '/library' && !document.querySelector('[data-app-view-bar]'), 'back to library');
++        await waitFor(() => document.activeElement && document.activeElement.matches('[data-app-focus="library-app-' + A.appId + '"]'), 'focus returns to the library tile');
++        return { path: location.pathname, focused: document.activeElement.getAttribute('data-app-focus') };
++      `);
++      await viewGone('view closed after Back');
++      await shot('02-back-to-library.png');
++      return { ...info, barBack: info.back, ...bounds, back, viewText };
++    });
++
++    await step('chat card: open the app and return to the same chat', async () => {
++      const before = await page(`
++        const brand = document.querySelector('a.bot-brand');
++        if (!brand) throw new Error('no chat link in the side menu');
++        brand.click();
++        await waitFor(() => location.pathname === '/' && document.querySelector('[data-app-focus="app-' + A.appId + '"]'), 'chat app card');
++        const card = document.querySelector('[data-app-focus="app-' + A.appId + '"]');
++        card.scrollIntoView({ block: 'center' });
++        await sleep(200);
++        return { path: location.pathname, card: card.innerText.replace(/\\s+/g, ' ').trim().slice(0, 120) };
++      `);
++      await shot('03-chat-card.png');
++      const info = await page(`
++        document.querySelector('[data-app-focus="app-' + A.appId + '"]').click();
++        await waitFor(() => location.pathname === '/my-apps/' + A.appId && document.querySelector('[data-app-view-bar]'), 'app route from the chat card');
++        await waitFor(() => !document.querySelector('.my-app-view-loading') && document.querySelector('[data-app-view-bar] h1')?.textContent.trim() === A.appName, 'app name in bar');
++        return appBarInfo();
++      `);
++      const state = await viewWait((s) => s.visible === true, 'view visible from the chat');
++      const bounds = assertBounds(state, info, 'chat open');
++      await shot('04-app-open-from-chat.png');
++      const back = await page(`
++        document.querySelector('[data-app-view-bar] button[aria-label="Back"]').click();
++        await waitFor(() => location.pathname === '/' && !document.querySelector('[data-app-view-bar]'), 'back to the chat');
++        await waitFor(() => document.activeElement && document.activeElement.matches('[data-app-focus="app-' + A.appId + '"]'), 'focus returns to the chat card');
++        await sleep(200);
++        return { path: location.pathname + location.search, focused: document.activeElement.getAttribute('data-app-focus') };
++      `);
++      await viewGone('view closed after the chat Back');
++      await shot('05-back-to-chat.png');
++      return { before, ...info, barBack: info.back, ...bounds, back };
++    });
++
++    await step('side menu click leaves the open app', async () => {
++      await page(`
++        await waitFor(() => document.querySelector('[data-app-focus="app-' + A.appId + '"]'), 'chat card again');
++        document.querySelector('[data-app-focus="app-' + A.appId + '"]').click();
++        await waitFor(() => location.pathname === '/my-apps/' + A.appId && document.querySelector('[data-app-view-bar]'), 'app open again');
++        return true;
++      `);
++      await viewWait((s) => s.visible === true, 'view visible before the side menu click');
++      const after = await page(`
++        const link = document.querySelector('a.bot-foot-item[href="/library"]');
++        if (!link) throw new Error('no library link in the side menu');
++        link.click();
++        await waitFor(() => location.pathname === '/library' && !document.querySelector('[data-app-view-bar]') && document.querySelector('.library-apps, .library-scroll'), 'library after the side menu click');
++        return { path: location.pathname, title: document.title };
++      `);
++      await viewGone('view closed after the side menu click');
++      await shot('06-side-menu-leaves-app.png');
++      return after;
++    });
++
++    await step('Escape in the app view returns to the library', async () => {
++      const info = await page(`return await openFromLibrary();`);
++      await viewWait((s) => s.visible === true, 'view visible before Escape');
++      const state = getViewState();
++      state.view.webContents.focus();
++      state.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
++      state.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
++      const after = await page(`
++        await waitFor(() => location.pathname === '/library' && !document.querySelector('[data-app-view-bar]'), 'back to library after Escape');
++        await sleep(600);
++        const active = document.activeElement;
++        return {
++          path: location.pathname,
++          focused: active ? active.getAttribute('data-app-focus') : null,
++          activeTag: active ? active.tagName + '.' + String(active.className).slice(0, 60) : null,
++          hasFocus: document.hasFocus(),
++          historyLength: history.length,
++        };
++      `);
++      if (after.focused !== 'library-app-' + appId) throw new Error('focus after Escape: ' + JSON.stringify(after));
++      await viewGone('view closed after Escape');
++      await shot('07-escape-back-to-library.png');
++      return { ...info, after };
++    });
++
++    await step('Alt+Left in the app view returns to the library', async () => {
++      const info = await page(`return await openFromLibrary();`);
++      await viewWait((s) => s.visible === true, 'view visible before Alt+Left');
++      const pre = await page(`return { state: history.state, path: location.pathname, hasFocus: document.hasFocus() };`);
++      const state = getViewState();
++      state.view.webContents.focus();
++      state.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Left', modifiers: ['alt'] });
++      state.view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Left', modifiers: ['alt'] });
++      const after = await page(`
++        await waitFor(() => location.pathname === '/library' && !document.querySelector('[data-app-view-bar]'), 'back to library after Alt+Left');
++        await sleep(600);
++        const active = document.activeElement;
++        return {
++          path: location.pathname,
++          focused: active ? active.getAttribute('data-app-focus') : null,
++          activeTag: active ? active.tagName + '.' + String(active.className).slice(0, 60) : null,
++          hasFocus: document.hasFocus(),
++          tilePresent: Boolean(document.querySelector('[data-app-focus="library-app-' + A.appId + '"]')),
++          historyLength: history.length,
++        };
++      `);
++      if (after.focused !== 'library-app-' + appId) throw new Error('focus after Alt+Left: ' + JSON.stringify({ pre, after }));
++      await viewGone('view closed after Alt+Left');
++      return { ...info, after };
++    });
++
++    await step('an app menu and a shell dialog hide the view', async () => {
++      const info = await page(`return await openFromLibrary();`);
++      await viewWait((s) => s.visible === true, 'view visible before the menu');
++      const menu = await page(`
++        document.querySelector('[data-app-view-bar] button[aria-label="App menu"]').click();
++        await waitFor(() => document.querySelector('.my-app-view-menu[role="menu"], [role="menu"]'), 'app menu');
++        return { labels: [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim()) };
++      `);
++      await viewWait((s) => s.visible === false, 'view hidden while the app menu is open');
++      await shot('08-app-menu-over-app.png');
++      const closedMenu = await page(`
++        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
++        await waitFor(() => !document.querySelector('.my-app-view-menu'), 'menu closed');
++        return { menuOpen: Boolean(document.querySelector('.my-app-view-menu')) };
++      `);
++      await viewWait((s) => s.visible === true, 'view visible after the menu closed');
++      const dialog = await page(`
++        window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', code: 'Comma', ctrlKey: true, bubbles: true, cancelable: true }));
++        await waitFor(() => document.querySelector('[role="dialog"]'), 'settings dialog over the app');
++        const box = document.querySelector('[role="dialog"]');
++        return {
++          role: box.getAttribute('role'),
++          settings: box.classList.contains('settings-dialog') || Boolean(box.querySelector('.settings-dialog')),
++          barStillThere: Boolean(document.querySelector('[data-app-view-bar]')),
++          path: location.pathname,
++        };
++      `);
++      await viewWait((s) => s.visible === false, 'view hidden while the settings dialog is open');
++      await shot('09-dialog-over-app.png');
++      const closedDialog = await page(`
++        const close = document.querySelector('.settings-dialog .dialog-close, [role="dialog"] .dialog-close, [role="dialog"] button[aria-label="Close"]');
++        if (!close) throw new Error('no Close button on the settings dialog');
++        close.click();
++        await waitFor(() => !document.querySelector('[role="dialog"]'), 'settings dialog closed');
++        return { dialogOpen: Boolean(document.querySelector('[role="dialog"]')) };
++      `);
++      await viewWait((s) => s.visible === true, 'view visible after the dialog closed');
++      return { ...info, menu, closedMenu, dialog, closedDialog };
++    });
++
++    await step('the view follows a small and a large window', async () => {
++      const info = await page(`return await openFromLibrary();`);
++      const state = await viewWait((s) => s.visible === true, 'view visible before the resize');
++      const initial = assertBounds(state, info, 'normal window');
++      const work = screen.getPrimaryDisplay().workAreaSize;
++      // The engine window cannot be smaller than 700 by 600, so use that size.
++      window.setSize(700, 600);
++      await sleep(800);
++      const smallState = await viewWait(
++        (s) => s.visible === true && s.bounds && s.bounds.width < initial.bounds.width - 20,
++        'view follows the small window',
++      ).catch(async (error) => {
++        const m = await page(`return measure();`).catch(() => null);
++        const st = getViewState();
++        throw new Error(
++          `${error.message}; content=${JSON.stringify(window.getContentBounds())}; state=${JSON.stringify(st ? { visible: st.visible, bounds: st.bounds } : null)}; measured=${JSON.stringify(m)}`,
++        );
++      });
++      const smallInfo = await page(`return measure();`);
++      const small = assertBounds(smallState, smallInfo, 'small window');
++      await shot('10-small-window.png');
++      window.setContentSize(Math.min(1280, work.width - 10), Math.min(820, work.height - 50));
++      await sleep(800);
++      const largeState = await viewWait(
++        (s) => s.visible === true && s.bounds && s.bounds.width > small.bounds.width + 20,
++        'view follows the large window',
++      );
++      const largeInfo = await page(`return measure();`);
++      const large = assertBounds(largeState, largeInfo, 'large window');
++      await shot('11-large-window.png');
++      return { ...info, initial, small, large };
++    });
++
++    await step('an app that fails to load shows Try again and Back', async () => {
++      const failed = await page(`
++        history.pushState({}, '', '/my-apps/' + A.missingId);
++        window.dispatchEvent(new PopStateEvent('popstate'));
++        await waitFor(() => location.pathname === '/my-apps/' + A.missingId && document.querySelector('.my-app-view-error[role="alert"]'), 'error panel');
++        const panel = document.querySelector('.my-app-view-error');
++        return {
++          path: location.pathname,
++          title: document.querySelector('[data-app-view-bar] h1')?.textContent.trim() || '',
++          heading: panel.querySelector('h2')?.textContent.trim() || '',
++          text: panel.innerText.replace(/\\s+/g, ' ').slice(0, 300),
++          buttons: [...panel.querySelectorAll('button')].map((button) => button.textContent.trim()),
++          bar: Boolean(document.querySelector('[data-app-view-bar]')),
++        };
++      `);
++      if (!failed.buttons.includes('Try again') || !failed.buttons.includes('Back')) {
++        throw new Error(`the error panel buttons are ${JSON.stringify(failed.buttons)}`);
++      }
++      await shot('12-app-load-failed.png');
++      const retry = await page(`
++        const first = document.querySelector('.my-app-view-error');
++        const retryButton = [...first.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Try again');
++        if (!retryButton) throw new Error('no Try again button in the error panel');
++        retryButton.click();
++        await waitFor(
++          () => {
++            const panel = document.querySelector('.my-app-view-error');
++            return Boolean(panel && panel !== first && !document.querySelector('.my-app-view-loading'));
++          },
++          'error panel again after Try again',
++        );
++        return { stillFailed: Boolean(document.querySelector('.my-app-view-error')), path: location.pathname };
++      `);
++      const after = await page(`
++        await waitFor(() => document.querySelector('.my-app-view-error'), 'error panel for Back');
++        const panel = document.querySelector('.my-app-view-error');
++        const back = [...panel.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Back');
++        if (!back) throw new Error('no Back button in the error panel');
++        back.click();
++        await waitFor(() => location.pathname === '/my-apps' && !document.querySelector('[data-app-view-bar]') && !document.querySelector('.my-app-view-error'), 'back to my apps after a failed load');
++        return { path: location.pathname };
++      `);
++      await viewGone('no view after a failed load');
++      await shot('13-after-failed-back.png');
++      return { failed, retry, after };
++    });
++  } catch {
++    // The failed step is already recorded in steps and errors.
++  }
++  return result;
++}
+diff --git a/desktop/main/test-profile-hook.mjs b/desktop/main/test-profile-hook.mjs
+index d5f0fc4..7954b21 100644
+--- a/desktop/main/test-profile-hook.mjs
++++ b/desktop/main/test-profile-hook.mjs
+@@ -1,6 +1,9 @@
+-// Test-only hook for app/tests/real-app-pages.test.mjs. It exists only when
+-// nodBuild.testProfile === true (the test-profile copy) and both test
+-// environment values are set. A normal build always gets null and ignores it.
++// Test-only hook for app/tests/real-app-pages.test.mjs and
++// app/tests/real-app-view.test.mjs. It exists only when nodBuild.testProfile
++// === true (the test-profile copy) and both test environment values are set.
++// A normal build always gets null and ignores it.
++import { isAbsolute } from 'node:path';
++
+ export function testProfilePageHook({ testProfile = false, env = process.env } = {}) {
+   if (testProfile !== true) return null;
+   const origin = typeof env.MY_AGENT_TEST_STANDIN === 'string' ? env.MY_AGENT_TEST_STANDIN.trim() : '';
+@@ -19,5 +22,15 @@ export function testProfilePageHook({ testProfile = false, env = process.env } =
+     url.origin !== origin
+   )
+     return null;
+-  return { origin, resultFile };
++  const shots = typeof env.MY_AGENT_TEST_APP_VIEW_SHOTS === 'string' ? env.MY_AGENT_TEST_APP_VIEW_SHOTS.trim() : '';
++  const appId = typeof env.MY_AGENT_TEST_APP_ID === 'string' ? env.MY_AGENT_TEST_APP_ID.trim() : '';
++  const appName =
++    typeof env.MY_AGENT_TEST_APP_NAME === 'string' ? env.MY_AGENT_TEST_APP_NAME.trim().slice(0, 80) : '';
++  const validId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(appId);
++  const appViewShots = shots && isAbsolute(shots) && validId ? shots : '';
++  return {
++    origin,
++    resultFile,
++    ...(appViewShots ? { appViewShots, appId, appName: appName || 'Shopping list' } : {}),
++  };
+ }
+diff --git a/src/web/components/my-app-view.tsx b/src/web/components/my-app-view.tsx
+index af7fcc2..1d2ee95 100644
+--- a/src/web/components/my-app-view.tsx
++++ b/src/web/components/my-app-view.tsx
+@@ -30,9 +30,26 @@ export function MyAppView({ id }: { id: string }) {
+     const target = appViewBackTarget(state);
+     if (target && window.history.length > 1) window.history.back();
+     else navigate('/my-apps');
+-    window.requestAnimationFrame(() => {
+-      window.requestAnimationFrame(() => focusAppTrigger(focus));
+-    });
++    // The page that holds the trigger can render a few frames after Back and
++    // can replace its nodes. Keep the trigger focused until it stays focused.
++    if (!focus) return;
++    let frames = 0;
++    let stable = 0;
++    const restore = () => {
++      window.requestAnimationFrame(() => {
++        const active = document.activeElement;
++        if (active instanceof Element && active.getAttribute('data-app-focus') === focus) {
++          stable += 1;
++          if (stable >= 6) return;
++        } else {
++          stable = 0;
++          focusAppTrigger(focus);
++        }
++        frames += 1;
++        if (frames < 120) restore();
++      });
++    };
++    restore();
+   }, []);
+ 
+   useEffect(() => {
+@@ -80,7 +97,7 @@ export function MyAppView({ id }: { id: string }) {
+     openedRef.current = false;
+     const stopClosed = bridge.apps.onClosed((value) => {
+       if (cancelled || value.id !== id) return;
+-      if (value.reason === 'escape') {
++      if (value.reason === 'escape' || value.reason === 'back') {
+         leave();
+         return;
+       }
+@@ -131,12 +148,20 @@ export function MyAppView({ id }: { id: string }) {
+       .setRect({
+         id,
+         rect: {
+-          x: Math.round(box.left),
+-          y: Math.round(box.top),
+-          width: Math.round(box.width),
+-          height: Math.round(box.height),
++          x: box.left,
++          y: box.top,
++          width: box.width,
++          height: box.height,
+         },
+       })
++      .then((result) => {
++        if (result && result.ok === false && result.reason !== 'stale') {
++          openedRef.current = false;
++          void bridge.apps.close().catch(() => {});
++          setStatus('error');
++          setMessage('The app could not be shown in this window. Try again, or go back.');
++        }
++      })
+       .catch(() => {});
+   }, [bridge, id]);
+ 
+diff --git a/src/web/lib/my-app-view.ts b/src/web/lib/my-app-view.ts
+index 22d4596..90ad678 100644
+--- a/src/web/lib/my-app-view.ts
++++ b/src/web/lib/my-app-view.ts
+@@ -44,16 +44,18 @@ export function rememberAppTrigger(element: HTMLElement | null | undefined): voi
+   lastTrigger = element ?? null;
+ }
+ 
+-export function focusAppTrigger(key: string | null): void {
+-  if (!key) return;
++export function focusAppTrigger(key: string | null): boolean {
++  if (!key) return false;
+   const byKey = document.querySelector<HTMLElement>(`[data-app-focus="${CSS.escape(key)}"]`);
+   if (byKey && !byKey.hasAttribute('disabled')) {
+     byKey.focus();
+-    return;
++    return true;
+   }
+   if (lastTrigger && lastTrigger.isConnected && !lastTrigger.hasAttribute('disabled')) {
+     lastTrigger.focus();
++    return true;
+   }
++  return false;
+ }
+ 
+ /** The app view hides while a shell dialog, menu or a Select pull-down is open. */

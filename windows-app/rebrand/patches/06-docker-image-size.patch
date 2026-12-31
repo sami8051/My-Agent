@@ -1,0 +1,14 @@
+# Why: find the workload image size by name (Docker 29 reports the manifest digest as the image id)
+diff --git a/desktop/scripts/prepare-windows-runtime.mjs b/desktop/scripts/prepare-windows-runtime.mjs
+index 7ab89b6..47e7bee 100644
+--- a/desktop/scripts/prepare-windows-runtime.mjs
++++ b/desktop/scripts/prepare-windows-runtime.mjs
+@@ -36,7 +36,7 @@ for (const image of images.images)
+     throw new Error('A Windows workload image failed its integrity check.');
+ for (const image of images.images) {
+   image.size = Number(
+-    await run('docker', ['image', 'inspect', '--format', '{{.Size}}', image.id], {
++    await run('docker', ['image', 'inspect', '--format', '{{.Size}}', image.reference], {
+       output: 'stdout',
+     }),
+   );

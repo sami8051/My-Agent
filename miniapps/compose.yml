@@ -1,0 +1,55 @@
+services:
+  init-data:
+    image: node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+    user: "0:0"
+    command: ["chown", "-R", "node:node", "/data"]
+    volumes:
+      - my-apps-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  my-apps:
+    image: node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+    command: node /app/server.mjs
+    user: node
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    volumes:
+      - ./:/app:ro
+      - my-apps-data:/data
+    ports:
+      - "127.0.0.1:${MY_APPS_PORT:-4320}:4320"
+    environment:
+      PHONE_KEY_SHA256: ${PHONE_KEY_SHA256:?PHONE_KEY_SHA256 is required}
+      MCP_KEY: ${MCP_KEY:?MCP_KEY is required}
+      HOST: "0.0.0.0"
+      TZ: ${TZ:-Europe/London}
+      PUBLIC_URL: ${NOD_PUBLIC_URL:-}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    init: true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4320/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  my-apps-data:

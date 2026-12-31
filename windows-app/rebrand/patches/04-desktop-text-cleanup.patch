@@ -1,0 +1,188 @@
+# Why: desktop text cleanup: no analytics ID dialog or update download link
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index a6cebac..e154f15 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -3032,25 +3032,6 @@ function updateFailureDetails(error) {
+ }
+ 
+ async function openUpdateDownload() {
+-  while (!installingUpdate) {
+-    try {
+-      await shell.openExternal('https://nod.n8n.io/docs/get-started/install-desktop/');
+-      return true;
+-    } catch (error) {
+-      const detail = updateFailureDetails(error);
+-      await updateEvent('download-page-failed', { message: detail });
+-      const { response } = await dialog.showMessageBox({
+-        type: 'info',
+-        message: 'My Agent could not open the download page.',
+-        detail: `${detail}\n\nhttps://nod.n8n.io/docs/get-started/install-desktop/`,
+-        buttons: ['Try again', quitting ? 'Quit My Agent' : 'Not now'],
+-        defaultId: 1,
+-        cancelId: 1,
+-        noLink: true,
+-      });
+-      if (response !== 0) return false;
+-    }
+-  }
+   return false;
+ }
+ 
+@@ -3273,7 +3254,7 @@ async function checkForUpdates(
+         const { response } = await dialog.showMessageBox({
+           type: 'info',
+           message: restarting ? 'Couldn’t restart My Agent' : 'Couldn’t update My Agent',
+-          detail: `${message}\n\nYou can keep using Nod.`,
++          detail: `${message}\n\nYou can keep using My Agent.`,
+           buttons: [restarting ? 'Retry restart' : 'Try again', 'Download My Agent', 'Not now'],
+           defaultId: 2,
+           cancelId: 2,
+@@ -3553,33 +3534,17 @@ async function quit(complete, failure = 'My Agent could not finish shutting down
+ async function removeAllData() {
+   if (quitting) return;
+   if (remoteConnection) return replayOnboarding();
+-  let analyticsId;
+-  try {
+-    analyticsId = (await analyticsConfiguration()).distinctId;
+-  } catch {}
+-  let copied = false;
+-  while (true) {
+-    const buttons = analyticsId
+-      ? ['Remove all data', 'Cancel', copied ? 'Analytics ID copied' : 'Copy Analytics ID']
+-      : ['Remove all data', 'Cancel'];
+-    const { response } = await dialog.showMessageBox({
+-      type: 'warning',
+-      message: 'Remove all data and start over?',
+-      detail:
+-        'This permanently deletes your conversations, unsent drafts, files, memory, saved logins, cards, model and app connections, and settings from this computer. You cannot undo this.\n\nIt also erases your Analytics ID. If you want n8n to delete your usage data or conversation traces, copy your Analytics ID before continuing.\n\nNod stays installed and restarts automatically. You will need to complete setup again.',
+-      buttons,
+-      defaultId: 1,
+-      cancelId: 1,
+-      noLink: true,
+-    });
+-    if (analyticsId && response === 2) {
+-      clipboard.writeText(analyticsId);
+-      copied = true;
+-      continue;
+-    }
+-    if (response !== 0 || quitting) return;
+-    break;
+-  }
++  const { response } = await dialog.showMessageBox({
++    type: 'warning',
++    message: 'Remove all data and start over?',
++    detail:
++      'This permanently deletes your conversations, unsent drafts, files, memory, saved logins, cards, model and app connections, and settings from this computer. You cannot undo this.\n\nMy Agent stays installed and restarts automatically. You will need to complete setup again.',
++    buttons: ['Remove all data', 'Cancel'],
++    defaultId: 1,
++    cancelId: 1,
++    noLink: true,
++  });
++  if (response !== 0 || quitting) return;
+   await quit(async () => {
+     const { removeProfile } = await import(
+       pathToFileURL(join(engineRoot, 'desktop', 'runtime', 'index.mjs')).href
+@@ -3609,7 +3574,7 @@ async function finishQuit(complete, failure, update = false) {
+       const { response } = await dialog.showMessageBox({
+         type: 'warning',
+         message: installing ? 'My Agent could not install the update.' : failure,
+-        detail: `${detail}\n\n${installing ? 'My Agent has stopped. Try the installation again or download Nod.' : 'Try again to finish quitting.'}`,
++        detail: `${detail}\n\n${installing ? 'My Agent has stopped. Try the installation again or download My Agent.' : 'Try again to finish quitting.'}`,
+         buttons: installing
+           ? ['Retry installation', 'Download My Agent', 'Quit without updating']
+           : ['Try again', 'Quit anyway'],
+@@ -3712,7 +3677,7 @@ async function startEngine({ database, signal }) {
+   if (quitting || signal.aborted) throw new Error('My Agent is closing.');
+   update({
+     phase: 'starting',
+-    message: 'Starting Nod.',
++    message: 'Starting My Agent.',
+     needsRuntimeArchive: false,
+     unlockingKeys: false,
+   });
+@@ -3831,7 +3796,7 @@ async function startEngine({ database, signal }) {
+   while (Date.now() < deadline && engine === child && !signal.aborted) {
+     if (!slow && Date.now() - started > 20_000) {
+       slow = true;
+-      update({ message: 'Starting Nod. This can take a few minutes.' });
++      update({ message: 'Starting My Agent. This can take a few minutes.' });
+     }
+     try {
+       const response = await engineRequest('/api/health');
+diff --git a/public/connected.html b/public/connected.html
+index 60aeb51..458f52f 100644
+--- a/public/connected.html
++++ b/public/connected.html
+@@ -128,10 +128,10 @@
+         <img src="/favicon.png" alt="" width="28" height="28" />
+         <span>My Agent</span>
+       </div>
+-      <h1 id="title">Return to Nod</h1>
+-      <p id="message">Check your connection in Nod.</p>
++      <h1 id="title">Return to My Agent</h1>
++      <p id="message">Check your connection in My Agent.</p>
+       <div class="actions">
+-        <a id="return" class="return" href="/apps">Return to Nod</a>
++        <a id="return" class="return" href="/apps">Return to My Agent</a>
+       </div>
+     </main>
+     <script>
+diff --git a/src/server/composition.ts b/src/server/composition.ts
+index d278f8f..ef582e7 100644
+--- a/src/server/composition.ts
++++ b/src/server/composition.ts
+@@ -39,7 +39,6 @@ import {
+ import type { ProductAnalytics } from '../ports/analytics.ts';
+ import { createPostHogAnalytics } from '../providers/posthog/analytics.ts';
+ import type { OnboardingEmailDelivery } from '../ports/onboarding-email.ts';
+-import { createN8nOnboardingEmail } from '../providers/n8n/onboarding-email.ts';
+ import {
+   analyticsEnabled,
+   analyticsEnvironment,
+@@ -876,11 +875,12 @@ export function createDefaultAdapters(
+     },
+     linkPreviews: createPublicLinkPreviewProvider(),
+     flights: createGoogleFlights(),
+-    onboardingEmail: createN8nOnboardingEmail({
+-      url:
+-        env.NOD_ONBOARDING_EMAIL_URL ??
+-        'https://internal.users.n8n.cloud/webhook/nod/onboarding-updates',
+-    }),
++    onboardingEmail: {
++      configured: false,
++      async submit() {
++        return false;
++      },
++    },
+     feedback: createFeedbackDelivery(env),
+     traces,
+     get model() {
+diff --git a/src/server/onboarding-profile.ts b/src/server/onboarding-profile.ts
+index 99b1f25..70fdefa 100644
+--- a/src/server/onboarding-profile.ts
++++ b/src/server/onboarding-profile.ts
+@@ -185,7 +185,7 @@ export function createOnboardingProfile(options: {
+       if (!options.updatesEmail)
+         return response
+           .code(404)
+-          .send({ error: 'Email updates aren’t available in this version of Nod.' });
++          .send({ error: 'Email updates aren’t available in this version of My Agent.' });
+       if (!options.updatesEmail.enabled())
+         return response
+           .code(403)
+@@ -194,12 +194,12 @@ export function createOnboardingProfile(options: {
+       if (!options.updatesEmail.enabled())
+         return response.code(409).send({
+           error:
+-            'Sharing was turned off while submitting. Your email may already have been saved. Write to privacy@n8n.io to request deletion.',
++            'Sharing was turned off while submitting.',
+         });
+       if (!saved)
+         return response.code(502).send({
+           error:
+-            'The updates service didn’t confirm your email signup. Part of this attempt may still have been saved—try again, continue without subscribing, or write to privacy@n8n.io to request deletion.',
++            'The updates service is not available.',
+         });
+       return { ok: true };
+     });

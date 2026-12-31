@@ -1,0 +1,252 @@
+/*
+ * My Agent style sheet: the colours and type of the phone app
+ * (mobile/src/theme/tokens.ts), for light and dark themes.
+ * Loaded after Nod's own style sheets so these values win.
+ *
+ * Nod uses --black and --white, and its gray and pink scales, as fixed
+ * building-block colours in both themes (for example --black stays dark in
+ * the dark theme). Keep them fixed here and map the semantic tokens for each
+ * theme instead.
+ */
+:root:root {
+  --font-sans:
+    'Inter Variable', -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'Geist Mono', Menlo, Consolas, monospace;
+
+  /* Light palette */
+  --myagent-background: #f7f6f1;
+  --myagent-surface: #fdfcf8;
+  --myagent-surface-sage: #e9ecdf;
+  --myagent-user-bubble: #e3ebe0;
+  --myagent-ink: #252821;
+  --myagent-ink-muted: #585c52;
+  --myagent-line: #dedfd5;
+  --myagent-primary: #29362b;
+  --myagent-on-primary: #ffffff;
+  --myagent-accent: #4f613c;
+  --myagent-attention: #7a4f00;
+  --myagent-attention-surface: #f8ebcb;
+  --myagent-error: #9c3427;
+  --myagent-error-surface: #f9e6e1;
+  --myagent-on-primary-muted: #c9cfc5;
+  --myagent-orb: #7c9a5b;
+  --myagent-logo-mark: #29362b;
+
+  /* Fixed building blocks (same values in light and dark). */
+  --white: #fdfcf8;
+  --black: #161713;
+  --gray-0: #fdfcf8;
+  --gray-10: #f7f6f1;
+  --gray-15: #f1f0e9;
+  --gray-20: #e9ecdf;
+  --gray-25: #dedfd5;
+  --gray-30: #cfd2c5;
+  --gray-40: #b3b7aa;
+  --gray-50: #989c8f;
+  --gray-60: #7c8075;
+  --gray-70: #62665c;
+  --gray-80: #454940;
+  --gray-85: #34382f;
+  --gray-90: #252821;
+
+  --pink-10: #e9ecdf;
+  --pink-20: #e3ebe0;
+  --pink-30: #d3dcc8;
+  --brand-pink: #6b8a52;
+  --pink-70: #566943;
+  --pink-80: #29362b;
+
+  /* Semantic tokens: light theme. */
+  --color-bg-page: var(--myagent-background);
+  --color-bg-sidebar: var(--myagent-surface-sage);
+  --color-bg-raised: var(--myagent-surface);
+  --color-bg-overlay: var(--myagent-surface);
+  --color-bg-subtle: var(--myagent-surface-sage);
+  --color-bg-strong: var(--myagent-user-bubble);
+  --color-bg-inverse: var(--color-text);
+  --color-text-inverse: var(--color-bg-page);
+  --hover: var(--myagent-surface-sage);
+  --color-text: var(--myagent-ink);
+  --color-text-secondary: var(--myagent-ink-muted);
+  --color-text-tertiary: var(--myagent-ink-muted);
+  --color-text-placeholder: var(--myagent-ink-muted);
+  --color-base: var(--myagent-ink);
+  --color-border: #84877c;
+  --color-border-secondary: color-mix(in srgb, var(--color-base) 18%, transparent);
+  --color-border-tertiary: color-mix(in srgb, var(--color-base) 12%, transparent);
+  --color-border-quaternary: color-mix(in srgb, var(--color-base) 8%, transparent);
+  --accent: var(--myagent-accent);
+  --accent-soft: var(--myagent-surface-sage);
+  --myagent-accent-border: #7c8a6a;
+  --accent-border: var(--myagent-accent-border);
+  --link: var(--myagent-accent);
+  --link-hover: var(--myagent-primary);
+  --primary: var(--myagent-primary);
+  --primary-hover: #3a4a3c;
+  --primary-pressed: #4a5c4c;
+  --primary-foreground: var(--myagent-on-primary);
+  --chat-sent: var(--myagent-user-bubble);
+  --chat-sent-foreground: var(--myagent-ink);
+  --control: #f1f0e9;
+  --control-hover: #e9ecdf;
+  --control-active: #dedfd5;
+  --control-foreground: var(--myagent-ink);
+  --input-background: var(--myagent-surface);
+  --input-hover: var(--myagent-accent);
+  --switch-off: #7c8075;
+  --switch-on-accent: 70%;
+  --switch-thumb: #fdfcf8;
+  --ring: var(--myagent-accent);
+  --selection: var(--myagent-user-bubble);
+  --on-solid: var(--myagent-on-primary);
+  --destructive: var(--myagent-error);
+  --destructive-hover: #7e2a20;
+  --error: var(--myagent-error);
+  --error-soft: var(--myagent-error-surface);
+  --success: var(--myagent-accent);
+  --success-soft: var(--myagent-surface-sage);
+  --warning: var(--myagent-attention);
+  --warning-soft: var(--myagent-attention-surface);
+  /* No purple or other original colours: info notices use the warning colours. */
+  --info: var(--myagent-attention);
+  --info-soft: var(--myagent-attention-surface);
+  --chart-1: var(--myagent-accent);
+  --chart-2: var(--myagent-ink-muted);
+  --chart-3: var(--myagent-primary);
+  --chart-4: var(--myagent-line);
+  --chart-5: var(--myagent-orb);
+  --chart-6: var(--myagent-primary);
+  --chart-7: var(--myagent-primary);
+  --chart-8: var(--myagent-ink-muted);
+  --chart-9: var(--myagent-surface-sage);
+  --chart-10: var(--myagent-ink-muted);
+  --chart-11: var(--myagent-primary);
+  --chart-12: var(--myagent-line);
+  --chart-line-1: var(--myagent-accent);
+  --chart-line-2: var(--myagent-ink-muted);
+  --chart-line-3: var(--myagent-orb);
+}
+
+:root:root[data-theme='dark'] {
+  /* Dark palette */
+  --myagent-background: #161713;
+  --myagent-surface: #1e1f1a;
+  --myagent-surface-sage: #2a2d24;
+  --myagent-user-bubble: #2a3530;
+  --myagent-ink: #ecede5;
+  --myagent-ink-muted: #b0b4a6;
+  --myagent-line: #34362e;
+  --myagent-primary: #c3d3b2;
+  --myagent-on-primary: #1b2416;
+  --myagent-accent: #a9c08f;
+  --myagent-attention: #f0c66b;
+  --myagent-attention-surface: #3a2e14;
+  --myagent-error: #f2a698;
+  --myagent-error-surface: #3d211c;
+  --myagent-on-primary-muted: #4b5845;
+  --myagent-orb: #bfd98f;
+  --myagent-logo-mark: #f7f6f1;
+
+  /* Semantic tokens: dark theme. */
+  --color-bg-page: var(--myagent-background);
+  --color-bg-sidebar: var(--myagent-surface);
+  --color-bg-raised: var(--myagent-surface);
+  --color-bg-overlay: var(--myagent-surface-sage);
+  --color-bg-subtle: var(--myagent-surface-sage);
+  --color-bg-strong: var(--myagent-user-bubble);
+  --color-bg-inverse: var(--color-text);
+  --color-text-inverse: var(--color-bg-page);
+  --hover: var(--myagent-surface-sage);
+  --color-text: var(--myagent-ink);
+  --color-text-secondary: var(--myagent-ink-muted);
+  --color-text-tertiary: var(--myagent-ink-muted);
+  --color-text-placeholder: var(--myagent-ink-muted);
+  --color-base: var(--myagent-ink);
+  --color-border: #74786d;
+  --color-border-secondary: color-mix(in srgb, var(--color-base) 18%, transparent);
+  --color-border-tertiary: color-mix(in srgb, var(--color-base) 12%, transparent);
+  --color-border-quaternary: color-mix(in srgb, var(--color-base) 8%, transparent);
+  --accent: var(--myagent-accent);
+  --accent-soft: var(--myagent-surface-sage);
+  --myagent-accent-border: #6d7a63;
+  --accent-border: var(--myagent-accent-border);
+  --link: var(--myagent-accent);
+  --link-hover: var(--myagent-ink);
+  --primary: var(--myagent-primary);
+  --primary-hover: #d6e3c8;
+  --primary-pressed: #e4eeda;
+  --primary-foreground: var(--myagent-on-primary);
+  --chat-sent: var(--myagent-user-bubble);
+  --chat-sent-foreground: var(--myagent-ink);
+  --control: #2a2d24;
+  --control-hover: #34382f;
+  --control-active: #3f4238;
+  --control-foreground: var(--myagent-ink);
+  --input-background: var(--myagent-surface);
+  --input-hover: var(--myagent-ink-muted);
+  --switch-off: #989c8f;
+  --switch-on-accent: 100%;
+  --switch-thumb: #161713;
+  --ring: var(--myagent-accent);
+  --selection: var(--myagent-user-bubble);
+  --on-solid: var(--myagent-on-primary);
+  --destructive: var(--myagent-error);
+  --destructive-hover: #f6bdb2;
+  --error: var(--myagent-error);
+  --error-soft: var(--myagent-error-surface);
+  --success: var(--myagent-accent);
+  --success-soft: var(--myagent-surface-sage);
+  --warning: var(--myagent-attention);
+  --warning-soft: var(--myagent-attention-surface);
+  --info: var(--myagent-attention);
+  --info-soft: var(--myagent-attention-surface);
+  --chart-1: var(--myagent-accent);
+  --chart-2: var(--myagent-ink-muted);
+  --chart-3: var(--myagent-primary);
+  --chart-4: var(--myagent-line);
+  --chart-5: var(--myagent-orb);
+  --chart-6: var(--myagent-primary);
+  --chart-7: var(--myagent-primary);
+  --chart-8: var(--myagent-ink-muted);
+  --chart-9: var(--myagent-surface-sage);
+  --chart-10: var(--myagent-ink-muted);
+  --chart-11: var(--myagent-primary);
+  --chart-12: var(--myagent-line);
+  --chart-line-1: var(--myagent-accent);
+  --chart-line-2: var(--myagent-ink-muted);
+  --chart-line-3: var(--myagent-orb);
+}
+
+/* The phone app's pink tone follows the brand palette in both themes. */
+.bot-tone[data-tone='pink'] {
+  --accent: var(--myagent-accent);
+  --accent-soft: var(--myagent-surface-sage);
+  --accent-border: var(--myagent-accent-border);
+}
+
+/* The desktop launcher (setup, connection and progress pages) shares the palette. */
+html[data-desktop='true'],
+html[data-desktop='true'] body {
+  background: var(--myagent-background);
+  color: var(--myagent-ink);
+}
+
+/* The wordmark uses the phone app's title face when it is available. */
+.ob-welcome-wordmark,
+.privacy-brand span {
+  font-family: 'Newsreader', 'Iowan Old Style', Georgia, 'Times New Roman', serif;
+  letter-spacing: -0.02em;
+}
+
+/* Brand mark: no bounce or character animation; show our mark still. */
+.brand-glyph img,
+.ob-welcome-mark,
+.ob-notif-icon img {
+  animation: none !important;
+}
+
+/* The mark image is a square tile: round its corners like the phone app icon. */
+.ob-welcome-mark {
+  border-radius: 12px;
+  overflow: hidden;
+}

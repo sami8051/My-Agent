@@ -1,0 +1,122 @@
+# Why: remove the privacy, join and report screens and name the workflow file without n8n
+diff --git a/src/web/pages/onboarding/index.tsx b/src/web/pages/onboarding/index.tsx
+index a1ded84..8ca50fc 100644
+--- a/src/web/pages/onboarding/index.tsx
++++ b/src/web/pages/onboarding/index.tsx
+@@ -27,9 +27,7 @@ import { clearStored, readStep, writeStep } from './storage';
+ import { Welcome } from './steps/welcome';
+ import { Brain } from './steps/brain';
+ import { Email } from './steps/email';
+-import { Privacy } from './steps/privacy';
+ import { About } from './steps/about';
+-import { Join } from './steps/join';
+ import { Notifications } from './steps/notifications';
+ import { OnboardingFrame } from './frame';
+ 
+@@ -46,14 +44,12 @@ export type StepProps = {
+   traces?: { enabled: boolean; onChange(enabled: boolean): Promise<void> };
+ };
+ 
+-const screens: Record<OnboardingStep, ComponentType<StepProps>> = {
++const screens: Partial<Record<OnboardingStep, ComponentType<StepProps>>> = {
+   welcome: Welcome,
+   about: About,
+   email: Email,
+   brain: Brain,
+   notifications: Notifications,
+-  privacy: Privacy,
+-  join: Join,
+ };
+ 
+ function notificationsOff(ownerId: string) {
+@@ -364,7 +360,7 @@ export function Onboarding({
+ 
+   if (step === 'preferences') return <DesktopPreferencesSetup onReady={next} steps={steps} />;
+ 
+-  const Screen = screens[step];
++  const Screen = screens[step] ?? Welcome;
+   return (
+     <OnboardingFrame step={step} steps={steps} onFeedback={onFeedback} mainRef={main}>
+       <div className="ob-screen" inert={Boolean(finishing)} aria-busy={Boolean(finishing)}>
+diff --git a/desktop/ui/setup.tsx b/desktop/ui/setup.tsx
+index ec9ee23..42294cd 100644
+--- a/desktop/ui/setup.tsx
++++ b/desktop/ui/setup.tsx
+@@ -4,7 +4,6 @@ import { Progress } from './progress';
+ import { PasswordInput } from '../../src/web/ui/password-input';
+ import { Welcome, WelcomeNote } from '../../src/web/pages/onboarding/steps/welcome';
+ import { OnboardingFrame } from '../../src/web/pages/onboarding/frame';
+-import { StartupFeedback } from './feedback';
+ import {
+   applyPreferences,
+   desktopBridge,
+@@ -418,24 +417,6 @@ function Startup({ state, launcher }: { state: StartupState; launcher: Launcher
+                 ? 'Reconnect to server'
+                 : 'Try again'}
+           </button>
+-          {!failure.needsServerConnection && (
+-            <button
+-              type="button"
+-              disabled={working}
+-              onClick={() => {
+-                setReportError('');
+-                void desktop
+-                  .openStartupFeedback()
+-                  .catch((cause) =>
+-                    setReportError(
+-                      cause instanceof Error ? cause.message : 'The report form could not open.',
+-                    ),
+-                  );
+-              }}
+-            >
+-              Report bug
+-            </button>
+-          )}
+           <button
+             type="button"
+             disabled={working}
+@@ -505,17 +486,7 @@ function Setup({ state, launcher }: { state: StartupState; launcher: Launcher })
+     ) : (
+       <Startup state={state} launcher={launcher} />
+     );
+-  return (
+-    <>
+-      {page}
+-      {state.feedbackOpen && desktop && (
+-        <StartupFeedback
+-          desktop={desktop}
+-          onClose={() => launcher.update({ feedbackOpen: false })}
+-        />
+-      )}
+-    </>
+-  );
++  return page;
+ }
+ 
+ export function mount(launcher: Launcher) {
+diff --git a/src/web/lib/attachment-kind.ts b/src/web/lib/attachment-kind.ts
+index 142b4f7..e3049a6 100644
+--- a/src/web/lib/attachment-kind.ts
++++ b/src/web/lib/attachment-kind.ts
+@@ -30,7 +30,7 @@ export function fileSize(bytes: number) {
+ }
+ 
+ export function fileType(name: string) {
+-  if (/\.n8n\.json$/i.test(name)) return 'n8n workflow';
++  if (/\.n8n\.json$/i.test(name)) return 'Workflow file';
+   return /\.([a-z0-9]{1,10})$/i.exec(name)?.[1].toUpperCase() ?? 'File';
+ }
+ 
+diff --git a/desktop/scripts/build-ui.mjs b/desktop/scripts/build-ui.mjs
+index 1ce4495..d1ba67d 100644
+--- a/desktop/scripts/build-ui.mjs
++++ b/desktop/scripts/build-ui.mjs
+@@ -52,7 +52,7 @@ export async function buildDesktopUI(output = join(root, 'dist', 'desktop-ui'))
+   let html = await readFile(join(root, 'desktop', 'ui', 'index.html'), 'utf8');
+   for (const id of ['local', 'remote']) {
+     const { prelude } = await prerender(
+-      createElement(Progress, { title: 'Starting Nod…', description: ' ', local: id === 'local' }),
++      createElement(Progress, { title: 'Starting My Agent…', description: ' ', local: id === 'local' }),
+     );
+     const opening = `<template id="${id}">`;
+     if (!html.includes(opening))

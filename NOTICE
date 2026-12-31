@@ -1,0 +1,21 @@
+My Agent
+
+This project builds on open-source work by others.
+
+Nod
+  https://github.com/n8n-io/nod, version 0.11.4, Apache License 2.0
+  Included as an unchanged Git submodule in nod/. The files in
+  windows-app/rebrand/patches/ change it for My Agent: name, look, privacy
+  settings, phone access, apps, the installer and other behaviour.
+  windows-app/extension/ is a changed copy of nod/extension/chrome/.
+  The licence is in nod/LICENSE and its notices are in nod/NOTICE.
+
+TinyASR
+  Speech to text on the phone, Apache License 2.0.
+  See mobile/third_party/tinyasr/LICENSE.
+
+Inter, Newsreader and Vazirmatn
+  Fonts, SIL Open Font License 1.1, installed as npm packages.
+
+"Nod" and "n8n" are names of n8n GmbH. My Agent is an independent project and
+is not made, supported or endorsed by n8n.

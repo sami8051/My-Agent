@@ -1,0 +1,35 @@
+# Why: allow the packed setup logo and favicon in setupResource so the first page shows them
+diff --git a/desktop/main/settings.mjs b/desktop/main/settings.mjs
+index 7618afc..cfde85d 100644
+--- a/desktop/main/settings.mjs
++++ b/desktop/main/settings.mjs
+@@ -20,7 +20,15 @@ export function setupResource(value) {
+       !url.username &&
+       !url.password &&
+       !url.port &&
+-      ['/index.html', '/launch.js', '/setup.js', '/setup.css', '/InterVariable.woff2'].includes(
++      [
++        '/index.html',
++        '/launch.js',
++        '/setup.js',
++        '/setup.css',
++        '/InterVariable.woff2',
++        '/favicon.png',
++        '/nod-logo.png',
++      ].includes(
+         url.pathname,
+       )
+     )
+diff --git a/desktop/test/settings.test.mjs b/desktop/test/settings.test.mjs
+index fd4c991..7638f1e 100644
+--- a/desktop/test/settings.test.mjs
++++ b/desktop/test/settings.test.mjs
+@@ -73,6 +73,8 @@ import {
+ test('setup resources cannot read other origins or local files', () => {
+   assert.equal(setupResource('nod-setup://app/index.html?firstSetup=true'), 'index.html');
+   assert.equal(setupResource('nod-setup://app/setup.js'), 'setup.js');
++  assert.equal(setupResource('nod-setup://app/favicon.png'), 'favicon.png');
++  assert.equal(setupResource('nod-setup://app/nod-logo.png'), 'nod-logo.png');
+   for (const value of [
+     undefined,
+     'file:///etc/passwd',

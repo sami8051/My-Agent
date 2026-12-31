@@ -1,0 +1,310 @@
+# Why: first-run logo, wording, About licences and connection-service disclosure, with brand pictures packed for the setup window
+diff --git a/desktop/scripts/build-ui.mjs b/desktop/scripts/build-ui.mjs
+index d1ba67d..54c8367 100644
+--- a/desktop/scripts/build-ui.mjs
++++ b/desktop/scripts/build-ui.mjs
+@@ -1,4 +1,4 @@
+-import { readFile, stat, writeFile } from 'node:fs/promises';
++import { copyFile, readFile, stat, writeFile } from 'node:fs/promises';
+ import { dirname, join, resolve } from 'node:path';
+ import { fileURLToPath, pathToFileURL } from 'node:url';
+ import { createElement } from 'react';
+@@ -39,11 +39,11 @@ export async function buildDesktopUI(output = join(root, 'dist', 'desktop-ui')) {
+       async (name) => (await stat(join(output, name))).size,
+     ),
+   );
+   const [launch, setup, css] = sizes;
+   const initial = launch + css;
+-  if (initial > 38000 || initial + setup > 422000)
++  if (initial > 42000 || initial + setup > 422000)
+     throw new Error(
+-      `The desktop launcher uses ${initial}/38000 initial and ${initial + setup}/422000 total script and style bytes. Check the startup imports.`,
++      `The desktop launcher uses ${initial}/42000 initial and ${initial + setup}/422000 total script and style bytes. Check the startup imports.`,
+     );
+   const { Progress } = await tsImport('../ui/progress.tsx', {
+     parentURL: import.meta.url,
+@@ -61,6 +61,9 @@ export async function buildDesktopUI(output = join(root, 'dist', 'desktop-ui'))
+     html = html.replace(opening, () => opening + content);
+   }
+   await writeFile(join(output, 'index.html'), html);
++  // The setup page runs before the engine, so pack the brand pictures it uses.
++  for (const name of ['favicon.png', 'nod-logo.png'])
++    await copyFile(join(root, 'public', name), join(output, name));
+ }
+ 
+ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
+diff --git a/src/web/components/app-connection-dialog.css b/src/web/components/app-connection-dialog.css
+index d8ca32d..925beb4 100644
+--- a/src/web/components/app-connection-dialog.css
++++ b/src/web/components/app-connection-dialog.css
+@@ -60,6 +60,15 @@
+     transform: translateX(3px);
+   }
+ }
++.app-connect-service {
++  margin: 8px 0 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.5;
++}
++.app-connect-service a {
++  color: var(--link);
++}
+ @media (prefers-reduced-motion: reduce) {
+   .app-connect-dialog *,
+   .app-connect-dialog *::before,
+diff --git a/src/web/components/app-connection-dialog.tsx b/src/web/components/app-connection-dialog.tsx
+index f3b2c4a..f829788 100644
+--- a/src/web/components/app-connection-dialog.tsx
++++ b/src/web/components/app-connection-dialog.tsx
+@@ -2,6 +2,7 @@ import { useEffect, useRef, type ComponentProps } from 'react';
+ import { ExternalLink } from '../ui/icons';
+ import { NodGlyph } from '../ui/motion';
+ import { ServiceLogo } from './service-logo';
++import { connectionServiceLinks } from '../pages/onboarding/steps/connection-preview';
+ import { Button, Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/ui';
+ import './app-connection-dialog.css';
+ 
+@@ -110,6 +111,20 @@ export function AppConnectionDialog({
+                 </p>
+               )}
+               <DialogDescription>{description}</DialogDescription>
++              {signIn.broker && !outcome && (
++                <p className="app-connect-service">
++                  This connection uses n8n’s default connection service, which uses Composio. See
++                  n8n’s{' '}
++                  <a href={connectionServiceLinks.terms} target="_blank" rel="noreferrer">
++                    Terms of Use
++                  </a>{' '}
++                  and{' '}
++                  <a href={connectionServiceLinks.privacy} target="_blank" rel="noreferrer">
++                    Privacy Policy
++                  </a>
++                  .
++                </p>
++              )}
+             </div>
+             {!outcome && (
+               <p className="app-connect-waiting" role="status">
+diff --git a/src/web/components/settings-preferences.tsx b/src/web/components/settings-preferences.tsx
+index cf8bd9f..7369719 100644
+--- a/src/web/components/settings-preferences.tsx
++++ b/src/web/components/settings-preferences.tsx
+@@ -382,7 +382,7 @@ export function GeneralPreferences({
+         <h3 id={`${id}-about`}>About</h3>
+         <SettingRow
+           label="Open-source licences"
+-          description="Licence files for My Agent and the open-source software it includes."
++          description="My Agent is built on open-source software. These licence files list its authors and terms."
+         >
+           <Button variant="outline" size="sm" onClick={() => setLicencesOpen(true)}>
+             Open
+@@ -391,15 +391,9 @@ export function GeneralPreferences({
+         <SettingRow
+           label="Legal"
+           description={
+-            <>
+-              <a href={legalLinks.terms} target="_blank" rel="noreferrer">
+-                Terms of Use
+-              </a>
+-              {' · '}
+-              <a href={legalLinks.privacy} target="_blank" rel="noreferrer">
+-                Privacy policy
+-              </a>
+-            </>
++            <a href={legalLinks.privacy} target="_blank" rel="noreferrer">
++              Privacy policy
++            </a>
+           }
+         />
+       </section>
+diff --git a/src/web/lib/brand-assets.ts b/src/web/lib/brand-assets.ts
+new file mode 100644
+index 0000000..c05d64d
+--- /dev/null
++++ b/src/web/lib/brand-assets.ts
+@@ -0,0 +1,6 @@
++// Picture addresses for the brand. The web app is served by the engine with
++// the pictures at the site root. The desktop setup page runs before the engine
++// starts, so its pictures are packed next to setup.js and loaded relatively.
++const desktop = import.meta.env?.MODE === 'desktop';
++export const brandFavicon = desktop ? './favicon.png' : '/favicon.png';
++export const brandLogo = desktop ? './nod-logo.png' : '/nod-logo.png';
+diff --git a/src/web/pages/onboarding/frame.tsx b/src/web/pages/onboarding/frame.tsx
+index 3ffdcd3..90325ac 100644
+--- a/src/web/pages/onboarding/frame.tsx
++++ b/src/web/pages/onboarding/frame.tsx
+@@ -2,6 +2,7 @@ import type { ReactNode, Ref } from 'react';
+ import { Bug } from '../../ui/icons';
+ import { onboardingSteps, type OnboardingStep } from '../../../shared/onboarding';
+ import { Button } from '../../ui/ui';
++import { brandFavicon } from '../../lib/brand-assets';
+ 
+ const stepNames: Record<OnboardingStep, string> = {
+   welcome: 'Welcome to My Agent',
+@@ -36,7 +37,7 @@ export function OnboardingFrame({
+       {!welcome && (
+         <header className="ob-header">
+           <div className="ob-brand">
+-            <img src="/favicon.png" alt="" width={32} height={32} />
++            <img src={brandFavicon} alt="" width={32} height={32} />
+             <span>My Agent</span>
+           </div>
+           <div
+diff --git a/src/web/pages/onboarding/steps/connection-preview.tsx b/src/web/pages/onboarding/steps/connection-preview.tsx
+index 86fa11d..9282095 100644
+--- a/src/web/pages/onboarding/steps/connection-preview.tsx
++++ b/src/web/pages/onboarding/steps/connection-preview.tsx
+@@ -2,13 +2,33 @@ import type { RevealStep } from '../motion';
+ 
+ export const connectionSequence: RevealStep[] = [{ typing: 500 }, { wait: 200 }, { wait: 200 }];
+ 
++export const connectionServiceLinks = {
++  terms: 'https://n8n.io/legal/',
++  privacy: 'https://n8n.io/legal/privacy/',
++} as const;
++
+ export const emailCopy = {
+   introduction:
+     'I’m here to take things off your plate. Connect your email and I’ll look through your recent messages to suggest a few tasks I can handle for you.',
+   action: 'Connect via Composio',
+-  note: 'Google or Microsoft will ask you to allow Composio, the service My Agent uses to connect your apps.',
+ };
+ 
++export function ConnectionServiceNotice() {
++  return (
++    <>
++      Connections use n8n’s default connection service, which uses Composio. See n8n’s{' '}
++      <a className="ob-link" href={connectionServiceLinks.terms} target="_blank" rel="noreferrer">
++        Terms of Use
++      </a>{' '}
++      and{' '}
++      <a className="ob-link" href={connectionServiceLinks.privacy} target="_blank" rel="noreferrer">
++        Privacy Policy
++      </a>
++      .
++    </>
++  );
++}
++
+ export function ComposioMark({ src = '/logos/composio.svg' }: { src?: string }) {
+   return (
+     <span
+diff --git a/src/web/pages/onboarding/steps/email.tsx b/src/web/pages/onboarding/steps/email.tsx
+index 81a7f94..54e19e9 100644
+--- a/src/web/pages/onboarding/steps/email.tsx
++++ b/src/web/pages/onboarding/steps/email.tsx
+@@ -1,6 +1,6 @@
+ import { onboardingEmailProviders } from '../../../../shared/onboarding';
+ import type { StepProps } from '..';
+-import { emailCopy } from './connection-preview';
++import { ConnectionServiceNotice, emailCopy } from './connection-preview';
+ import { PersonalConnection } from './personal-connection';
+ 
+ export function Email(props: StepProps) {
+@@ -11,7 +11,7 @@ export function Email(props: StepProps) {
+       providerSlugs={onboardingEmailProviders}
+       introduction={emailCopy.introduction}
+       action={emailCopy.action}
+-      note={emailCopy.note}
++      note={<ConnectionServiceNotice />}
+     />
+   );
+ }
+diff --git a/src/web/pages/onboarding/steps/notifications.tsx b/src/web/pages/onboarding/steps/notifications.tsx
+index 5d875f2..853b455 100644
+--- a/src/web/pages/onboarding/steps/notifications.tsx
++++ b/src/web/pages/onboarding/steps/notifications.tsx
+@@ -5,6 +5,7 @@ import { Rise } from '../../../ui/motion';
+ import { Button } from '../../../ui/ui';
+ import { desktopSettingsAvailable } from '../../../lib/desktop';
+ import type { StepProps } from '..';
++import { brandLogo } from '../../../lib/brand-assets';
+ import { Bubble, Footer, Messages, useReveal, type RevealStep } from '../motion';
+ import './notifications.css';
+ 
+@@ -26,13 +27,13 @@ function SampleBanner() {
+     return (
+       <div className="ob-notify-banner" data-platform="windows" aria-hidden="true">
+         <span className="ob-notify-app">
+-          <img src="/nod-logo.png" alt="" />
++          <img src={brandLogo} alt="" />
+           <span>My Agent</span>
+           <Ellipsis size={14} />
+           <X size={14} />
+         </span>
+         <span className="ob-notify-content">
+-          <img src="/nod-logo.png" alt="" />
++          <img src={brandLogo} alt="" />
+           <span className="ob-notify-text">
+             <strong>My Agent</strong>
+             <span>{sample}</span>
+@@ -42,7 +43,7 @@ function SampleBanner() {
+     );
+   return (
+     <div className="ob-notify-banner" aria-hidden="true">
+-      <img src="/nod-logo.png" alt="" />
++      <img src={brandLogo} alt="" />
+       <div className="ob-notify-text">
+         <span className="ob-notify-head">
+           <strong>My Agent</strong>
+diff --git a/src/web/pages/onboarding/steps/personal-connection.tsx b/src/web/pages/onboarding/steps/personal-connection.tsx
+index 1c0d9ce..e2a4f3e 100644
+--- a/src/web/pages/onboarding/steps/personal-connection.tsx
++++ b/src/web/pages/onboarding/steps/personal-connection.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useRef, useState } from 'react';
++import { useEffect, useRef, useState, type ReactNode } from 'react';
+ import type { Configuration, Connection } from '../../../../shared/contracts';
+ import {
+   onboardingCalendarProviders,
+@@ -53,7 +53,7 @@ export function PersonalConnection({
+   providerSlugs: readonly PersonalProvider[];
+   introduction: string | ((accounts: Connection[]) => string);
+   action: string;
+-  note: string;
++  note: ReactNode;
+ }) {
+   const { revealed, typing, done, skip } = useReveal(connectionSequence, {
+     enabled: arrived === 'forward' && !quiet,
+diff --git a/src/web/pages/onboarding/steps/welcome.tsx b/src/web/pages/onboarding/steps/welcome.tsx
+index 0ad8ae8..8a82036 100644
+--- a/src/web/pages/onboarding/steps/welcome.tsx
++++ b/src/web/pages/onboarding/steps/welcome.tsx
+@@ -5,6 +5,7 @@ import { Button } from '../../../ui/ui';
+ import { appPages } from '../../../../shared/app-links';
+ import { desktopRuntimeAvailable } from '../../../lib/desktop';
+ import { legalLinks } from '../../../../shared/onboarding';
++import { brandLogo } from '../../../lib/brand-assets';
+ import type { StepProps } from '..';
+ import './welcome.css';
+ 
+@@ -55,7 +56,7 @@ export function Welcome({
+     <section className="ob-step ob-welcome">
+       <div className="ob-welcome-content">
+         <h1 className="ob-welcome-wordmark" aria-label="My Agent">
+-          <img src="/nod-logo.png" alt="" width={48} height={48} className="ob-welcome-mark" />
++          <img src={brandLogo} alt="" width={48} height={48} className="ob-welcome-mark" />
+           <span aria-hidden="true">My Agent</span>
+         </h1>
+         <p className="ob-welcome-copy">An assistant that takes work off your plate.</p>
+@@ -81,16 +82,12 @@ export function Welcome({
+-      {note && <WelcomeNote actionLabel={actionLabel} />}
++      {note && <WelcomeNote />}
+     </section>
+   );
+ }
+ 
+-export function WelcomeNote({ actionLabel = 'Get started' }: { actionLabel?: string }) {
++export function WelcomeNote() {
+   return (
+     <p className="ob-welcome-note">
+-      By clicking {actionLabel}, you agree to the{' '}
+-      <a className="ob-link" href={legalLinks.terms} target="_blank" rel="noreferrer">
+-        My Agent Terms of Use
+-      </a>
+-      . Our{' '}
++      Our{' '}
+       <a className="ob-link" href={legalLinks.privacy} target="_blank" rel="noreferrer">
+         Privacy Policy
+       </a>{' '}

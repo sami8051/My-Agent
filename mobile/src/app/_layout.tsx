@@ -1,0 +1,167 @@
+import React, { useEffect } from 'react';
+import { View } from 'react-native';
+import { Stack, router } from 'expo-router';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import * as Notifications from 'expo-notifications';
+import '../notifications/background';
+import { claimNotificationResponseToken, handleReminderNotificationResponse } from '../notifications';
+import { notificationResponseToken } from '../lib/reminder-press.ts';
+import { StatusBar } from 'expo-status-bar';
+import * as SplashScreen from 'expo-splash-screen';
+import * as SystemUI from 'expo-system-ui';
+import { useFonts } from 'expo-font';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import {
+  Newsreader_400Regular,
+  Newsreader_500Medium,
+} from '@expo-google-fonts/newsreader';
+import {
+  Inter_400Regular,
+  Inter_500Medium,
+  Inter_600SemiBold,
+} from '@expo-google-fonts/inter';
+import { Vazirmatn_400Regular, Vazirmatn_500Medium } from '@expo-google-fonts/vazirmatn';
+
+import { ThemeProvider, useTheme } from '../theme/ThemeProvider';
+import { AppProvider, useApp } from '../state/AppProvider';
+import { ForegroundReminderCard } from '../components/ForegroundReminderCard';
+import { KeyRefused } from '../components/KeyRefused';
+import { AppDialog } from '../components/AppDialog';
+import { SideMenuProvider } from '../components/SideMenu';
+
+void SplashScreen.preventAutoHideAsync().catch(() => undefined);
+
+// A link or notification that opens a place above the menu still has Chat below it,
+// so Back leads to Chat instead of leaving the app.
+export const unstable_settings = {
+  anchor: '(tabs)',
+};
+
+export default function RootLayout() {
+  const [loaded, error] = useFonts({
+    Newsreader_400Regular,
+    Newsreader_500Medium,
+    Inter_400Regular,
+    Inter_500Medium,
+    Inter_600SemiBold,
+    Vazirmatn_400Regular,
+    Vazirmatn_500Medium,
+  });
+
+  useEffect(() => {
+    if (loaded || error) {
+      void SplashScreen.hideAsync().catch(() => undefined);
+    }
+  }, [loaded, error]);
+
+  if (!loaded && !error) return null;
+
+  return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <ThemeProvider>
+          <AppProvider>
+            <NotificationTaps />
+            <View style={{ flex: 1 }}>
+              <SideMenuProvider>
+                <RootNavigator />
+              </SideMenuProvider>
+              <AppDialog />
+              <ForegroundReminderCard />
+              <KeyRefused />
+            </View>
+          </AppProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
+  );
+}
+
+/** Tapping a reminder opens its app (or the main chat); tapping a message opens that chat. */
+function NotificationTaps() {
+  const { sessionReady, openChat } = useApp();
+
+  useEffect(() => {
+    if (!sessionReady) return;
+    const routeTap = (data: Record<string, unknown>) => {
+      if (data.kind === 'job') {
+        void openChat(null).then(() => router.navigate('/'));
+        return;
+      }
+      if (data.kind === 'message') {
+        const botId = typeof data.botId === 'string' && data.botId ? data.botId : null;
+        void openChat(botId).then(() => router.navigate('/'));
+        return;
+      }
+      if (data.kind === 'reminder') {
+        const appId = typeof data.appId === 'string' && data.appId ? data.appId : null;
+        const ringKind = typeof data.ringKind === 'string' ? data.ringKind : '';
+        if (appId) {
+          router.push({ pathname: '/my-app/[id]', params: { id: appId } });
+        } else if (ringKind === 'todo_deadline' || ringKind === 'keep_check') {
+          router.push('/todo');
+        } else {
+          void openChat(null).then(() => router.navigate('/'));
+        }
+      } else if (data.kind === 'todo_daily') {
+        router.push('/todo');
+      }
+    };
+    const handle = (response: Notifications.NotificationResponse | null) => {
+      if (!response) return;
+      const request = response.notification.request;
+      const data = (request.content.data ?? {}) as Record<string, unknown>;
+      const actionIdentifier = response.actionIdentifier;
+      if (actionIdentifier && actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) {
+        // A notification button (Done, In 1 hour, Tomorrow): handled without opening the app.
+        const token = notificationResponseToken(request.identifier, actionIdentifier, response.notification.date);
+        void (async () => {
+          if (!(await claimNotificationResponseToken(token))) return;
+          await handleReminderNotificationResponse(response).catch(() => undefined);
+          await Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+        })();
+        return;
+      }
+      // A later ring of the same reminder has a new date, so it is handled again.
+      const token = notificationResponseToken(request.identifier, 'tap', response.notification.date);
+      void (async () => {
+        if (!(await claimNotificationResponseToken(token))) return;
+        routeTap(data);
+        await Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+      })();
+    };
+    const subscription = Notifications.addNotificationResponseReceivedListener(handle);
+    void Notifications.getLastNotificationResponseAsync()
+      .then((response) => {
+        if (response) handle(response);
+      })
+      .catch(() => undefined);
+    return () => subscription.remove();
+  }, [sessionReady, openChat]);
+
+  return null;
+}
+
+function RootNavigator() {
+  const { colors, scheme, reduceMotion } = useTheme();
+
+  useEffect(() => {
+    void SystemUI.setBackgroundColorAsync(colors.background).catch(() => undefined);
+  }, [colors.background]);
+
+  return (
+    <>
+      <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: colors.background },
+          animation: reduceMotion ? 'none' : 'slide_from_right',
+        }}
+      >
+        {/* The places of the menu share one screen with a standing bar. */}
+        <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
+      </Stack>
+    </>
+  );
+}

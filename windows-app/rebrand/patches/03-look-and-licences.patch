@@ -1,0 +1,734 @@
+# Why: look and licences: brand style, pages, extension name, licence page
+diff --git a/LICENSE b/LICENSE
+index 50ed5f7..4c924b7 100644
+--- a/LICENSE
++++ b/LICENSE
+@@ -200,3 +200,6 @@
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
++
++Changed for My Agent: the application was renamed, its logo replaced and parts of its
++user interface and build scripts modified.
+diff --git a/NOTICE b/NOTICE
+index f5ed4fd..d62b14c 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -1,3 +1,6 @@
++Changed for My Agent: the application was renamed, its logo replaced and parts of its
++user interface and build scripts modified.
++
+ Nod
+ Copyright 2026 n8n GmbH
+ 
+diff --git a/desktop/licenses/agent-desktop.md b/desktop/licenses/agent-desktop.md
+index 5b9b688..ac59220 100644
+--- a/desktop/licenses/agent-desktop.md
++++ b/desktop/licenses/agent-desktop.md
+@@ -1,3 +1,5 @@
++> Changed for My Agent: the application was renamed and its logo replaced.
++
+ # agent-desktop
+ 
+ Computer use runs agent-desktop 1.3.1 by Vercel Labs, from the npm package `agent-desktop` (https://github.com/vercel-labs/agent-desktop). It is licensed under the Apache License, Version 2.0, the same license text as the application's root `LICENSE` file shipped with the engine. agent-desktop is provided without warranty.
+diff --git a/desktop/licenses/postgresql.md b/desktop/licenses/postgresql.md
+index 3b9f4ae..6c851e7 100644
+--- a/desktop/licenses/postgresql.md
++++ b/desktop/licenses/postgresql.md
+@@ -1,3 +1,5 @@
++> Changed for My Agent: the application was renamed and its logo replaced.
++
+ # PostgreSQL
+ 
+ Nod runs PostgreSQL 17 on your computer to store your data. The binaries come from
+diff --git a/desktop/licenses/speech.md b/desktop/licenses/speech.md
+index f08a10c..dd6933e 100644
+--- a/desktop/licenses/speech.md
++++ b/desktop/licenses/speech.md
+@@ -1,3 +1,5 @@
++> Changed for My Agent: the application was renamed and its logo replaced.
++
+ # Local speech components
+ 
+ The standalone phoneme processor uses Spellophone 0.2.1 and eSpeak NG 1.52.0, licensed under GPL-3.0-or-later. It accepts text and a language and returns a JSON phoneme string on standard output. Input is one JSON object on standard input, with `text` and `voice` (`en-us`, `en-gb`, `es`, `fr-fr`, `hi`, or `it`). The processor's source is included at `../../src/providers/local-speech/phonemizer-worker.ts`. This processor is distributed under GPL-3.0-or-later; the application's root Apache-2.0 license does not replace the licenses of its third-party components.
+diff --git a/desktop/scripts/engine-source.mjs b/desktop/scripts/engine-source.mjs
+index 544efa2..fbc3737 100644
+--- a/desktop/scripts/engine-source.mjs
++++ b/desktop/scripts/engine-source.mjs
+@@ -11,6 +11,7 @@ export async function copyEngineSource({ root, target, platform = 'darwin' }) {
+     'extension/chrome',
+     'LICENSE',
+     'NOTICE',
++    'desktop/licenses',
+     'desktop/main/engine.mjs',
+     'desktop/main/feedback.mjs',
+     'desktop/main/system-certificates.mjs',
+diff --git a/desktop/ui/index.html b/desktop/ui/index.html
+index 85dcb4b..62dd447 100644
+--- a/desktop/ui/index.html
++++ b/desktop/ui/index.html
+@@ -7,7 +7,7 @@
+       http-equiv="Content-Security-Policy"
+       content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+     />
+-    <title>Nod</title>
++    <title>My Agent</title>
+     <link rel="stylesheet" href="./setup.css" />
+     <script src="./launch.js" defer></script>
+   </head>
+diff --git a/desktop/ui/setup.tsx b/desktop/ui/setup.tsx
+index 4ccf4ed..38efd3d 100644
+--- a/desktop/ui/setup.tsx
++++ b/desktop/ui/setup.tsx
+@@ -16,6 +16,7 @@ import {
+   type StartupState,
+ } from './startup';
+ import '../../src/web/theme.css';
++import './my-agent-setup.css';
+ import '../../src/web/ui/motion.css';
+ import '../../src/web/components/setup-progress.css';
+ import '../../src/web/ui/controls.css';
+diff --git a/extension/chrome/manifest.json b/extension/chrome/manifest.json
+index 741f1b0..a8cd1f3 100644
+--- a/extension/chrome/manifest.json
++++ b/extension/chrome/manifest.json
+@@ -1,9 +1,9 @@
+ {
+   "manifest_version": 3,
+-  "name": "Nod for Chrome",
++  "name": "My Agent for Chrome",
+   "version": "0.1.0",
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsr/km9lySGE8laroOOPhAt97pFHwDwOu4FkoZ9ObIrl67EmvAnvTkZyE4zgVvyiNLulVNlh8MydkCDyB3TKMTHaecyp9WT+i+i2ArqPB51VJ4Pwsc00thZ69H9NbyYTE7mDiB3u9bwqMP70aXIlkfdBi1XKkktqI1PSuWhsMyc20GgYTb3vPxWe1g/ha3vocLfZTRC/m3xiEHCz/JMMTIOVHp19XUUG+vZA+bxGcDIS2S5g2J13w2upCNTR6WbCSfRZdAYlnnmCBpAiIBeUlpbA97UAinGu+Bc2dA2jlhu6j/KgNLjco4TTIkUhQqsw7FIkasMp5B2484vxKYFaq+wIDAQAB",
+-  "description": "Connect your Chrome browser to Nod Desktop for signed-in web tasks.",
++  "description": "Connect your Chrome browser to My Agent Desktop for signed-in web tasks.",
+   "permissions": [
+     "nativeMessaging",
+     "tabs",
+@@ -19,7 +19,7 @@
+     "type": "module"
+   },
+   "action": {
+-    "default_title": "Nod for Chrome",
++    "default_title": "My Agent for Chrome",
+     "default_popup": "popup.html"
+   }
+ }
+diff --git a/extension/chrome/popup.html b/extension/chrome/popup.html
+index 2446a2c..a606c19 100644
+--- a/extension/chrome/popup.html
++++ b/extension/chrome/popup.html
+@@ -2,7 +2,7 @@
+ <html lang="en">
+   <head>
+     <meta charset="utf-8" />
+-    <title>Nod for Chrome</title>
++    <title>My Agent for Chrome</title>
+     <link rel="stylesheet" href="popup.css" />
+   </head>
+   <body>
+@@ -11,7 +11,7 @@
+         <span id="dot" class="dot"></span>
+         <strong id="status">Checking connection…</strong>
+       </header>
+-      <p id="detail" class="detail">Ready to pair with Nod Desktop.</p>
++      <p id="detail" class="detail">Ready to pair with My Agent Desktop.</p>
+       <div class="actions">
+         <button id="stop" type="button" class="btn secondary" hidden>Stop</button>
+         <button id="toggle" type="button" class="btn primary">Disconnect</button>
+diff --git a/extension/chrome/popup.js b/extension/chrome/popup.js
+index 2a52511..9c1ca39 100644
+--- a/extension/chrome/popup.js
++++ b/extension/chrome/popup.js
+@@ -18,7 +18,7 @@
+     detailEl.textContent = state.activeTab
+       ? `Working on ${state.activeTab.host || state.activeTab.url}`
+       : state.connected
+-        ? 'Connected to Nod. Local and private network addresses are always blocked.'
++        ? 'Connected to My Agent. Local and private network addresses are always blocked.'
+         : 'Open My Agent Desktop to reconnect automatically.';
+     stopBtn.hidden = !state.activeTab;
+     toggleBtn.textContent = state.connected ? 'Disconnect' : 'Reconnect';
+diff --git a/index.html b/index.html
+index 037ad64..b6ad2df 100644
+--- a/index.html
++++ b/index.html
+@@ -4,12 +4,12 @@
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <meta name="google" content="notranslate" />
+-    <meta name="theme-color" content="#fdfdfd" />
++    <meta name="theme-color" content="#f7f6f1" />
+     <meta name="referrer" content="no-referrer" />
+     <link rel="icon" type="image/png" href="/favicon.png" />
+     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+     <script src="/theme-init.js"></script>
+-    <title>Nod</title>
++    <title>My Agent</title>
+   </head>
+   <body>
+     <div id="root"></div>
+diff --git a/public/connected.html b/public/connected.html
+index 57bff42..60aeb51 100644
+--- a/public/connected.html
++++ b/public/connected.html
+@@ -6,7 +6,7 @@
+     <meta name="referrer" content="no-referrer" />
+     <link rel="icon" type="image/png" href="/favicon.png" />
+     <script src="/theme-init.js"></script>
+-    <title>Return to Nod</title>
++    <title>Return to My Agent</title>
+     <style>
+       @font-face {
+         font-family: 'Inter Variable';
+@@ -16,20 +16,20 @@
+         font-display: swap;
+       }
+       :root {
+-        background: #fafafa;
+-        color: #191919;
+-        --muted: #676767;
+-        --surface: #fff;
+-        --border: #e0e0e0;
+-        --focus: #87003c;
++        background: #f7f6f1;
++        color: #252821;
++        --muted: #62665c;
++        --surface: #fdfcf8;
++        --border: #dedfd5;
++        --focus: #566943;
+       }
+       :root[data-theme='dark'] {
+-        background: #191919;
+-        color: #fafafa;
+-        --muted: #bfbfbf;
+-        --surface: #242424;
+-        --border: #353535;
+-        --focus: #ff91ac;
++        background: #161713;
++        color: #ecede5;
++        --muted: #a8ac9f;
++        --surface: #20231c;
++        --border: #3a3f34;
++        --focus: #7c9a5b;
+       }
+       * {
+         box-sizing: border-box;
+@@ -63,7 +63,7 @@
+         font-size: 20px;
+         font-weight: 500;
+       }
+-      .brand svg {
++      .brand img {
+         width: 28px;
+         height: 28px;
+       }
+@@ -93,8 +93,8 @@
+         min-height: 44px;
+         padding: 10px 20px;
+         border-radius: 999px;
+-        background: #ff91ac;
+-        color: #191919;
++        background: #566943;
++        color: #ffffff;
+         font-size: 14px;
+         font-weight: 500;
+         text-decoration: none;
+@@ -103,7 +103,7 @@
+         cursor: pointer;
+       }
+       .return:hover {
+-        background: #ffd0d9;
++        background: #29362b;
+       }
+       [hidden] {
+         display: none !important;
+@@ -125,11 +125,8 @@
+   <body>
+     <main aria-labelledby="title">
+       <div class="brand">
+-        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+-          <circle cx="16" cy="16" r="10" stroke="currentColor" stroke-width="4" />
+-          <circle cx="25" cy="6" r="4" fill="#ff91ac" />
+-        </svg>
+-        <span>Nod</span>
++        <img src="/favicon.png" alt="" width="28" height="28" />
++        <span>My Agent</span>
+       </div>
+       <h1 id="title">Return to Nod</h1>
+       <p id="message">Check your connection in Nod.</p>
+@@ -173,13 +170,13 @@
+         if (!succeeded)
+           message.textContent =
+             connection === 'expired'
+-              ? 'Check your connection in Nod.'
++              ? 'Check your connection in My Agent.'
+               : connection === 'cancelled'
+-                ? 'You can start again in Nod.'
+-                : 'Try again in Nod.';
++                ? 'You can start again in My Agent.'
++                : 'Try again in My Agent.';
+         const desktop = query.get('desktop') === '1';
+         const returnLink = document.getElementById('return');
+-        returnLink.href = desktop ? 'nod://open/apps' : '/apps';
++        returnLink.href = desktop ? 'myagent://open/apps' : '/apps';
+         returnLink.addEventListener('click', (event) => {
+           if (
+             desktop ||
+@@ -194,7 +191,7 @@
+             window.close();
+           } catch {}
+         });
+-        document.title = `${title} · Nod`;
++        document.title = `${title} · My Agent`;
+         try {
+           history.replaceState(null, '', location.pathname);
+         } catch {}
+diff --git a/public/connection-loading.html b/public/connection-loading.html
+index 6659b7a..ea11ad7 100644
+--- a/public/connection-loading.html
++++ b/public/connection-loading.html
+@@ -8,12 +8,12 @@
+       http-equiv="Content-Security-Policy"
+       content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+     />
+-    <title>Opening Google · Nod</title>
++    <title>Opening Google · My Agent</title>
+     <style>
+       :root {
+         color-scheme: light dark;
+-        background: #fafafa;
+-        color: #191919;
++        background: #f7f6f1;
++        color: #252821;
+       }
+       body {
+         margin: 0;
+@@ -29,7 +29,7 @@
+         padding: 32px;
+         text-align: center;
+       }
+-      svg {
++      img {
+         width: 48px;
+         height: 48px;
+       }
+@@ -45,8 +45,8 @@
+         width: 21px;
+         height: 21px;
+         margin: 22px auto 0;
+-        border: 2px solid #e0e0e0;
+-        border-top-color: #87003c;
++        border: 2px solid #dedfd5;
++        border-top-color: #566943;
+         border-radius: 50%;
+         animation: spin 1s linear infinite;
+       }
+@@ -63,22 +63,19 @@
+       }
+       @media (prefers-color-scheme: dark) {
+         :root {
+-          background: #191919;
+-          color: #fafafa;
++          background: #161713;
++          color: #ecede5;
+         }
+         .progress {
+-          border-color: #464646;
+-          border-top-color: #ff91ac;
++          border-color: #3a3f34;
++          border-top-color: #7c9a5b;
+         }
+       }
+     </style>
+   </head>
+   <body>
+     <main aria-labelledby="title">
+-      <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+-        <circle cx="16" cy="16" r="10" stroke="currentColor" stroke-width="4" />
+-        <circle cx="25" cy="6" r="4" fill="#ff91ac" />
+-      </svg>
++      <img src="/favicon.png" alt="" width="48" height="48" />
+       <h1 id="title" role="status">Opening Google…</h1>
+       <div class="progress" aria-hidden="true"></div>
+     </main>
+diff --git a/public/connection-loading.js b/public/connection-loading.js
+index ea32015..a0519d4 100644
+--- a/public/connection-loading.js
++++ b/public/connection-loading.js
+@@ -1,4 +1,4 @@
+ if (new URLSearchParams(window.location.search).get('service') === 'gmail') {
+   document.getElementById('title').textContent = 'Opening Gmail sign-in…';
+-  document.title = 'Opening Gmail sign-in · Nod';
++  document.title = 'Opening Gmail sign-in · My Agent';
+ }
+diff --git a/public/theme-init.js b/public/theme-init.js
+index 875e248..e714ce6 100644
+--- a/public/theme-init.js
++++ b/public/theme-init.js
+@@ -9,5 +9,5 @@
+   document.documentElement.style.colorScheme = theme;
+   document
+     .querySelector('meta[name="theme-color"]')
+-    ?.setAttribute('content', theme === 'dark' ? '#1e1b21' : '#fdfcfe');
++    ?.setAttribute('content', theme === 'dark' ? '#161713' : '#f7f6f1');
+ })();
+diff --git a/src/server/composition.ts b/src/server/composition.ts
+index 8830fba..d278f8f 100644
+--- a/src/server/composition.ts
++++ b/src/server/composition.ts
+@@ -191,6 +191,7 @@ import { createAccountSession } from './account.ts';
+ import { connectedGmail } from '../shared/onboarding.ts';
+ import { createPostgresObjectStore } from './object-storage.ts';
+ import { loadPrivacyNoticeFile, registerPrivacyNotice } from './privacy.ts';
++import { registerLicenses } from './licenses.ts';
+ import { createDocumentation } from './documentation.ts';
+ import { cancellationTransaction, initializeDatabase, pool } from './db.ts';
+ import { events, refresh } from './events.ts';
+@@ -3579,6 +3580,7 @@ async function initializeApplication(
+     analytics: captureAnalytics,
+   });
+   registerPrivacyNotice(app, privacyNotice);
++  registerLicenses(app);
+   if (turnTraceIds.has(ownerId)) {
+     const turnTraces = createTurnTraces({ pool, ownerId });
+     turnTraces.registerRoutes(app);
+diff --git a/src/server/licenses.ts b/src/server/licenses.ts
+new file mode 100644
+index 0000000..1e3ae57
+--- /dev/null
++++ b/src/server/licenses.ts
+@@ -0,0 +1,36 @@
++import { readFile } from 'node:fs/promises';
++import { dirname, join, resolve } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import type { FastifyInstance } from 'fastify';
++
++const engineRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
++
++const licenceFiles: Array<{ id: string; title: string; file: string }> = [
++  { id: 'apache-2.0', title: 'Apache License 2.0', file: 'LICENSE' },
++  { id: 'notice', title: 'NOTICE', file: 'NOTICE' },
++  { id: 'agent-desktop', title: 'Agent Desktop', file: 'desktop/licenses/agent-desktop.md' },
++  { id: 'postgresql', title: 'PostgreSQL', file: 'desktop/licenses/postgresql.md' },
++  { id: 'speech', title: 'Speech and phonemes', file: 'desktop/licenses/speech.md' },
++];
++
++export function registerLicenses(app: FastifyInstance) {
++  app.get('/api/licenses', async (_request, reply) => {
++    reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff');
++    const licences = [];
++    for (const item of licenceFiles) {
++      try {
++        const content = await readFile(join(engineRoot, item.file), 'utf8');
++        licences.push({ ...item, content });
++      } catch {
++        throw new Error(`The licence file is missing: ${item.file}`);
++      }
++    }
++    return {
++      licences,
++      extra:
++        'Electron and Chromium licences are included next to the installed application, in LICENSE and LICENSES.chromium.html.',
++      changed:
++        'The files were changed for My Agent: the application was renamed, its logo replaced and parts of its user interface and build scripts modified.',
++    };
++  });
++}
+diff --git a/src/shared/onboarding.ts b/src/shared/onboarding.ts
+index d75cdba..a355399 100644
+--- a/src/shared/onboarding.ts
++++ b/src/shared/onboarding.ts
+@@ -82,7 +82,7 @@ export const legalLinks = {
+ } as const;
+ export const updatesEmailConsent = {
+   version: 2,
+-  text: 'I agree that n8n GmbH links my email to my My Agent usage data and emails me about My Agent and other n8n products.',
++  text: 'I agree that my email address is used to send me news about My Agent.',
+   privacyUrl: legalLinks.privacy,
+ } as const;
+ export function connectedGmail(connection: Connection) {
+diff --git a/src/web/access.html b/src/web/access.html
+index c6667fb..8ad2583 100644
+--- a/src/web/access.html
++++ b/src/web/access.html
+@@ -4,12 +4,12 @@
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <meta name="google" content="notranslate" />
+-    <meta name="theme-color" content="#fdfdfd" />
++    <meta name="theme-color" content="#f7f6f1" />
+     <meta name="referrer" content="no-referrer" />
+     <link rel="icon" type="image/png" href="/favicon.png" />
+     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+     <script src="/theme-init.js"></script>
+-    <title>Nod</title>
++    <title>My Agent</title>
+   </head>
+   <body>
+     <template id="access"></template>
+diff --git a/src/web/chat.html b/src/web/chat.html
+index df3da9b..72320df 100644
+--- a/src/web/chat.html
++++ b/src/web/chat.html
+@@ -4,18 +4,18 @@
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <meta name="google" content="notranslate" />
+-    <meta name="theme-color" content="#fdfdfd" />
++    <meta name="theme-color" content="#f7f6f1" />
+     <meta name="referrer" content="no-referrer" />
+     <link rel="icon" type="image/png" href="/favicon.png" />
+     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+     <script src="/theme-init.js"></script>
+-    <title>Nod</title>
++    <title>My Agent</title>
+   </head>
+   <body>
+     <div id="root"></div>
+     <template id="opening">
+       <main class="opening-chat" data-analytics-private>
+-        <header><img alt="" width="28" height="28" src="/favicon.png" /> Nod</header>
++        <header><img alt="" width="28" height="28" src="/favicon.png" /> My Agent</header>
+         <section aria-label="Recent messages"></section>
+         <div>
+           <div></div>
+diff --git a/src/web/components/licences.css b/src/web/components/licences.css
+new file mode 100644
+index 0000000..0740a54
+--- /dev/null
++++ b/src/web/components/licences.css
+@@ -0,0 +1,43 @@
++.licences-dialog {
++  width: min(760px, calc(100vw - 32px));
++  max-height: min(80vh, 900px);
++  overflow: auto;
++}
++
++.licences-changed {
++  color: var(--color-text-secondary, #62665c);
++  font-size: 13px;
++}
++
++.licences-item {
++  margin-top: 20px;
++}
++
++.licences-item h3 {
++  margin: 0;
++  font-size: 15px;
++}
++
++.licences-file {
++  margin: 2px 0 8px;
++  color: var(--color-text-secondary, #62665c);
++  font-size: 12px;
++}
++
++.licences-item pre {
++  margin: 0;
++  padding: 12px;
++  overflow: auto;
++  border: 1px solid var(--color-border, #dedfd5);
++  border-radius: 8px;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  font-size: 12px;
++  line-height: 1.5;
++}
++
++.licences-extra {
++  margin-top: 20px;
++  color: var(--color-text-secondary, #62665c);
++  font-size: 12px;
++}
+diff --git a/src/web/components/licences.tsx b/src/web/components/licences.tsx
+new file mode 100644
+index 0000000..6a77864
+--- /dev/null
++++ b/src/web/components/licences.tsx
+@@ -0,0 +1,70 @@
++import { useEffect, useState } from 'react';
++import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Loading, Notice } from '../ui/ui';
++import './data-sharing.css';
++import './licences.css';
++
++type LicencesResponse = {
++  licences: Array<{ id: string; title: string; file: string; content: string }>;
++  extra: string;
++  changed: string;
++};
++
++export function LicencesDialog({
++  open,
++  onOpenChange,
++}: {
++  open: boolean;
++  onOpenChange(open: boolean): void;
++}) {
++  const [data, setData] = useState<LicencesResponse | null>(null);
++  const [failed, setFailed] = useState(false);
++  const [attempt, setAttempt] = useState(0);
++  useEffect(() => {
++    if (!open) return;
++    const controller = new AbortController();
++    setFailed(false);
++    void fetch('/api/licenses', { signal: controller.signal, credentials: 'omit', cache: 'no-store' })
++      .then(async (response) => {
++        if (!response.ok) throw new Error();
++        const result = (await response.json()) as LicencesResponse;
++        if (!result || !Array.isArray(result.licences)) throw new Error();
++        if (!controller.signal.aborted) setData(result);
++      })
++      .catch(() => {
++        if (!controller.signal.aborted) setFailed(true);
++      });
++    return () => controller.abort();
++  }, [open, attempt]);
++  return (
++    <Dialog open={open} onOpenChange={onOpenChange}>
++      <DialogContent className="licences-dialog">
++        <DialogTitle>Open-source licences</DialogTitle>
++        <DialogDescription>
++          My Agent is built on open-source software. These licence files list its authors and terms.
++        </DialogDescription>
++        {data?.changed && <p className="licences-changed">{data.changed}</p>}
++        {failed ? (
++          <Notice>
++            The licence files could not be loaded.
++            <Button variant="ghost" size="sm" onClick={() => setAttempt((value) => value + 1)}>
++              Try again
++            </Button>
++          </Notice>
++        ) : !data ? (
++          <Loading label="Loading licence files…" />
++        ) : (
++          <div className="licences-list">
++            {data.licences.map((item) => (
++              <section key={item.id} className="licences-item">
++                <h3>{item.title}</h3>
++                <p className="licences-file">{item.file}</p>
++                <pre>{item.content}</pre>
++              </section>
++            ))}
++            <p className="licences-extra">{data.extra}</p>
++          </div>
++        )}
++      </DialogContent>
++    </Dialog>
++  );
++}
+diff --git a/src/web/components/settings-preferences.tsx b/src/web/components/settings-preferences.tsx
+index 324a818..cf8bd9f 100644
+--- a/src/web/components/settings-preferences.tsx
++++ b/src/web/components/settings-preferences.tsx
+@@ -22,7 +22,8 @@ import {
+ } from '../lib/desktop';
+ import { savePreferences } from '../lib/preferences';
+ import { localeRegion } from '../../shared/date-locale';
+-import { communityLinks, legalLinks } from '../../shared/onboarding';
++import { legalLinks } from '../../shared/onboarding';
++import { LicencesDialog } from './licences';
+ import {
+   dateFormatFrom,
+   formatCalendarDate,
+@@ -182,6 +183,7 @@ export function GeneralPreferences({
+   } = usePageData<AccountPreferences>('/api/preferences');
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState('');
++  const [licencesOpen, setLicencesOpen] = useState(false);
+   const controller = useRef<AbortController | null>(null);
+   const active = useRef(true);
+   const id = useId();
+@@ -379,21 +381,13 @@ export function GeneralPreferences({
+       <section className="account-region" aria-labelledby={`${id}-about`}>
+         <h3 id={`${id}-about`}>About</h3>
+         <SettingRow
+-          label="Community"
+-          description={
+-            <>
+-              Talk with other My Agent users on{' '}
+-              <a href={communityLinks.discord} target="_blank" rel="noreferrer">
+-                Discord
+-              </a>{' '}
+-              or share ideas in the{' '}
+-              <a href={communityLinks.forum} target="_blank" rel="noreferrer">
+-                n8n Labs forum
+-              </a>
+-              .
+-            </>
+-          }
+-        />
++          label="Open-source licences"
++          description="Licence files for My Agent and the open-source software it includes."
++        >
++          <Button variant="outline" size="sm" onClick={() => setLicencesOpen(true)}>
++            Open
++          </Button>
++        </SettingRow>
+         <SettingRow
+           label="Legal"
+           description={
+@@ -410,6 +404,7 @@ export function GeneralPreferences({
+         />
+       </section>
+       {error && <Notice>{error}</Notice>}
++      <LicencesDialog open={licencesOpen} onOpenChange={setLicencesOpen} />
+     </>
+   );
+ }
+diff --git a/src/web/main.tsx b/src/web/main.tsx
+index 3f93e51..c255193 100644
+--- a/src/web/main.tsx
++++ b/src/web/main.tsx
+@@ -7,6 +7,7 @@ import './components/model-failure.css';
+ import './components/private-entry.css';
+ import './theme.css';
+ import './tones.css';
++import './my-agent.css';
+ import './pages/secondary-pages.css';
+ import './components/desktop-update-toast.css';
+ import './components/connect-row.css';
+diff --git a/src/web/opening.ts b/src/web/opening.ts
+index 5b7f58d..b42efe7 100644
+--- a/src/web/opening.ts
++++ b/src/web/opening.ts
+@@ -1,5 +1,6 @@
+ import { sessionReady } from './bootstrap';
+ import './theme.css';
++import './my-agent-opening.css';
+ import { recordFeedbackError } from './lib/feedback-errors';
+ import type { createChatEditor } from './lib/composer-editor';
+ import { readChatDraft, writeChatDraft } from './lib/chat-draft';
+@@ -220,7 +221,7 @@ async function start() {
+     hideOpening();
+     recordFeedbackError('error', error);
+     const button = document.createElement('button');
+-    button.textContent = 'The workspace could not load. Reload Nod.';
++    button.textContent = 'The workspace could not load. Reload My Agent.';
+     button.onclick = () => location.reload();
+     document.getElementById('root')!.append(button);
+   }
+diff --git a/src/web/pages/onboarding/motion.tsx b/src/web/pages/onboarding/motion.tsx
+index 2633e40..ea1f865 100644
+--- a/src/web/pages/onboarding/motion.tsx
++++ b/src/web/pages/onboarding/motion.tsx
+@@ -98,17 +98,8 @@ function Grow({ open, children }: { open: boolean; children: ReactNode }) {
+   );
+ }
+ 
+-function NodFace({ thinking }: { thinking: boolean }) {
+-  const clay = useClayAvailable();
+-  if (!clay) return <BrandMark />;
+-  return (
+-    <ClayAvatar
+-      config={defaultNodClayAvatar}
+-      state={thinking ? 'thinking' : 'idle'}
+-      size={32}
+-      paused={!thinking}
+-    />
+-  );
++function NodFace(_props: { thinking: boolean }) {
++  return <BrandMark />;
+ }
+ 
+ function NodRow({

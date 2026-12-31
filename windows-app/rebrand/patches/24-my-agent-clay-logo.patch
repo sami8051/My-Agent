@@ -1,0 +1,808 @@
+diff --git a/src/shared/clay-avatar.ts b/src/shared/clay-avatar.ts
+index 2883809..83ff6d1 100644
+--- a/src/shared/clay-avatar.ts
++++ b/src/shared/clay-avatar.ts
+@@ -14,6 +14,7 @@ export const clayCharacters = [
+   'frog',
+   'penguin',
+   'duck',
++  'my-agent',
+ ] as const;
+ 
+ export const clayColors = [
+@@ -27,7 +28,7 @@ export const clayColors = [
+   'ink',
+ ] as const;
+ 
+-export type ClayCharacter = (typeof clayCharacters)[number] | 'nod';
++export type ClayCharacter = (typeof clayCharacters)[number];
+ export type ClayColor = (typeof clayColors)[number];
+ 
+ export interface ClayAvatarConfig {
+@@ -35,10 +36,11 @@ export interface ClayAvatarConfig {
+   color: ClayColor;
+ }
+ 
+-export const defaultNodClayAvatar: ClayAvatarConfig = { character: 'nod', color: 'pink' };
++export const defaultNodClayAvatar: ClayAvatarConfig = { character: 'my-agent', color: 'ink' };
+ export const defaultBotClayAvatar: ClayAvatarConfig = { character: 'ball', color: 'pink' };
+ 
+ const formerLookalikes: Record<string, ClayCharacter> = {
++  nod: 'my-agent',
+   sphere: 'ball',
+   diamond: 'crystal',
+   'crystal-kite': 'crystal',
+diff --git a/src/web/components/meet-nods.tsx b/src/web/components/meet-nods.tsx
+index 1252ee9..5019d1b 100644
+--- a/src/web/components/meet-nods.tsx
++++ b/src/web/components/meet-nods.tsx
+@@ -1,5 +1,5 @@
+ import { useRef } from 'react';
+-import type { ClayAvatarConfig } from '../../shared/clay-avatar';
++import { defaultNodClayAvatar, type ClayAvatarConfig } from '../../shared/clay-avatar';
+ import { analyticsForCurrentSession } from '../lib/analytics';
+ import { useClayAvailable } from '../lib/clay-avatar';
+ import { ClayAvatar } from './clay-avatar';
+@@ -8,7 +8,7 @@ import { Button, Dialog, DialogContent, DialogDescription, DialogTitle } from '.
+ import './meet-nods.css';
+ 
+ const avatars: ClayAvatarConfig[] = [
+-  { character: 'nod', color: 'pink' },
++  defaultNodClayAvatar,
+   { character: 'owl', color: 'mint' },
+   { character: 'fox', color: 'tangerine' },
+   { character: 'duck', color: 'butter' },
+diff --git a/src/web/lib/clay/catalog.js b/src/web/lib/clay/catalog.js
+index f09ec44..5cd657d 100644
+--- a/src/web/lib/clay/catalog.js
++++ b/src/web/lib/clay/catalog.js
+@@ -1,4 +1,4 @@
+-export const NOD_CHARACTER = 'nod';
++export const NOD_CHARACTER = 'my-agent';
+ 
+ export const CHARACTERS = {
+   drop: 'Drop',
+diff --git a/src/web/lib/clay/clay.js b/src/web/lib/clay/clay.js
+index 198abd1..f3e6c06 100644
+--- a/src/web/lib/clay/clay.js
++++ b/src/web/lib/clay/clay.js
+@@ -1,4 +1,4 @@
+-import { rgb, ORANGE, WHITE, BLACK as BLACK_CARD } from './palette.js';
++import { rgb, ORANGE, WHITE, BLACK as BLACK_CARD, brandRoles } from './palette.js';
+ import { build, seeded } from './mesh.js';
+ import { MODELS, FLOOR } from './models.js';
+ 
+@@ -21,6 +21,7 @@ uniform int uPass;
+ uniform vec3 uLamp;
+ uniform vec4 uLight;
+ uniform float uNear;
++uniform vec3 uOrbit;
+ 
+ out vec3 vObj, vBary, vEdge, vHeight, vShade;
+ out vec4 vFace;
+@@ -35,6 +36,15 @@ vec3 lamp(vec3 p){
+   return vec3(dot(p, lx) / 0.98, dot(p, ly) / 0.98, -dot(p, uLamp) / 1.6);
+ }
+ 
++vec3 orbitSpin(vec3 q, bool orb){
++  if(!orb || abs(uOrbit.x) < 1e-6) return q;
++  float a = uOrbit.x;
++  float c = cos(a), s = sin(a);
++  vec2 d = q.xy - uOrbit.yz;
++  q.xy = vec2(c * d.x - s * d.y, s * d.x + c * d.y) + uOrbit.yz;
++  return q;
++}
++
+ void main(){
+   float g = clamp(uGrow * 1.7 - aFace.y * 0.7, 0.0, 1.0);
+   g = g * g * (3.0 - 2.0 * g);
+@@ -43,14 +53,17 @@ void main(){
+   vec3 turned = (local * cos(spin) + cross(aNormal, local) * sin(spin)) * g;
+   vec3 p = aPos + (turned - local) + aNormal * (1.0 - g) * 0.26;
+   vec3 n = aNormal;
++  bool orbPart = aSheet.z > 31.5;
++  p = orbitSpin(p, orbPart);
+ 
+   if(aSway.w > 0.0){
+     float a = uSway.x * aSway.w;
+     float c = cos(a), s = sin(a);
+-    vec3 q = p - aSway.xyz;
++    vec3 pivotAt = orbitSpin(aSway.xyz, orbPart);
++    vec3 q = p - pivotAt;
+     q.xy = mat2(c, s, -s, c) * q.xy;
+     q.y *= 1.0 + uSway.y * aSway.w;
+-    p = q + aSway.xyz;
++    p = q + pivotAt;
+     n.xy = mat2(c, s, -s, c) * n.xy;
+   }
+ 
+@@ -106,6 +119,10 @@ uniform vec3 uRamp[4];
+ uniform vec3 uPale[4];
+ uniform vec3 uCard[4];
+ uniform vec3 uOrange[4];
++uniform vec3 uBrandRing[4];
++uniform vec3 uBrandFace[4];
++uniform vec3 uBrandOrb[4];
++uniform vec3 uBrandEye;
+ uniform vec3 uInk;
+ uniform vec4 uEye;
+ uniform vec2 uReach;
+@@ -180,11 +197,13 @@ float eye(vec2 q){
+ 
+ void main(){
+   bool plain = uFlat > 0.5;
+-  bool orange = vSheet.z > 14.0;
+-  bool card = !orange && vSheet.z > 10.5;
+-  bool ink = !orange && !card && vSheet.z > 7.0;
+-  bool pale = !orange && !card && !ink && vSheet.z > 3.0;
+-  float own = ink ? 0.0 : orange ? vSheet.z - 16.0 : card ? vSheet.z - 12.0 : pale ? vSheet.z - 5.0 : vSheet.z;
++  bool brand = vSheet.z > 19.5;
++  bool orange = !brand && vSheet.z > 14.0;
++  bool card = !brand && !orange && vSheet.z > 10.5;
++  bool ink = !brand && !orange && !card && vSheet.z > 7.0;
++  bool pale = !brand && !orange && !card && !ink && vSheet.z > 3.0;
++  float brandCode = brand ? floor((vSheet.z - 20.0) / 4.0 + 0.5) : 0.0;
++  float own = brand ? vSheet.z - 20.0 - brandCode * 4.0 : ink ? 0.0 : orange ? vSheet.z - 16.0 : card ? vSheet.z - 12.0 : pale ? vSheet.z - 5.0 : vSheet.z;
+ 
+   float t = 0.64 + own, light = 0.4545, tooth = 0.0;
+ 
+@@ -263,7 +282,7 @@ void main(){
+     t = 0.64 + (t - 0.64) * uTone.z;
+   }
+ 
+-  vec3 col = ink ? uInk * (plain ? 1.0 : 0.62 + 0.62 * t) : orange ? ramp(uOrange, t) : card ? ramp(uCard, t) : pale ? ramp(uPale, t) : ramp(uRamp, t);
++  vec3 col = ink ? uInk * (plain ? 1.0 : 0.62 + 0.62 * t) : orange ? ramp(uOrange, t) : card ? ramp(uCard, t) : pale ? ramp(uPale, t) : brand ? (brandCode < 1.5 ? ramp(uBrandRing, t) : brandCode < 2.5 ? ramp(uBrandFace, t) : ramp(uBrandOrb, t)) : ramp(uRamp, t);
+   col = mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, uTone.w);
+ 
+   if(uSticker > 0.5){
+@@ -274,7 +293,7 @@ void main(){
+     float sh = uDrawn.y * (1.0 - smoothstep(-aa, aa * 1.5 + 0.006, under)) * uSeen * (1.0 - uFlat);
+     float alpha = a + (1.0 - a) * sh;
+     if(alpha < 0.002) discard;
+-    vec3 dot_ = (pale ? vec3(0.106) : uInk) * (0.90 + 0.22 * light) + tooth * 0.05;
++    vec3 dot_ = (brand ? uBrandEye : pale ? vec3(0.106) : uInk) * (0.90 + 0.22 * light) + tooth * 0.05;
+     outColor = vec4(dot_ * a, alpha) * uFade;
+     return;
+   }
+@@ -284,7 +303,7 @@ void main(){
+     float aa = max(fwidth(de), 1e-5);
+     float under = eye(vObj.xy + vec2(-0.007, 0.010));
+     col *= 1.0 - uDrawn.y * (1.0 - smoothstep(-aa, aa * 1.5 + 0.006, under)) * uSeen * (1.0 - uFlat);
+-    vec3 eyeInk = pale ? vec3(0.106) : uInk;
++    vec3 eyeInk = brand ? uBrandEye : pale ? vec3(0.106) : uInk;
+     if(card) eyeInk = uCard[2].r < 0.5 ? uPale[3] : vec3(0.106);
+     vec3 dot_ = eyeInk * (0.90 + 0.22 * light) + tooth * 0.05;
+     col = mix(col, dot_, (1.0 - smoothstep(-aa, aa, de)) * uSeen);
+@@ -672,6 +691,12 @@ export function draw(ctx, { px, layers, sheet, pose: p, opts, eyes, size }, dark
+   gl.uniform1f(uni.uCrimp, Math.max(0.002, wrinkle.crimpReach));
+   gl.uniform3fv(uni.uRamp, sheet.subarray(0, 12));
+   gl.uniform3fv(uni.uInk, sheet.subarray(12, 15));
++  const brand = brandRoles(dark);
++  gl.uniform3fv(uni.uBrandRing, Float32Array.from(brand.ring.ramp.flatMap(rgb)));
++  gl.uniform3fv(uni.uBrandFace, Float32Array.from(brand.face.ramp.flatMap(rgb)));
++  gl.uniform3fv(uni.uBrandOrb, Float32Array.from(brand.orb.ramp.flatMap(rgb)));
++  gl.uniform3fv(uni.uBrandEye, rgb(brand.eyes));
++  gl.uniform3f(uni.uOrbit, p.orbit || 0, 0, FLOOR + 0.475);
+ 
+   const follow = p.follow ?? 1;
+   const pitch = p.nod * 0.4 + p.eyeY * 0.16 * follow;
+diff --git a/src/web/lib/clay/mesh.js b/src/web/lib/clay/mesh.js
+index 702baf3..a0e236d 100644
+--- a/src/web/lib/clay/mesh.js
++++ b/src/web/lib/clay/mesh.js
+@@ -344,7 +344,7 @@ export function build(parts, seed, floor) {
+       const light = Math.max(0.3, shade(from, face.n, face.part));
+       const x = dot(p, t), y = dot(p, b);
+       data.set(
+-        [...p, ...face.n, ...face.c, ...face.edge, ...heights, ...sway, tone, spin, part.face ? 1 : 0, light, x * gc - y * gs + gu, x * gs + y * gc + gv, part.ink ? 9 : (part.orange ? 16 : part.card ? 12 : part.pale ? 5 : 0) + (part.tone || 0)],
++        [...p, ...face.n, ...face.c, ...face.edge, ...heights, ...sway, tone, spin, part.face ? 1 : 0, light, x * gc - y * gs + gu, x * gs + y * gc + gv, (part.brand ? 20 + part.brand * 4 : part.ink ? 9 : part.orange ? 16 : part.card ? 12 : part.pale ? 5 : 0) + (part.tone || 0)],
+         (fi * 3 + k) * STRIDE,
+       );
+     }
+diff --git a/src/web/lib/clay/models.js b/src/web/lib/clay/models.js
+index f4ba220..1a921bb 100644
+--- a/src/web/lib/clay/models.js
++++ b/src/web/lib/clay/models.js
+@@ -1,5 +1,5 @@
+ import { solid, shell, folded, ring, hoop, both, wobble as uneven, move, turn, depthAt, seat, TAU } from './mesh.js';
+-import { monoFolded } from './mono-folded.js';
++import { myAgent } from './my-agent.js';
+ 
+ export const FLOOR = -0.48;
+ 
+@@ -230,7 +230,7 @@ export const MODELS = {
+       return [head, body, bill];
+     },
+   },
+-  nod: monoFolded,
++  'my-agent': myAgent,
+ };
+ 
+ for (const spec of Object.values(MODELS)) {
+diff --git a/src/web/lib/clay/mono-folded.js b/src/web/lib/clay/mono-folded.js
+deleted file mode 100644
+index 605be98..0000000
+--- a/src/web/lib/clay/mono-folded.js
++++ /dev/null
+@@ -1,43 +0,0 @@
+-import { solid, hoop, wobble, move } from './mesh.js';
+-
+-const swing = (pivot, k = 0.75) => ({ free: true, sway: { pivot, k } });
+-
+-function dot(at, r, paper = {}) {
+-  return solid(move([
+-    ...hoop(0, r, r, 10),
+-    ...hoop(r * 0.78, r * 0.68, r * 0.68, 5, 0.25),
+-    ...hoop(-r * 0.78, r * 0.68, r * 0.68, 5, 0.75),
+-    [0, 0, r], [0, 0, -r],
+-  ], at), { tone: 0.06, ...paper });
+-}
+-
+-const FLOOR = -0.48;
+-const SIDES = 10;
+-const RING = 0.475, FACE = RING * 2 / 3, DOT = RING / 3;
+-const CY = FLOOR + RING * Math.cos(Math.PI / SIDES);
+-
+-const rim = (z, r, phase, n = SIDES) => hoop(z, r, r, n, phase, 0, CY);
+-const uneven = (points, seed) => wobble(points, 0.007, seed).map((p, i) => (points[i][1] < FLOOR + 0.001 ? [p[0], FLOOR, p[2]] : p));
+-
+-const parts = (ring, face, ball = {}) => () => {
+-  const body = solid(uneven([
+-    ...rim(-0.26, 0.26, 0, 6),
+-    ...rim(-0.2, 0.42, 0),
+-    ...rim(-0.1, RING, 0.5),
+-    ...rim(0.09, RING, 0.5),
+-    ...rim(0.165, 0.41, 0),
+-  ], 'mono folded'), ring);
+-  const middle = uneven(rim(0, 0.23, 0, 8), 'mono folded face').map(([x, y]) => [x, y, 0.215]);
+-  const front = solid([...rim(0.15, FACE + 0.008, 0.5), ...uneven(rim(0.195, FACE, 0.5), 'mono folded edge'), ...middle], { face: true, ...face });
+-  const at = [0.334, CY + 0.387, 0.14];
+-  return [body, front, dot(at, DOT, { ...swing([at[0] * 0.78, at[1] - 0.08, at[2] - 0.05], 0.48), ...ball })];
+-};
+-
+-const eye = [0.111, CY - 0.011, 0.045, 1.22];
+-
+-export const monoFolded = {
+-  eye,
+-  black: true,
+-  parts: parts({ card: true }, { pale: true, tone: 0.137 }),
+-  dark: { eye, black: true, parts: parts({}, { card: true }, { pale: true }) },
+-};
+diff --git a/src/web/lib/clay/my-agent.js b/src/web/lib/clay/my-agent.js
+new file mode 100644
+index 0000000..57eca09
+--- /dev/null
++++ b/src/web/lib/clay/my-agent.js
+@@ -0,0 +1,383 @@
++// The My Agent logo as a folded-paper character: the speech-bubble ring with
++// its square bottom-left corner, a slightly domed face with two eyes, and the
++// orb floating in the ring's open corner. Geometry follows the same 100 x 100
++// box as brand/mark.svg and mobile/src/components/Mark.tsx.
++import { folded, TAU } from './mesh.js';
++
++const OUTER = 38.5;
++const INNER = 23.5;
++const CORNER_OUT = 9;
++const CORNER_IN = 1.5;
++const ORB_LOGO = [71.92, 28.08];
++const ORB_R_LOGO = 10;
++const GAP = 16.5;
++
++// Scale: the ring's outer radius is 0.475 of the engine, y points up there.
++export const SCALE = 0.475 / OUTER;
++export const RING_RADIUS = 0.475;
++const FLOOR_Y = -0.48;
++export const CENTRE_Y = FLOOR_Y + RING_RADIUS;
++// Orb centre at rest, in engine coordinates.
++export const ORB_CENTRE = [(ORB_LOGO[0] - 50) * SCALE, CENTRE_Y + (50 - ORB_LOGO[1]) * SCALE];
++export const ORB_RADIUS = ORB_R_LOGO * SCALE;
++export const GAP_RADIUS = GAP * SCALE;
++// The orb's centre sits a bit in front of the ring's front face (z = 0.15).
++const ORB_Z = 0.2;
++
++// Logo units relative to the centre, y up.
++const ORB_UV = [ORB_LOGO[0] - 50, 50 - ORB_LOGO[1]];
++const ORB_REACH = Math.hypot(ORB_UV[0], ORB_UV[1]);
++const ORB_ANGLE = Math.atan2(ORB_UV[1], ORB_UV[0]);
++const OUT_SPREAD = Math.acos((ORB_REACH ** 2 + OUTER ** 2 - GAP ** 2) / (2 * ORB_REACH * OUTER));
++const IN_SPREAD = Math.acos((ORB_REACH ** 2 + INNER ** 2 - GAP ** 2) / (2 * ORB_REACH * INNER));
++const OUT_UP = ORB_ANGLE + OUT_SPREAD;
++const OUT_DOWN = ORB_ANGLE - OUT_SPREAD;
++const IN_UP = ORB_ANGLE + IN_SPREAD;
++const IN_DOWN = ORB_ANGLE - IN_SPREAD;
++
++// Closed counterclockwise outline of the ring, in engine XY (z ignored).
++// Start at the upper outer gap end, go around the outside (through the square
++// corner), cross the lower gap end, follow the inside back up and cross the
++// upper gap end to the start.
++export function ringOutline() {
++  const pts = [];
++  const add = (u, v) => pts.push([u * SCALE, CENTRE_Y + v * SCALE]);
++
++  // Outer circle, from the upper gap end over the left top to the square corner.
++  const n1 = 12;
++  for (let i = 0; i <= n1; i++) {
++    const a = OUT_UP + ((Math.PI - OUT_UP) * i) / n1;
++    add(OUTER * Math.cos(a), OUTER * Math.sin(a));
++  }
++  add(-OUTER, -29.5);
++  // Rounded bottom-left outside corner, radius 9 around logo (20.5, 79.5).
++  for (let i = 1; i <= 3; i++) {
++    const a = Math.PI + ((Math.PI / 2) * i) / 3;
++    add(-29.5 + CORNER_OUT * Math.cos(a), -29.5 + CORNER_OUT * Math.sin(a));
++  }
++  add(0, -OUTER);
++  // Outer circle, from the bottom to the lower gap end.
++  const n2 = 12;
++  for (let i = 1; i <= n2; i++) {
++    const a = Math.PI * 1.5 + ((Math.PI * 0.5 + OUT_DOWN) * i) / n2;
++    add(OUTER * Math.cos(a), OUTER * Math.sin(a));
++  }
++  // Lower concave end: along the gap circle clockwise to the inner boundary.
++  {
++    const from = pts[pts.length - 1];
++    const to = [INNER * Math.cos(IN_DOWN) * SCALE, CENTRE_Y + INNER * Math.sin(IN_DOWN) * SCALE];
++    const a0 = Math.atan2(from[1] - (CENTRE_Y + ORB_UV[1] * SCALE), from[0] - ORB_UV[0] * SCALE);
++    const a1 = Math.atan2(to[1] - (CENTRE_Y + ORB_UV[1] * SCALE), to[0] - ORB_UV[0] * SCALE);
++    let turn = a1 - a0;
++    while (turn > 0) turn -= TAU;
++    for (let i = 1; i <= 3; i++) {
++      const a = a0 + (turn * i) / 3;
++      add(
++        ORB_UV[0] + GAP * Math.cos(a),
++        ORB_UV[1] + GAP * Math.sin(a),
++      );
++    }
++  }
++  // Inner boundary clockwise: circle to the bottom, inner square corner, circle up.
++  const n3 = 6;
++  for (let i = 1; i <= n3; i++) {
++    const a = IN_DOWN - ((IN_DOWN + Math.PI / 2) * i) / n3;
++    add(INNER * Math.cos(a), INNER * Math.sin(a));
++  }
++  add(-22, -INNER);
++  for (let i = 1; i <= 2; i++) {
++    const a = Math.PI * 1.5 - ((Math.PI / 2) * i) / 2;
++    add(-22 + CORNER_IN * Math.cos(a), -22 + CORNER_IN * Math.sin(a));
++  }
++  add(-INNER, 0);
++  const n4 = 6;
++  for (let i = 1; i <= n4; i++) {
++    const a = Math.PI - ((Math.PI - IN_UP) * i) / n4;
++    add(INNER * Math.cos(a), INNER * Math.sin(a));
++  }
++  // Upper concave end: along the gap circle clockwise back to the start point.
++  {
++    const from = pts[pts.length - 1];
++    const to = [OUTER * Math.cos(OUT_UP) * SCALE, CENTRE_Y + OUTER * Math.sin(OUT_UP) * SCALE];
++    const a0 = Math.atan2(from[1] - (CENTRE_Y + ORB_UV[1] * SCALE), from[0] - ORB_UV[0] * SCALE);
++    const a1 = Math.atan2(to[1] - (CENTRE_Y + ORB_UV[1] * SCALE), to[0] - ORB_UV[0] * SCALE);
++    let turn = a1 - a0;
++    while (turn > 0) turn -= TAU;
++    for (let i = 1; i < 3; i++) {
++      const a = a0 + (turn * i) / 3;
++      add(
++        ORB_UV[0] + GAP * Math.cos(a),
++        ORB_UV[1] + GAP * Math.sin(a),
++      );
++    }
++  }
++  return pts;
++}
++
++// Left (inward) miter normals of the closed counterclockwise outline.
++function miterNormals(points) {
++  const n = points.length;
++  const edges = points.map((p, i) => {
++    const q = points[(i + 1) % n];
++    const dx = q[0] - p[0];
++    const dy = q[1] - p[1];
++    const length = Math.hypot(dx, dy) || 1;
++    return [-dy / length, dx / length];
++  });
++  return points.map((_, i) => {
++    const a = edges[(i - 1 + n) % n];
++    const b = edges[i];
++    let mx = a[0] + b[0];
++    let my = a[1] + b[1];
++    const length = Math.hypot(mx, my) || 1;
++    mx /= length;
++    my /= length;
++    const along = Math.max(0.35, mx * a[0] + my * a[1]);
++    const stretch = Math.min(1 / along, 1.8);
++    return [mx * stretch, my * stretch];
++  });
++}
++
++// Signed area of a 2D polygon (positive for counterclockwise).
++function area2(points) {
++  let sum = 0;
++  for (let i = 0; i < points.length; i++) {
++    const a = points[i];
++    const b = points[(i + 1) % points.length];
++    sum += a[0] * b[1] - b[0] * a[1];
++  }
++  return sum;
++}
++
++// Ear clipping of a simple polygon given as 2D points. Returns triangles of
++// indices with the polygon's own winding (counterclockwise here).
++function triangulate(points) {
++  let order = points.map((_, i) => i);
++  if (area2(points) < 0) order.reverse();
++  const side = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
++  const tris = [];
++  let guard = 0;
++  while (order.length > 3) {
++    if (guard++ > 4000) throw new Error('my-agent: ring cap triangulation failed');
++    let cut = false;
++    for (let i = 0; i < order.length; i++) {
++      const ia = order[(i - 1 + order.length) % order.length];
++      const ib = order[i];
++      const ic = order[(i + 1) % order.length];
++      const a = points[ia];
++      const b = points[ib];
++      const c = points[ic];
++      if (side(a, b, c) <= 1e-12) continue;
++      let inside = false;
++      for (const k of order) {
++        if (k === ia || k === ib || k === ic) continue;
++        const p = points[k];
++        if (side(a, b, p) >= -1e-12 && side(b, c, p) >= -1e-12 && side(c, a, p) >= -1e-12) {
++          inside = true;
++          break;
++        }
++      }
++      if (inside) continue;
++      tris.push([ia, ib, ic]);
++      order.splice(i, 1);
++      cut = true;
++      break;
++    }
++    if (!cut) throw new Error('my-agent: ring cap triangulation stuck');
++  }
++  if (order.length === 3 && side(points[order[0]], points[order[1]], points[order[2]]) > 1e-12)
++    tris.push([order[0], order[1], order[2]]);
++  return tris;
++}
++
++// Push a triangle, flipping it when its normal faces away from the hint.
++function pushing(v, f) {
++  const hintOf = (hint, centroid) => (typeof hint === 'function' ? hint(centroid) : hint);
++  return (a, b, c, hint) => {
++    const pa = v[a];
++    const pb = v[b];
++    const pc = v[c];
++    const ux = pb[0] - pa[0];
++    const uy = pb[1] - pa[1];
++    const uz = pb[2] - pa[2];
++    const wx = pc[0] - pa[0];
++    const wy = pc[1] - pa[1];
++    const wz = pc[2] - pa[2];
++    const nx = uy * wz - uz * wy;
++    const ny = uz * wx - ux * wz;
++    const nz = ux * wy - uy * wx;
++    const centroid = [(pa[0] + pb[0] + pc[0]) / 3, (pa[1] + pb[1] + pc[1]) / 3, (pa[2] + pb[2] + pc[2]) / 3];
++    const hint3 = hintOf(hint, centroid);
++    if (nx * hint3[0] + ny * hint3[1] + nz * hint3[2] < 0) f.push([a, c, b]);
++    else f.push([a, b, c]);
++  };
++}
++
++const DEPTH = 0.3;
++const BEVEL = 0.025;
++
++function ringPart() {
++  const loop = ringOutline();
++  const inward = miterNormals(loop);
++  const zCap = DEPTH / 2;
++  const zShoulder = DEPTH / 2 - BEVEL;
++  const ringAt = (inset, z) =>
++    loop.map((p, i) => [p[0] + inward[i][0] * inset, p[1] + inward[i][1] * inset, z]);
++  const capFront = ringAt(BEVEL, zCap);
++  const shoulderFront = ringAt(0, zShoulder);
++  const shoulderBack = ringAt(0, -zShoulder);
++  const capBack = ringAt(BEVEL, -zCap);
++  const v = [...capFront, ...shoulderFront, ...shoulderBack, ...capBack];
++  const n = loop.length;
++  const f = [];
++  const tri = pushing(v, f);
++  const caps = triangulate(capFront.map((p) => [p[0], p[1]]));
++  for (const [a, b, c] of caps) {
++    tri(a, b, c, [0, 0, 1]);
++    tri(n * 3 + a, n * 3 + b, n * 3 + c, [0, 0, -1]);
++  }
++  // Side walls: front bevel, straight side, back bevel.
++  for (let i = 0; i < n; i++) {
++    const j = (i + 1) % n;
++    const dx = loop[j][0] - loop[i][0];
++    const dy = loop[j][1] - loop[i][1];
++    const out = [dy, -dx, 0];
++    const bands = [
++      [0, n, [out[0], out[1], 1]],
++      [n, n * 2, out],
++      [n * 2, n * 3, [out[0], out[1], -1]],
++    ];
++    for (const [top, bottom, hint] of bands) {
++      const ti = top + i;
++      const tj = top + j;
++      const bi = bottom + i;
++      const bj = bottom + j;
++      tri(ti, bi, bj, hint);
++      tri(ti, bj, tj, hint);
++    }
++  }
++  return folded(v, f, { brand: 1 });
++}
++
++// The inner opening's outline in logo units, counterclockwise from the right.
++function faceContour() {
++  const pts = [];
++  const add = (u, v) => pts.push([u, v]);
++  const n = 8;
++  for (let i = 0; i <= n; i++) {
++    const a = (Math.PI * i) / n;
++    add(INNER * Math.cos(a), INNER * Math.sin(a));
++  }
++  add(-INNER, -22);
++  for (let i = 1; i <= 2; i++) {
++    const a = Math.PI + ((Math.PI / 2) * i) / 2;
++    add(-22 + CORNER_IN * Math.cos(a), -22 + CORNER_IN * Math.sin(a));
++  }
++  add(0, -INNER);
++  for (let i = 1; i < 4; i++) {
++    const a = Math.PI * 1.5 + ((Math.PI / 2) * i) / 4;
++    add(INNER * Math.cos(a), INNER * Math.sin(a));
++  }
++  return pts;
++}
++
++function facePart() {
++  const contour = faceContour();
++  const n = contour.length;
++  const grow = 1.02;
++  const at = (u, v, z, r = 1) => [u * SCALE * grow * r, CENTRE_Y + v * SCALE * grow * r, z];
++  const frontEdge = 0.05;
++  const top = 0.095;
++  const backZ = 0.0;
++  const levels = [1, 0.68, 0.34];
++  const domeZ = (r) => frontEdge + (top - frontEdge) * (1 - r * r);
++  const v = [];
++  for (const r of levels) for (const [u, w] of contour) v.push(at(u, w, domeZ(r), r));
++  const centreIndex = v.push([0, CENTRE_Y, top]) - 1;
++  for (const [u, w] of contour) v.push(at(u, w, backZ));
++  const backCentre = v.push([0, CENTRE_Y, backZ]) - 1;
++  const f = [];
++  const tri = pushing(v, f);
++  // Domed front, rings of contour scale.
++  for (let ring = 0; ring < levels.length - 1; ring++) {
++    const outer = ring * n;
++    const inner = (ring + 1) * n;
++    for (let i = 0; i < n; i++) {
++      const j = (i + 1) % n;
++      tri(outer + i, outer + j, inner + i, [0, 0, 1]);
++      tri(outer + j, inner + j, inner + i, [0, 0, 1]);
++    }
++  }
++  const lastRing = (levels.length - 1) * n;
++  for (let i = 0; i < n; i++) {
++    tri(lastRing + i, lastRing + ((i + 1) % n), centreIndex, [0, 0, 1]);
++  }
++  // Edge wall between the dome rim and the flat back.
++  const backRing = lastRing + n + 1;
++  for (let i = 0; i < n; i++) {
++    const j = (i + 1) % n;
++    const dx = v[j][0] - v[i][0];
++    const dy = v[j][1] - v[i][1];
++    const out = [dy, -dx, 0];
++    tri(i, backRing + i, backRing + j, out);
++    tri(i, backRing + j, j, out);
++  }
++  // Flat back.
++  for (let i = 0; i < n; i++) {
++    tri(backRing + i, backRing + ((i + 1) % n), backCentre, [0, 0, -1]);
++  }
++  return folded(v, f, { brand: 2, face: true });
++}
++
++function orbPart() {
++  const lonSteps = 12;
++  const latBands = 6;
++  const v = [];
++  const centre = [ORB_CENTRE[0], ORB_CENTRE[1], ORB_Z];
++  const bottom = v.push([centre[0], centre[1], centre[2] - ORB_RADIUS]) - 1;
++  for (let j = 1; j < latBands; j++) {
++    const lat = -Math.PI / 2 + (Math.PI * j) / latBands;
++    for (let i = 0; i < lonSteps; i++) {
++      const lon = (TAU * i) / lonSteps;
++      v.push([
++        centre[0] + ORB_RADIUS * Math.cos(lat) * Math.cos(lon),
++        centre[1] + ORB_RADIUS * Math.cos(lat) * Math.sin(lon),
++        centre[2] + ORB_RADIUS * Math.sin(lat),
++      ]);
++    }
++  }
++  const top = v.push([centre[0], centre[1], centre[2] + ORB_RADIUS]) - 1;
++  const f = [];
++  const tri = pushing(v, f);
++  const out = (c) => [c[0] - centre[0], c[1] - centre[1], c[2] - centre[2]];
++  const ring = (j, i) => 1 + (j - 1) * lonSteps + (i % lonSteps);
++  for (let i = 0; i < lonSteps; i++) {
++    tri(bottom, ring(1, i + 1), ring(1, i), out);
++  }
++  for (let j = 1; j < latBands - 1; j++) {
++    for (let i = 0; i < lonSteps; i++) {
++      const a = ring(j, i);
++      const b = ring(j, i + 1);
++      const c = ring(j + 1, i);
++      const d = ring(j + 1, i + 1);
++      tri(a, b, c, out);
++      tri(b, d, c, out);
++    }
++  }
++  for (let i = 0; i < lonSteps; i++) {
++    tri(top, ring(latBands - 1, i), ring(latBands - 1, i + 1), out);
++  }
++  return folded(v, f, {
++    brand: 3,
++    free: true,
++    sway: { pivot: [ORB_CENTRE[0], ORB_CENTRE[1] - 0.02, ORB_Z], k: 0.55 },
++  });
++}
++
++// Two eyes a little above the middle, large enough to read at 28 px.
++export const EYE = [0.105, CENTRE_Y + 0.03, 0.056, 1.15];
++
++export const myAgent = {
++  eye: EYE,
++  parts: () => [ringPart(), facePart(), orbPart()],
++};
+diff --git a/src/web/lib/clay/palette.js b/src/web/lib/clay/palette.js
+index 23ecd90..b47736c 100644
+--- a/src/web/lib/clay/palette.js
++++ b/src/web/lib/clay/palette.js
+@@ -55,6 +55,53 @@ export const ORANGE = sheet('orange', 'Orange', 0.71, 0.17, 47);
+ const byId = Object.fromEntries(COLORS.map((c) => [c.id, c]));
+ export const roles = (id) => byId[id] || COLORS[0];
+ 
++// The My Agent brand ramps: built like the colour sheets above, but kept out
++// of COLORS so they are never offered in the colour picker.
++function oklchOf(hex) {
++  const [r, g, b] = rgb(hex).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
++  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
++  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
++  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
++  const L = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
++  const A = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
++  const B = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
++  const C = Math.hypot(A, B);
++  const H = ((Math.atan2(B, A) * 180) / Math.PI + 360) % 360;
++  return [L, C, H];
++}
++
++function brandSheet(id, base) {
++  const [L, C, H] = oklchOf(base);
++  const cool = H > 120 && H < 270 ? 6 : -8;
++  return {
++    id,
++    base,
++    ramp: [
++      oklch(L - 0.3, C * 0.92 + 0.012, H + cool * 2),
++      oklch(L - 0.145, C * 1.04 + 0.01, H + cool),
++      base,
++      oklch(Math.min(L + 0.085, 0.975), C * 0.72, H - cool * 0.5),
++    ],
++    ink: INK,
++  };
++}
++
++export const BRAND = {
++  dark: {
++    ring: brandSheet('brand-ring-dark', '#ECEDE5'),
++    face: brandSheet('brand-face-dark', '#1E211B'),
++    orb: brandSheet('brand-orb-dark', '#BFD98F'),
++    eyes: '#ECEDE5',
++  },
++  light: {
++    ring: brandSheet('brand-ring-light', '#29362B'),
++    face: brandSheet('brand-face-light', '#F4F4EC'),
++    orb: brandSheet('brand-orb-light', '#7C9A5B'),
++    eyes: '#29362B',
++  },
++};
++export const brandRoles = (dark) => (dark ? BRAND.dark : BRAND.light);
++
+ export function rgb(hex) {
+   const n = parseInt(hex.slice(1), 16);
+   return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+diff --git a/src/web/lib/clay/rig.js b/src/web/lib/clay/rig.js
+index 500e814..bd888b7 100644
+--- a/src/web/lib/clay/rig.js
++++ b/src/web/lib/clay/rig.js
+@@ -28,6 +28,7 @@ export const restPose = () => ({
+   eyeScale: 1,
+   follow: 1,
+   reach: 0,
++  orbit: 0,
+ });
+ 
+ function hop(t) {
+@@ -83,6 +84,7 @@ export class Rig {
+     this.nextBeat = 0;
+     this.spot = [0, -0.6];
+     this.squeezeL = this.squeezeR = this.lid = 1;
++    this.orbit = 0;
+     this.pose = restPose();
+   }
+ 
+@@ -372,6 +374,20 @@ export class Rig {
+     p.follow = damp(p.follow, follow, 8, dt);
+     p.reach = damp(p.reach, reach, 8, dt);
+     p.breath = reduced ? 0 : Math.sin(this.breathPhase) * breathAmp;
++    // Working: the orb travels once around the ring centre in 2.4 s, evenly.
++    // When work ends it comes back to its corner; reduced motion keeps it still.
++    if (state === 'working') {
++      this.orbit = reduced ? 0 : ((st % 2.4) / 2.4) * TAU;
++    } else if (this.orbit !== 0) {
++      if (reduced) {
++        this.orbit = 0;
++      } else {
++        let near = (((this.orbit + Math.PI) % TAU) + TAU) % TAU - Math.PI;
++        near = damp(near, 0, 16, dt);
++        this.orbit = Math.abs(near) < 0.002 ? 0 : near;
++      }
++    }
++    p.orbit = this.orbit;
+     return p;
+   }
+ }
+diff --git a/src/web/pages/onboarding/motion.tsx b/src/web/pages/onboarding/motion.tsx
+index ea1f865..f60a27c 100644
+--- a/src/web/pages/onboarding/motion.tsx
++++ b/src/web/pages/onboarding/motion.tsx
+@@ -98,8 +98,17 @@ function Grow({ open, children }: { open: boolean; children: ReactNode }) {
+   );
+ }
+ 
+-function NodFace(_props: { thinking: boolean }) {
+-  return <BrandMark />;
++function NodFace({ thinking }: { thinking: boolean }) {
++  const available = useClayAvailable();
++  if (!available) return <BrandMark />;
++  return (
++    <ClayAvatar
++      config={defaultNodClayAvatar}
++      state={thinking ? 'thinking' : 'idle'}
++      size={32}
++      paused={!thinking}
++    />
++  );
+ }
+ 
+ function NodRow({
+diff --git a/vite.config.ts b/vite.config.ts
+index 35e7fe6..53d8d02 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -137,17 +137,18 @@ function startupAssets(): Plugin {
+         if (/^assets\/clay(?:-worker)?-[\w-]+\.js$/.test(key)) files.add(key);
+       // Task 2D: +1 KB for the Library, the one-click new chat and the app cards.
+       // Task 2E: +1 KB for the bulk delete bar and the result line.
+-      await measure('chat', files, 1_790_000, 487_000);
++      // Task 2J: +2 KB for the My Agent clay logo character.
++      await measure('chat', files, 1_790_000, 489_000);
+       const analytics = chunks.find((chunk) =>
+         /[\\/]web[\\/]lib[\\/]analytics-client\.ts$/.test(chunk.facadeModuleId ?? ''),
+       );
+       if (!analytics) this.error('The web build has no analytics client.');
+       files.add(analytics.fileName);
+-      await measure('chat with usage sharing', files, 2_200_000, 590_000);
++      await measure('chat with usage sharing', files, 2_200_000, 592_000);
+       for (const file of analytics.dynamicImports) files.add(file);
+       for (const file of Object.keys(bundle))
+         if (/^assets\/survey-card-/.test(file)) files.add(file);
+-      await measure('chat with surveys', files, 2_350_000, 640_000);
++      await measure('chat with surveys', files, 2_350_000, 642_000);
+     },
+   };
+ }

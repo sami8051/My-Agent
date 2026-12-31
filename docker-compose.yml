@@ -1,0 +1,33 @@
+# n8n for the agent. Start with: docker compose up -d
+# Nod, the agent itself, has its own compose file in nod/deployment/self-host.
+name: my-agent
+
+services:
+  n8n:
+    image: n8nio/n8n:2.50.21
+    restart: unless-stopped
+    ports:
+      # Only this PC can reach it. Nod reaches it as http://host.docker.internal:5678.
+      - "127.0.0.1:5678:5678"
+    environment:
+      # Lets Nod build, test and run workflows. Each client still needs the owner's sign-in or token.
+      N8N_MCP_MANAGED_BY_ENV: "true"
+      N8N_MCP_ACCESS_ENABLED: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+  # Only the first backend in backend/ uses this: docker compose --profile backend up -d
+  qdrant:
+    profiles: [backend]
+    image: qdrant/qdrant:v1.20.4
+    restart: unless-stopped
+    ports:
+      # Only this PC can reach it. 6343 avoids clashing with other Qdrant projects on 6333.
+      - "127.0.0.1:6343:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+volumes:
+  n8n_data:
+  qdrant_data:

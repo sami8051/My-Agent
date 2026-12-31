@@ -1,0 +1,169 @@
+# Why: block My Agent itself, its app id and test builds in computer use, and use My Agent names for the Chrome bridge, overlay and helper message
+diff --git a/desktop/main/chrome-extension.mjs b/desktop/main/chrome-extension.mjs
+index aaa020d..1b8507f 100644
+--- a/desktop/main/chrome-extension.mjs
++++ b/desktop/main/chrome-extension.mjs
+@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
+ import { dirname, join, resolve } from 'node:path';
+ import { StringDecoder } from 'node:string_decoder';
+ 
+-export const CHROME_NATIVE_HOST_NAME = 'com.nod.chrome';
++export const CHROME_NATIVE_HOST_NAME = 'app.myagent.chrome';
+ export const DEFAULT_EXTENSION_ID = 'ejkfgniaigdhakpgbfaldodabcokjnma';
+ 
+ function detectChromeInstalled(platform = process.platform) {
+@@ -74,7 +74,7 @@ function windowsCmdQuote(value) {
+ }
+ 
+ export function createChromeExtensionBridge(options = {}) {
+-  const stateDir = resolve(options.stateDir || join(homedir(), '.nod', 'chrome-bridge'));
++  const stateDir = resolve(options.stateDir || join(homedir(), '.myagent', 'chrome-bridge'));
+   const extensionId = options.extensionId || DEFAULT_EXTENSION_ID;
+   const { extensionSource, extensionDir, showExtension } = options;
+   const onStop = options.onStop;
+@@ -98,7 +98,7 @@ export function createChromeExtensionBridge(options = {}) {
+ 
+   const socketPath =
+     platform === 'win32'
+-      ? `\\\\.\\pipe\\nod-chrome-${randomBytes(8).toString('hex')}`
++      ? `\\\\.\\pipe\\myagent-chrome-${randomBytes(8).toString('hex')}`
+       : join(stateDir, 'chrome-bridge.sock');
+   if (platform !== 'win32' && existsSync(socketPath)) {
+     rmSync(socketPath, { force: true });
+@@ -108,7 +108,7 @@ export function createChromeExtensionBridge(options = {}) {
+   if (registerManifest) {
+     try {
+       if (platform === 'win32') {
+-        const launcherPath = join(stateDir, 'nod-chrome-host.cmd');
++        const launcherPath = join(stateDir, 'myagent-chrome-host.cmd');
+         const targetDir = manifestDirs[0] || stateDir;
+         const manifestPath = join(targetDir, `${CHROME_NATIVE_HOST_NAME}.json`);
+         mkdirSync(targetDir, { recursive: true });
+@@ -143,7 +143,7 @@ export function createChromeExtensionBridge(options = {}) {
+         }
+         nativeHostRegistered = true;
+       } else if (manifestDirs.length > 0) {
+-        const launcherPath = join(stateDir, 'nod-chrome-host.sh');
++        const launcherPath = join(stateDir, 'myagent-chrome-host.sh');
+         const execLine =
+           platform === 'linux' && flatpakId
+             ? `exec flatpak run --env=ELECTRON_RUN_AS_NODE=1 --env=NOD_CHROME_STATE_DIR=${shSingleQuote(stateDir)} --env=NOD_CHROME_SOCKET=${shSingleQuote(socketPath)} --env=NOD_CHROME_TOKEN_FILE=${shSingleQuote(tokenFile)} --command=${shSingleQuote(nodePath)} ${shSingleQuote(flatpakId)} ${shSingleQuote(hostScript)}`
+diff --git a/desktop/main/computer-helper.mjs b/desktop/main/computer-helper.mjs
+index e4abb68..4dde51f 100644
+--- a/desktop/main/computer-helper.mjs
++++ b/desktop/main/computer-helper.mjs
+@@ -1151,7 +1151,7 @@ export function createComputerHelper({
+       const missing = deniedPermissions(await permissionStates());
+       if (missing)
+         throw new Error(
+-          `PERM_DENIED: macOS ${missing} permission is denied for Nod. Grant ${missing} in System Settings > Privacy & Security, then retry.`,
++          `PERM_DENIED: macOS ${missing} permission is denied for My Agent. Grant ${missing} in System Settings > Privacy & Security, then retry.`,
+         );
+       return observe(request, () => screenshot(request));
+     },
+diff --git a/desktop/main/computer-overlay.mjs b/desktop/main/computer-overlay.mjs
+index 533bc63..b233975 100644
+--- a/desktop/main/computer-overlay.mjs
++++ b/desktop/main/computer-overlay.mjs
+@@ -58,7 +58,7 @@ function overlayWindow(options) {
+     focusable: false,
+     type: 'panel',
+     webPreferences: {
+-      partition: 'nod-computer-overlay',
++      partition: 'myagent-computer-overlay',
+       sandbox: true,
+       contextIsolation: true,
+       nodeIntegration: false,
+diff --git a/desktop/test/chrome-extension.test.mjs b/desktop/test/chrome-extension.test.mjs
+index c46e754..18a1b6b 100644
+--- a/desktop/test/chrome-extension.test.mjs
++++ b/desktop/test/chrome-extension.test.mjs
+@@ -66,6 +66,8 @@ test('desktop chrome bridge pairs with real native messaging host process end to
+     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+     assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${extensionId}/`]);
+     assert.equal(manifest.type, 'stdio');
++    assert.equal(CHROME_NATIVE_HOST_NAME, 'app.myagent.chrome');
++    assert.equal(manifest.name, 'app.myagent.chrome');
+ 
+     if (process.platform !== 'win32') {
+       const mode = statSync(bridge.tokenFile).mode & 0o777;
+diff --git a/src/server/computer-use.ts b/src/server/computer-use.ts
+index 5f41f89..c405718 100644
+--- a/src/server/computer-use.ts
++++ b/src/server/computer-use.ts
+@@ -180,7 +180,10 @@ export function appKey(id: string) {
+ }
+ 
+ const blockedApps: Array<[RegExp, string]> = [
+-  [/^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/, 'My Agent itself'],
++  [
++    /^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod|nod-setup-test|nod setup test|app\.myagent(\.desktop)?|myagent(\.app)?|my agent(\.app)?|myagent setup test(\.app)?|my agent setup test(\.app)?)$/,
++    'My Agent itself',
++  ],
+   [
+     /^(com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp.*|com\.mitchellh\.ghostty|net\.kovidgoyal\.kitty|(io|org)\.alacritty|co\.zeit\.hyper|com\.github\.wez\.wezterm|org\.wezfurlong\.wezterm|com\.raphaelamorim\.rio|org\.tabby|wt|windowsterminal|cmd|powershell(_ise)?|pwsh|conhost|openconsole|wsl|bash|mintty|org\.gnome\.terminal|org\.gnome\.console|org\.gnome\.ptyxis|ptyxis|kgx|gnome-terminal(-server)?|org\.kde\.konsole|konsole|org\.kde\.yakuake|yakuake|guake|xterm|uxterm|com\.gexperts\.tilix|tilix|terminator|kitty|alacritty|wezterm|xfce4-terminal|lxterminal|terminology|foot|x-terminal-emulator)$/,
+     'a terminal',
+diff --git a/tests/sandbox.test.ts b/tests/sandbox.test.ts
+index f1073c1..df9d21f 100644
+--- a/tests/sandbox.test.ts
++++ b/tests/sandbox.test.ts
+@@ -1601,7 +1601,7 @@ test('local file rules match each platform', () => {
+   const windows = localFileRules(
+     'win32',
+     'C:\\Users\\Ada',
+-    'C:\\Users\\Ada\\AppData\\Roaming\\nod',
++    'C:\\Users\\Ada\\AppData\\Roaming\\MyAgent\\profiles\\local',
+     'C:',
+   );
+   for (const path of [
+@@ -1610,6 +1610,11 @@ test('local file rules match each platform', () => {
+     'C:\\Program Files',
+     'C:\\Users',
+     'C:\\Users\\Ada\\AppData\\Local\\Temp',
++    'C:\\Users\\Ada\\AppData\\Roaming\\MyAgent',
++    'C:\\Users\\Ada\\AppData\\Roaming\\MyAgent\\settings.json',
++    'C:\\Users\\Ada\\AppData\\Roaming\\MyAgent\\profiles\\local\\settings.json',
++    'C:\\Users\\Ada\\AppData\\Local\\Programs\\MyAgent',
++    'C:\\Users\\Ada\\AppData\\Local\\Programs\\MyAgent\\My Agent.exe',
+     'c:\\users\\ada\\appdata',
+     'C:\\Users\\Ada\\Projects\\.secrets',
+     'C:\\Users\\Ada\\NTUSER.DAT',
+@@ -1632,6 +1637,9 @@ test('local file rules match each platform', () => {
+   assert.equal(windows.root('C:\\Users\\Ada\\Downloads'), false);
+   assert.equal(windows.executable('C:\\Users\\Ada\\Downloads\\setup.EXE', 0o644), true);
+   assert.equal(windows.executable('C:\\Users\\Ada\\Downloads\\notes.txt', 0o777), false);
++  assert.equal(windows.holdsData('C:\\Users\\Ada\\AppData\\Roaming\\MyAgent\\profiles\\local'), true);
++  assert.equal(windows.holdsData('C:\\Users\\Ada\\AppData\\Roaming\\MyAgent'), true);
++  assert.equal(windows.holdsData('C:\\Users\\Ada\\Downloads'), false);
+   const mac = localFileRules('darwin', '/Users/ada', '/Users/ada/Library/Application Support/nod');
+   for (const path of [
+     '/',
+@@ -2577,6 +2585,28 @@ test('local files stay in home, skip secrets and kept-out folders, and never ove
+   }
+ });
+ 
++test('computer use blocks My Agent itself and its test builds with and without a path', () => {
++  for (const app of [
++    'My Agent',
++    'My Agent.exe',
++    'C:\\Users\\Ada\\AppData\\Local\\Programs\\MyAgent\\My Agent.exe',
++    '/Applications/My Agent.app',
++    'app.myagent.desktop',
++    'app.myagent',
++    'C:\\Users\\Ada\\AppData\\Local\\Programs\\MyAgent\\app.myagent.desktop',
++    'My Agent Setup Test',
++    'My Agent Setup Test.exe',
++    'C:\\Users\\Ada\\AppData\\Local\\Programs\\MyAgent Setup Test\\My Agent Setup Test.exe',
++    'myagent setup test',
++    'myagent.exe',
++    'C:\\Users\\Ada\\AppData\\Local\\Programs\\MyAgent\\MyAgent.exe',
++    'nod Setup Test',
++    'nod-setup-test',
++    'dev.nod.desktop.setup-test',
++  ])
++    assert.equal(computerAppRule(app).kind, 'blocked', app);
++});
++
+ test('computer use refuses blocked apps, keeps browsers view-only and acts only on refs Nod showed', async () => {
+   for (const bundle of [
+     'com.apple.Terminal',

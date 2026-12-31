@@ -1,0 +1,717 @@
+// Phones: the list of phones, pending connection codes, keys as SHA-256 only,
+// and the pause after wrong keys. One phone key opens the phone gateway.
+import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const FILE_VERSION = 1;
+const MAX_TOKEN_CHARS = 512;
+const MAX_SENDER_CHARS = 80;
+const MAX_NOTICES = 50;
+
+/** @param {string} token */
+export function hashToken(token) {
+  return createHash('sha256').update(token, 'utf8').digest();
+}
+
+/** 32 random bytes, base64url: 43 characters. */
+export function generateToken() {
+  return randomBytes(32).toString('base64url');
+}
+
+let cachedSid;
+function currentUserSid() {
+  if (typeof cachedSid === 'string') return cachedSid;
+  try {
+    const root = process.env.SystemRoot || 'C:\\Windows';
+    const out = execFileSync(path.join(root, 'System32', 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    }).trim();
+    const match = /"(S-1-[0-9-]+)"/.exec(out);
+    if (match) cachedSid = match[1];
+  } catch {
+    return null;
+  }
+  return cachedSid ?? null;
+}
+
+/**
+ * Limit a file to this Windows user (and keep 0600 elsewhere). Returns false
+ * when the limit could not be applied.
+ * @param {string} file
+ */
+export function protectFileForCurrentUser(file) {
+  let ok = true;
+  try { fs.chmodSync(file, 0o600); } catch { ok = false; }
+  if (process.platform !== 'win32') return ok;
+  const sid = currentUserSid();
+  if (!sid) return false;
+  try {
+    const root = process.env.SystemRoot || 'C:\\Windows';
+    execFileSync(path.join(root, 'System32', 'icacls.exe'), [file, '/inheritance:r', '/grant:r', `*${sid}:F`], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 5000,
+    });
+  } catch {
+    return false;
+  }
+  return ok;
+}
+
+/**
+ * Which address counts for the pause? All phone traffic arrives from Tailscale's
+ * local proxy on loopback, so the socket address alone is 127.0.0.1 for everyone.
+ * We take the last address in X-Forwarded-For when the socket is loopback (the
+ * proxy appends the real phone there), else the socket address. This address is
+ * used for the pause only, never for access: access is always decided by the key.
+ * The right key is always tried first and resets the sender, so a right key is
+ * never locked out by another sender's mistakes.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string}
+ */
+export function senderOfRequest(req) {
+  const rawRemote = req && req.socket ? req.socket.remoteAddress : '';
+  const remote = normalizeSender(rawRemote);
+  const header = req && req.headers ? req.headers['x-forwarded-for'] : undefined;
+  const text = Array.isArray(header) ? header[0] : header;
+  if (typeof text === 'string' && isLoopback(remote)) {
+    // Tailscale's local proxy appends the real phone address at the end, so the
+    // last entry is the one the proxy wrote, not one a phone might add itself.
+    const parts = text.split(',');
+    const last = parts[parts.length - 1].trim();
+    if (last && last.length <= MAX_SENDER_CHARS && !/[\u0000-\u001f\u007f]/.test(last)) {
+      return last;
+    }
+  }
+  return remote || 'unknown';
+}
+
+/** @param {unknown} value */
+function normalizeSender(value) {
+  if (typeof value !== 'string') return '';
+  let text = value.trim();
+  if (text.startsWith('::ffff:')) text = text.slice(7);
+  return text.slice(0, MAX_SENDER_CHARS);
+}
+
+/** @param {string} text */
+function isLoopback(text) {
+  return text === '127.0.0.1' || text === '::1' || text.startsWith('127.');
+}
+
+/** @param {unknown} value */
+function cleanName(value) {
+  if (typeof value !== 'string') throw new Error('The phone name must be text.');
+  const name = value.trim();
+  if (name.length === 0) throw new Error('The phone name must not be empty.');
+  if (Array.from(name).length > 60) throw new Error('The phone name must be at most 60 characters.');
+  if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('The phone name has a character that cannot be used.');
+  return name;
+}
+
+/** @param {number} ms */
+function iso(ms) {
+  return new Date(ms).toISOString();
+}
+
+/** @param {unknown} value */
+function isIsoDate(value) {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+/** @param {unknown} value */
+function isHexHash(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value);
+}
+
+/** Constant-time compare, checking every entry so the count does not leak. */
+function findMatch(hash, entries) {
+  let found = null;
+  for (const entry of entries) {
+    if (entry.hash.length !== hash.length) continue;
+    if (timingSafeEqual(entry.hash, hash)) found = entry;
+  }
+  return found;
+}
+
+export class Phones extends EventEmitter {
+  /**
+   * @param {{
+   *   file: string,
+   *   log?: (line: string) => void,
+   *   now?: () => number,
+   *   codeTtlMs?: number,
+   *   lastSeenIntervalMs?: number,
+   *   wrongPauseBaseMs?: number,
+   *   wrongPauseMaxMs?: number,
+   *   wrongAlertAfter?: number,
+   *   maxSenders?: number,
+   *   loopbackWrongLimit?: number,
+   *   loopbackWindowMs?: number,
+   *   protectFile?: (file: string) => boolean,
+   * }} options
+   */
+  constructor({
+    file,
+    log = () => {},
+    now = () => Date.now(),
+    codeTtlMs = 10 * 60 * 1000,
+    lastSeenIntervalMs = 60 * 1000,
+    wrongPauseBaseMs = 1000,
+    wrongPauseMaxMs = 5 * 60 * 1000,
+    wrongAlertAfter = 10,
+    maxSenders = 1024,
+    loopbackWrongLimit = 60,
+    loopbackWindowMs = 60 * 1000,
+    protectFile = protectFileForCurrentUser,
+  }) {
+    super();
+    if (typeof file !== 'string' || file.length === 0) throw new Error('A phones file path is required.');
+    this.file = file;
+    this.log = log;
+    this.now = now;
+    this.codeTtlMs = codeTtlMs;
+    this.lastSeenIntervalMs = lastSeenIntervalMs;
+    this.wrongPauseBaseMs = wrongPauseBaseMs;
+    this.wrongPauseMaxMs = wrongPauseMaxMs;
+    this.wrongAlertAfter = wrongAlertAfter;
+    this.maxSenders = maxSenders;
+    this.loopbackWrongLimit = loopbackWrongLimit;
+    this.loopbackWindowMs = loopbackWindowMs;
+    this.protectFile = protectFile;
+    this.wrongTimestamps = [];
+    this.writeBlocked = false;
+
+    /** @type {Map<string, { id: string, name: string, hash: Buffer, addedAt: string, lastSeen: string | null }>} */
+    this.phones = new Map();
+    /** @type {Map<string, { id: string, name: string, hash: Buffer, createdAt: string, expiresAt: string, expiresAtMs: number, timer: NodeJS.Timeout | null }>} */
+    this.pending = new Map();
+    /** @type {Map<string, { failures: number, pausedUntil: number, lastAt: number, alerted: boolean }>} */
+    this.senders = new Map();
+    /** @type {{ at: string, sender: string, count: number }[]} */
+    this.noticeList = [];
+    this.damaged = null;
+    this.timers = new Set();
+    this.lastSeenDirty = false;
+    this.lastSeenTimer = null;
+    this.lastFlushAt = 0;
+    this.writeCount = 0;
+    this.lastSeenWrites = 0;
+    this.protectWarned = false;
+
+    this.load();
+  }
+
+  /** @returns {string} */
+  publicPhone(phone) {
+    return { id: phone.id, name: phone.name, addedAt: phone.addedAt, lastSeen: phone.lastSeen };
+  }
+
+  load() {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    if (!fs.existsSync(this.file)) return;
+    let parsed;
+    let invalid = null;
+    try {
+      const text = fs.readFileSync(this.file, 'utf8');
+      parsed = JSON.parse(text);
+      this.validateFile(parsed);
+    } catch (err) {
+      invalid = err && err.message ? err.message : 'unknown error';
+    }
+    if (invalid) {
+      this.keepDamaged(invalid);
+      return;
+    }
+    const now = this.now();
+    for (const item of parsed.phones) {
+      this.phones.set(item.id, {
+        id: item.id,
+        name: item.name,
+        hash: Buffer.from(item.hash, 'hex'),
+        addedAt: item.addedAt,
+        lastSeen: item.lastSeen ?? null,
+      });
+    }
+    for (const item of parsed.pending ?? []) {
+      const expiresAtMs = Date.parse(item.expiresAt);
+      if (!(expiresAtMs > now)) continue;
+      const entry = {
+        id: item.id,
+        name: item.name,
+        hash: Buffer.from(item.hash, 'hex'),
+        createdAt: item.createdAt,
+        expiresAt: item.expiresAt,
+        expiresAtMs,
+        timer: null,
+      };
+      this.pending.set(entry.id, entry);
+      this.scheduleExpiry(entry);
+    }
+  }
+
+  /** @param {any} parsed */
+  validateFile(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+    if (parsed.version !== FILE_VERSION) throw new Error('unknown version');
+    if (!Array.isArray(parsed.phones)) throw new Error('phones is not a list');
+    if (parsed.pending !== undefined && !Array.isArray(parsed.pending)) throw new Error('pending is not a list');
+    const seen = new Set();
+    for (const item of parsed.phones) {
+      if (!item || typeof item !== 'object') throw new Error('bad phone');
+      if (typeof item.id !== 'string' || item.id.length === 0 || seen.has(item.id)) throw new Error('bad phone id');
+      if (typeof item.name !== 'string' || item.name.trim() === '') throw new Error('bad phone name');
+      if (!isHexHash(item.hash)) throw new Error('bad phone key hash');
+      if (!isIsoDate(item.addedAt)) throw new Error('bad added time');
+      if (item.lastSeen !== null && item.lastSeen !== undefined && !isIsoDate(item.lastSeen)) throw new Error('bad last seen time');
+      seen.add(item.id);
+    }
+    for (const item of parsed.pending ?? []) {
+      if (!item || typeof item !== 'object') throw new Error('bad pending code');
+      if (typeof item.id !== 'string' || item.id.length === 0 || seen.has(item.id)) throw new Error('bad pending id');
+      if (typeof item.name !== 'string' || item.name.trim() === '') throw new Error('bad pending name');
+      if (!isHexHash(item.hash)) throw new Error('bad pending key hash');
+      if (!isIsoDate(item.createdAt) || !isIsoDate(item.expiresAt)) throw new Error('bad pending time');
+      seen.add(item.id);
+    }
+  }
+
+  /** @param {string} reason */
+  keepDamaged(reason) {
+    const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-');
+    let kept = `${this.file}.damaged-${stamp}`;
+    let n = 1;
+    while (fs.existsSync(kept)) {
+      kept = `${this.file}.damaged-${stamp}-${n}`;
+      n += 1;
+    }
+    let copied = false;
+    try {
+      fs.renameSync(this.file, kept);
+      copied = true;
+    } catch {
+      try {
+        fs.copyFileSync(this.file, kept);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      this.damaged = { path: null, reason };
+      this.writeBlocked = true;
+      this.log('The damaged phones file could not be kept aside. Writes are stopped until it can be copied.');
+      return;
+    }
+    this.damaged = { path: kept, reason };
+    this.log(`The phones file was damaged and was kept as ${kept}.`);
+  }
+
+  /**
+   * Write the file atomically, optionally without one phone or one pending code.
+   * @param {{ excludePhoneId?: string | null, excludePendingId?: string | null }} [options]
+   */
+  persist({ excludePhoneId = null, excludePendingId = null } = {}) {
+    if (this.writeBlocked) {
+      throw new Error('The damaged phones file was not kept aside, so the list cannot be saved.');
+    }
+    const data = {
+      version: FILE_VERSION,
+      phones: [...this.phones.values()]
+        .filter((p) => p.id !== excludePhoneId)
+        .map((p) => ({
+          id: p.id, name: p.name, hash: p.hash.toString('hex'), addedAt: p.addedAt, lastSeen: p.lastSeen,
+        })),
+      pending: [...this.pending.values()]
+        .filter((p) => p.id !== excludePendingId)
+        .map((p) => ({
+          id: p.id, name: p.name, hash: p.hash.toString('hex'), createdAt: p.createdAt, expiresAt: p.expiresAt,
+        })),
+    };
+    const text = `${JSON.stringify(data, null, 2)}\n`;
+    const tmp = `${this.file}.tmp-${randomUUID()}`;
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    let protectedOk = false;
+    try {
+      fs.writeFileSync(tmp, '', { encoding: 'utf8', mode: 0o600 });
+      try {
+        protectedOk = Boolean(this.protectFile(tmp));
+      } catch {
+        protectedOk = false;
+      }
+      fs.writeFileSync(tmp, text, { encoding: 'utf8' });
+      fs.renameSync(tmp, this.file);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch { /* not made */ }
+      throw err;
+    }
+    if (!protectedOk && !this.protectWarned) {
+      this.protectWarned = true;
+      this.log('The phones file could not be limited to this Windows user.');
+    }
+    this.writeCount += 1;
+    if (this.lastSeenDirty) {
+      this.lastSeenDirty = false;
+      this.lastFlushAt = this.now();
+    }
+  }
+
+  /** @param {any} entry */
+  scheduleExpiry(entry) {
+    const delay = Math.max(0, entry.expiresAtMs - this.now());
+    entry.timer = setTimeout(() => {
+      this.timers.delete(entry.timer);
+      const current = this.pending.get(entry.id);
+      if (!current) return;
+      this.pending.delete(entry.id);
+      try {
+        this.persist();
+      } catch {
+        this.log('The phones file could not be saved.');
+      }
+      this.emit('expired', entry.id);
+    }, delay);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+    this.timers.add(entry.timer);
+  }
+
+  list() {
+    return [...this.phones.values()]
+      .map((phone) => this.publicPhone(phone))
+      .sort((a, b) => Date.parse(a.addedAt) - Date.parse(b.addedAt));
+  }
+
+  listPending() {
+    return [...this.pending.values()].map((p) => ({ id: p.id, name: p.name, createdAt: p.createdAt, expiresAt: p.expiresAt }));
+  }
+
+  /**
+   * Add a pending phone. The code ends after 10 minutes or when cancelled.
+   * @param {string} name
+   */
+  add(name) {
+    const clean = cleanName(name);
+    const token = generateToken();
+    const id = randomUUID();
+    const createdAtMs = this.now();
+    const expiresAtMs = createdAtMs + this.codeTtlMs;
+    const entry = {
+      id,
+      name: clean,
+      hash: hashToken(token),
+      createdAt: iso(createdAtMs),
+      expiresAt: iso(expiresAtMs),
+      expiresAtMs,
+      timer: null,
+    };
+    this.pending.set(id, entry);
+    this.scheduleExpiry(entry);
+    this.persist();
+    return {
+      id,
+      name: clean,
+      token,
+      createdAt: entry.createdAt,
+      expiresAt: entry.expiresAt,
+      cancel: () => this.cancelPending(id),
+    };
+  }
+
+  /** @param {string} id */
+  cancelPending(id) {
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+    let failure = null;
+    try {
+      this.persist({ excludePendingId: id });
+    } catch (err) {
+      failure = err;
+    }
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      this.timers.delete(entry.timer);
+      entry.timer = null;
+    }
+    this.pending.delete(id);
+    this.emit('cancelled', id);
+    if (failure) {
+      this.log('The phones file could not be saved.');
+      throw new Error('The connection code was cancelled, but its saved entry could not be changed.');
+    }
+    return true;
+  }
+
+  /**
+   * Take over an existing key as a phone (the owner's present key).
+   * @param {string} token
+   * @param {string} [name]
+   */
+  importKey(token, name = 'Owner phone') {
+    if (typeof token !== 'string' || token.length === 0) throw new Error('The access key is missing.');
+    const clean = cleanName(name);
+    const hash = hashToken(token);
+    const existing = findMatch(hash, this.phones.values());
+    if (existing) return this.publicPhone(existing);
+    const pending = findMatch(hash, this.pending.values());
+    if (pending) {
+      const result = this.confirmPending(pending);
+      return this.publicPhone(result);
+    }
+    const entry = {
+      id: randomUUID(),
+      name: clean,
+      hash,
+      addedAt: iso(this.now()),
+      lastSeen: null,
+    };
+    this.phones.set(entry.id, entry);
+    this.persist();
+    this.emit('added', entry.id);
+    return this.publicPhone(entry);
+  }
+
+  /** @param {{ id: string, name: string, hash: Buffer }} pending */
+  confirmPending(pending) {
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      this.timers.delete(pending.timer);
+    }
+    this.pending.delete(pending.id);
+    const nowMs = this.now();
+    const entry = {
+      id: pending.id,
+      name: pending.name,
+      hash: pending.hash,
+      addedAt: iso(nowMs),
+      lastSeen: iso(nowMs),
+    };
+    this.phones.set(entry.id, entry);
+    this.persist();
+    this.emit('confirmed', entry.id);
+    return entry;
+  }
+
+  /** @param {string} sender */
+  touchSender(sender, t) {
+    let state = this.senders.get(sender);
+    if (state) {
+      this.senders.delete(sender);
+    } else {
+      state = { failures: 0, pausedUntil: 0, lastAt: t, alerted: false };
+    }
+    this.senders.set(sender, state);
+    while (this.senders.size > this.maxSenders) {
+      const oldest = this.senders.keys().next().value;
+      if (oldest === undefined) break;
+      this.senders.delete(oldest);
+    }
+    return state;
+  }
+
+  /** @param {{ lastSeen: string | null }} phone */
+  touchLastSeen(phone) {
+    phone.lastSeen = iso(this.now());
+    this.lastSeenDirty = true;
+    if (this.lastSeenTimer !== null) return;
+    const since = this.now() - this.lastFlushAt;
+    const delay = Math.max(0, this.lastSeenIntervalMs - since);
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (this.lastSeenTimer === timer) this.lastSeenTimer = null;
+      if (!this.lastSeenDirty) return;
+      try {
+        this.persist();
+        this.lastSeenWrites += 1;
+      } catch {
+        this.log('The phones file could not be saved.');
+      }
+    }, delay);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.lastSeenTimer = timer;
+    this.timers.add(timer);
+  }
+
+  /**
+   * Check a presented key. The right key is always tried before any pause.
+   * @param {string} token
+   * @param {string} [sender]
+   */
+  authenticate(token, sender = 'unknown') {
+    if (typeof token !== 'string' || token.length === 0) {
+      return { ok: false, status: 401, reason: 'missing', message: 'Missing access key.' };
+    }
+    if (token.length > MAX_TOKEN_CHARS) {
+      const key = normalizeSender(sender) || 'unknown';
+      return this.wrongKey(key, this.now());
+    }
+    const hash = hashToken(token);
+    const confirmed = findMatch(hash, this.phones.values());
+    let pending = null;
+    for (const entry of this.pending.values()) {
+      if (entry.expiresAtMs > this.now() && entry.hash.length === hash.length && timingSafeEqual(entry.hash, hash)) pending = entry;
+    }
+
+    if (confirmed || pending) {
+      const key = normalizeSender(sender) || 'unknown';
+      this.senders.delete(key);
+      if (pending && !confirmed) {
+        const entry = this.confirmPending(pending);
+        return { ok: true, confirmedNow: true, phone: this.publicPhone(entry) };
+      }
+      if (confirmed) {
+        this.touchLastSeen(confirmed);
+        return { ok: true, confirmedNow: false, phone: this.publicPhone(confirmed) };
+      }
+    }
+
+    const key = normalizeSender(sender) || 'unknown';
+    return this.wrongKey(key, this.now());
+  }
+
+  /**
+   * Record a wrong key for one sender, and cap the sum of wrong keys from
+   * loopback per minute. A right key is always checked before this.
+   * @param {string} key
+   * @param {number} t
+   */
+  wrongKey(key, t) {
+    const state = this.touchSender(key, t);
+    if (t - state.lastAt > 15 * 60 * 1000) {
+      state.failures = 0;
+      state.pausedUntil = 0;
+      state.alerted = false;
+    }
+    if (state.pausedUntil > t) {
+      return {
+        ok: false,
+        status: 429,
+        reason: 'paused',
+        retryAfterMs: state.pausedUntil - t,
+        message: 'Too many wrong keys. Wait a moment and try again.',
+      };
+    }
+    while (this.wrongTimestamps.length > 0 && this.wrongTimestamps[0] <= t - this.loopbackWindowMs) {
+      this.wrongTimestamps.shift();
+    }
+    if (this.wrongTimestamps.length >= this.loopbackWrongLimit) {
+      const waitMs = Math.max(1, this.loopbackWindowMs - (t - this.wrongTimestamps[0]));
+      return {
+        ok: false,
+        status: 429,
+        reason: 'paused',
+        retryAfterMs: waitMs,
+        message: 'Too many wrong keys. Wait a moment and try again.',
+      };
+    }
+    this.wrongTimestamps.push(t);
+    this.recordFailure(state, t, key);
+    return { ok: false, status: 401, reason: 'wrong', message: 'Wrong access key.' };
+  }
+
+  /**
+   * @param {{ failures: number, pausedUntil: number, lastAt: number, alerted: boolean }} state
+   * @param {number} t
+   * @param {string} sender
+   */
+  recordFailure(state, t, sender) {
+    state.failures += 1;
+    state.lastAt = t;
+    const power = Math.min(state.failures - 1, 20);
+    const pause = Math.min(this.wrongPauseMaxMs, this.wrongPauseBaseMs * 2 ** power);
+    state.pausedUntil = t + pause;
+    if (state.failures === this.wrongAlertAfter && !state.alerted) {
+      state.alerted = true;
+      const notice = { at: iso(t), sender, count: state.failures };
+      this.noticeList.push(notice);
+      if (this.noticeList.length > MAX_NOTICES) this.noticeList.shift();
+      this.log(`${state.failures} wrong keys in a row from ${sender}.`);
+      this.emit('notice', notice);
+    }
+  }
+
+  /** @param {string} id */
+  get(id) {
+    const phone = this.phones.get(id);
+    return phone ? this.publicPhone(phone) : null;
+  }
+
+  /**
+   * @param {string} id
+   * @param {string} name
+   */
+  rename(id, name) {
+    const clean = cleanName(name);
+    const phone = this.phones.get(id);
+    if (!phone) {
+      const err = new Error('Phone not found.');
+      err.code = 'PHONE_NOT_FOUND';
+      throw err;
+    }
+    phone.name = clean;
+    this.persist();
+    this.emit('renamed', id);
+    return this.publicPhone(phone);
+  }
+
+  /**
+   * Remove a phone. Save first, then change memory and emit 'removed'. If the
+   * save fails, the phone is still blocked for this session and its open
+   * connections are still cut, and the caller gets an error in plain words.
+   * @param {string} id
+   */
+  remove(id) {
+    const phone = this.phones.get(id);
+    if (!phone) return false;
+    try {
+      this.persist({ excludePhoneId: id });
+    } catch {
+      this.phones.delete(id);
+      this.emit('removed', id);
+      this.log('The phones file could not be saved.');
+      throw new Error('The phone is blocked now, but its saved entry could not be changed. It stays blocked until My Agent closes.');
+    }
+    this.phones.delete(id);
+    this.emit('removed', id);
+    return true;
+  }
+
+  notices() {
+    return this.noticeList.map((n) => ({ ...n }));
+  }
+
+  rateLimitSize() {
+    return this.senders.size;
+  }
+
+  stats() {
+    return { writes: this.writeCount, lastSeenWrites: this.lastSeenWrites };
+  }
+
+  close() {
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    for (const entry of this.pending.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (this.lastSeenTimer) {
+      clearTimeout(this.lastSeenTimer);
+      this.lastSeenTimer = null;
+    }
+    this.removeAllListeners();
+  }
+}
+
+/**
+ * @param {ConstructorParameters<typeof Phones>[0]} options
+ */
+export function createPhones(options) {
+  return new Phones(options);
+}
+
+export default createPhones;

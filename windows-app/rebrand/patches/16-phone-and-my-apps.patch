@@ -1,0 +1,2352 @@
+# Why: add the Phones page, My apps page, tray and jump list, the guarded code window and My apps view, and round the welcome logo corners
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 877ef01..2a8c64b 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -20,6 +20,7 @@ import {
+   systemPreferences,
+   Tray,
+   utilityProcess,
++  WebContentsView,
+ } from 'electron';
+ import { spawn } from 'node:child_process';
+ import { createHash, randomBytes, randomUUID } from 'node:crypto';
+@@ -89,6 +90,21 @@ import {
+ } from './login-item.mjs';
+ import { createStartupFeedbackClient } from './feedback-client.mjs';
+ import { createSystemAwake } from './system-awake.mjs';
++import { createPhoneAccess } from './myagent/phone-access.mjs';
++import {
++  PAGE_THEME,
++  buildHostPageDetails,
++} from './myagent/my-apps-host.mjs';
++import { buildPhoneCodePage } from './myagent/phone-code-page.mjs';
++import {
++  APP_PARTITION,
++  CODE_PARTITION,
++  applyAppSessionGuards,
++  applyAppViewGuards,
++  appViewWebPreferences,
++  codeWindowWebPreferences,
++  htmlDataUrl,
++} from './myagent/my-apps-guards.mjs';
+ 
+ trustSystemCertificates();
+ 
+@@ -336,6 +352,15 @@ let resumeChatAfterFeedback;
+ let feedbackOpeningObserved = false;
+ let engine;
+ let engineFailure;
++let phoneAccess;
++let phoneAccessStart;
++let phoneChangedBound = false;
++let myAppViewState;
++let phoneCodeWindow;
++let phoneCodeTimer;
++let pendingPagePath;
++let appSessionGuardsApplied = false;
++const guardedCodeSessions = new Set();
+ let welcomePassed = false;
+ let welcomeNavigation = false;
+ let transferringWelcome;
+@@ -1736,6 +1761,7 @@ function showEngine({ focus = true } = {}) {
+     } else engineWindow.showInactive();
+     deliverFeedbackRequest(engineWindow);
+     deliverAppLink(engineWindow);
++    deliverPendingPage(engineWindow);
+     return;
+   }
+   const previousSetup = setupWindow;
+@@ -1829,6 +1855,7 @@ function showEngine({ focus = true } = {}) {
+       unacknowledgedFeedback = undefined;
+   });
+   engineWindow.on('closed', () => {
++    closeMyAppView('window-closed');
+     pendingRenderers.delete(window);
+     engineWindows.delete(window);
+     if (unacknowledgedFeedback === window) unacknowledgedFeedback = undefined;
+@@ -1844,6 +1871,7 @@ function showEngine({ focus = true } = {}) {
+         : engineOrigin;
+   welcomeNavigation = false;
+   replayingProductOnboarding = false;
++  window.webContents.on('did-finish-load', () => deliverPendingPage(window));
+   const loaded = window.loadURL(destination).catch(failed);
+ }
+ 
+@@ -2734,6 +2762,354 @@ async function updateWhenIdle(current) {
+   await quit(installUpdate, undefined, true);
+ }
+ 
++function localEngineTarget() {
++  if (!engine || !engineReady || !engineBound || !authToken || closingEngine || quitting || remoteConnection)
++    return null;
++  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(engineOrigin)) return null;
++  return { address: engineOrigin, key: authToken, host: new URL(engineOrigin).host };
++}
++
++function phoneTheme() {
++  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
++}
++
++async function sendEngineMessage(text) {
++  const response = await engineRequest('/api/messages', {
++    method: 'POST',
++    headers: { 'content-type': 'application/json' },
++    body: JSON.stringify({ text, clientMessageId: randomUUID() }),
++    signal: AbortSignal.timeout(20_000),
++  });
++  if (!response.ok) throw new Error('My Agent is not ready.');
++}
++
++function notifyEngines(channel, value) {
++  for (const window of engineWindows) {
++    if (!window.isDestroyed()) window.webContents.send(channel, value);
++  }
++}
++
++function safeSnapshot() {
++  try {
++    return phoneAccess?.snapshot() ?? null;
++  } catch {
++    return null;
++  }
++}
++
++function closePhoneCodeWindow() {
++  if (phoneCodeTimer) {
++    clearTimeout(phoneCodeTimer);
++    phoneCodeTimer = null;
++  }
++  const window = phoneCodeWindow;
++  phoneCodeWindow = undefined;
++  if (window && !window.isDestroyed()) {
++    try {
++      window.close();
++    } catch {
++      // The window is already gone.
++    }
++  }
++}
++
++function coverPhoneCode(window) {
++  if (!window || window.isDestroyed()) return;
++  try {
++    void window.webContents
++      .executeJavaScript('window.__cover && window.__cover(); true;')
++      .catch(() => {});
++  } catch {
++    // The page is going away.
++  }
++}
++
++function armPhoneCodeTimer(window) {
++  if (phoneCodeTimer) {
++    clearTimeout(phoneCodeTimer);
++    phoneCodeTimer = null;
++  }
++  phoneCodeTimer = setTimeout(() => {
++    phoneCodeTimer = null;
++    coverPhoneCode(window);
++  }, 60_000);
++  phoneCodeTimer.unref?.();
++}
++
++function openPhoneCodeWindow({ svg, phoneName, expiresAt }) {
++  closePhoneCodeWindow();
++  const html = buildPhoneCodePage({ svg, phoneName, expiresAt });
++  const url = htmlDataUrl(html);
++  const codeSession = session.fromPartition(CODE_PARTITION);
++  if (!guardedCodeSessions.has(CODE_PARTITION)) {
++    guardedCodeSessions.add(CODE_PARTITION);
++    applyAppSessionGuards(codeSession);
++  }
++  const window = new BrowserWindow({
++    width: 440,
++    height: 640,
++    minWidth: 360,
++    minHeight: 520,
++    show: false,
++    resizable: false,
++    minimizable: false,
++    maximizable: false,
++    title: 'Add phone',
++    backgroundColor: nativeTheme.shouldUseDarkColors ? darkBackground : lightBackground,
++    webPreferences: codeWindowWebPreferences(join(desktopRoot, 'preload', 'phone-code.cjs')),
++  });
++  phoneCodeWindow = window;
++  window.setContentProtection(true);
++  window.setMenuBarVisibility(false);
++  applyAppViewGuards(window.webContents, {
++    currentUrl: () => url,
++    onClose: () => window.close(),
++  });
++  window.on('blur', () => coverPhoneCode(window));
++  window.once('ready-to-show', () => {
++    if (!window.isDestroyed()) window.show();
++  });
++  window.on('closed', () => {
++    if (phoneCodeTimer) {
++      clearTimeout(phoneCodeTimer);
++      phoneCodeTimer = null;
++    }
++    if (phoneCodeWindow === window) phoneCodeWindow = undefined;
++    try {
++      phoneAccess?.codeWindowClosed();
++    } catch {
++      // Phone access is not ready.
++    }
++    notifyEngines('myagent:phones:changed', safeSnapshot());
++  });
++  armPhoneCodeTimer(window);
++  void window.loadURL(url).catch((error) => {
++    void writeDiagnostic(`The code window could not open. ${error.message}`).catch(() => {});
++  });
++}
++
++async function startPhoneAccess() {
++  if (phoneAccess || phoneAccessStart || quitting || remoteConnection) return;
++  phoneAccessStart = (async () => {
++    try {
++      const access = createPhoneAccess({
++        dataDir: join(app.getPath('userData'), 'phone-access'),
++        log: (line) => {
++          void writeDiagnostic(line).catch(() => {});
++        },
++        testProfile: testInstall,
++        env: process.env,
++        nodePath: process.execPath,
++        getEngine: () => localEngineTarget(),
++        getTheme: () => phoneTheme(),
++        openExternal: (url) => shell.openExternal(url),
++        sendMessage: (text) => sendEngineMessage(text),
++        confirmRun: async ({ appName, action, note }) => {
++          const window = engineWindow && !engineWindow.isDestroyed() ? engineWindow : undefined;
++          const detail = [
++            `The app “${appName}” asks to run: ${action.label}.`,
++            action.prompt ? `It sends: “${action.prompt}”` : '',
++            note ? `Note from the app: ${note}` : '',
++          ]
++            .filter(Boolean)
++            .join('\n');
++          const { response } = await dialog.showMessageBox(window, {
++            type: 'question',
++            message: 'Send this request to My Agent?',
++            detail,
++            buttons: ['Send', 'Cancel'],
++            defaultId: 1,
++            cancelId: 1,
++            noLink: true,
++          });
++          return response === 0;
++        },
++        confirmOpen: async (url) => {
++          let target;
++          try {
++            target = new URL(url);
++          } catch {
++            return false;
++          }
++          if (!['https:', 'tel:', 'mailto:', 'geo:'].includes(target.protocol)) return false;
++          const window = engineWindow && !engineWindow.isDestroyed() ? engineWindow : undefined;
++          const { response } = await dialog.showMessageBox(window, {
++            type: 'question',
++            message: 'Open this link?',
++            detail: url,
++            buttons: ['Open', 'Cancel'],
++            defaultId: 1,
++            cancelId: 1,
++            noLink: true,
++          });
++          return response === 0;
++        },
++        pickPicture: async () => {
++          const window = engineWindow && !engineWindow.isDestroyed() ? engineWindow : undefined;
++          const picked = await dialog.showOpenDialog(window, {
++            title: 'Choose a picture',
++            properties: ['openFile'],
++            filters: [{ name: 'Pictures', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
++          });
++          if (picked.canceled || !picked.filePaths.length) return null;
++          const file = picked.filePaths[0];
++          const info = await stat(file).catch(() => null);
++          if (!info || !info.isFile() || info.size === 0 || info.size > 1.5 * 1024 * 1024) {
++            throw new Error('The picture must be at most 1.5 MB.');
++          }
++          const bytes = await readFile(file);
++          const lower = file.toLowerCase();
++          const type = lower.endsWith('.png')
++            ? 'image/png'
++            : lower.endsWith('.webp')
++              ? 'image/webp'
++              : 'image/jpeg';
++          return { bytes, type };
++        },
++        codeWindow: {
++          show: (options) => openPhoneCodeWindow(options),
++          close: () => closePhoneCodeWindow(),
++        },
++      });
++      phoneAccess = access;
++      if (!phoneChangedBound) {
++        phoneChangedBound = true;
++        access.on('changed', () => notifyEngines('myagent:phones:changed', safeSnapshot()));
++      }
++      await access.start();
++      notifyEngines('myagent:phones:changed', safeSnapshot());
++    } catch (error) {
++      void writeDiagnostic(`Phone access could not start. ${error?.message || 'error'}`).catch(() => {});
++    } finally {
++      phoneAccessStart = undefined;
++    }
++  })();
++  await phoneAccessStart;
++  if (quitting) await stopPhoneAccess();
++}
++
++async function stopPhoneAccess() {
++  closePhoneCodeWindow();
++  closeMyAppView('quit');
++  const starting = phoneAccessStart;
++  if (starting) {
++    await Promise.race([
++      starting.catch(() => {}),
++      new Promise((resolve) => setTimeout(resolve, 15_000)),
++    ]);
++  }
++  const access = phoneAccess;
++  phoneAccess = undefined;
++  if (access) {
++    await Promise.race([
++      Promise.resolve()
++        .then(() => access.stop())
++        .catch(() => {}),
++      new Promise((resolve) => setTimeout(resolve, 15_000)),
++    ]);
++  }
++}
++
++function layoutAppView() {
++  if (!myAppViewState || !engineWindow || engineWindow.isDestroyed()) return;
++  const bounds = engineWindow.getContentBounds();
++  const top = 48;
++  myAppViewState.view.setBounds({
++    x: 0,
++    y: top,
++    width: Math.max(1, bounds.width),
++    height: Math.max(1, bounds.height - top),
++  });
++}
++
++function closeMyAppView(reason = 'close') {
++  const state = myAppViewState;
++  if (!state) return;
++  myAppViewState = undefined;
++  try {
++    engineWindow?.contentView.removeChildView(state.view);
++  } catch {
++    // The window is gone.
++  }
++  try {
++    state.view.webContents.close();
++  } catch {
++    // The view is already closed.
++  }
++  if (state.onResize && engineWindow && !engineWindow.isDestroyed()) {
++    engineWindow.removeListener('resize', state.onResize);
++  }
++  notifyEngines('myagent:apps:closed', { id: state.appId, reason });
++}
++
++async function openMyAppView(idInput, themeInput) {
++  if (!phoneAccess) throw new Error('My apps is starting. Try again in a moment.');
++  if (
++    typeof idInput !== 'string' ||
++    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idInput)
++  )
++    throw new Error('App not found.');
++  if (!engineWindow || engineWindow.isDestroyed()) throw new Error('Open My Agent to view this app.');
++  const loaded = await phoneAccess.fetchMyApp(idInput);
++  const scheme = themeInput === 'dark' ? 'dark' : 'light';
++  const page = buildHostPageDetails({
++    html: loaded.app.html,
++    theme: PAGE_THEME,
++    background: scheme === 'dark' ? PAGE_THEME.dark.bg : PAGE_THEME.light.bg,
++    scheme,
++  });
++  const hostUrl = htmlDataUrl(page.html);
++  closeMyAppView('replace');
++  const appSession = session.fromPartition(APP_PARTITION);
++  if (!appSessionGuardsApplied) {
++    appSessionGuardsApplied = true;
++    applyAppSessionGuards(appSession);
++  }
++  const view = new WebContentsView({
++    webPreferences: {
++      ...appViewWebPreferences(join(desktopRoot, 'preload', 'my-apps-view.cjs')),
++      partition: APP_PARTITION,
++    },
++  });
++  const onResize = () => layoutAppView();
++  myAppViewState = { view, appId: loaded.app.id, name: loaded.app.name, hostUrl, onResize };
++  const contents = view.webContents;
++  applyAppViewGuards(contents, {
++    currentUrl: () => hostUrl,
++    onClose: () => closeMyAppView('escape'),
++  });
++  contents.on('render-process-gone', () => closeMyAppView('gone'));
++  engineWindow.contentView.addChildView(view);
++  engineWindow.on('resize', onResize);
++  layoutAppView();
++  await contents.loadURL(hostUrl);
++  if (myAppViewState?.view !== view) return null;
++  return { id: loaded.app.id, name: loaded.app.name, actions: loaded.app.actions, theme: scheme };
++}
++
++function openAppPage(page) {
++  if (quitting || !['/phones', '/my-apps'].includes(page)) return;
++  pendingPagePath = page;
++  if (!engineWindow || engineWindow.isDestroyed()) {
++    if (!onboardingCompleted) {
++      pendingPagePath = undefined;
++      return;
++    }
++    showEngine();
++    return;
++  }
++  showEngine();
++  deliverPendingPage(engineWindow);
++}
++
++function deliverPendingPage(window) {
++  if (!pendingPagePath || !window || window.isDestroyed() || window.webContents.isLoadingMainFrame())
++    return;
++  const page = pendingPagePath;
++  pendingPagePath = undefined;
++  window.webContents.send('myagent:page', page);
++}
++
+ async function stopEngine() {
+   void computerHelper.cancel().catch(() => {});
+   void chromeBridge?.request({ op: 'cancel' }).catch(() => {});
+@@ -2927,6 +3303,7 @@ async function finishEnginePreparation() {
+   await reconcileLocalSetup();
+   if (quitting || !engine) throw new Error(engineFailure || 'My Agent is closing.');
+   engineReady = true;
++  void startPhoneAccess();
+   sendComputerState();
+   captureWslFailure();
+   if (computerState?.error?.code === 'NOD_WSL_REQUIRED') void installWslOnce();
+@@ -3147,6 +3524,7 @@ function refreshTray() {
+       : []),
+     { type: 'separator' },
+     { label: 'Open My Agent', click: showEngine },
++    { label: 'Add phone', click: () => openAppPage('/phones') },
+     { label: 'Settings…', click: () => showSettings() },
+     ...(process.platform === 'win32'
+       ? [{ label: 'Replay onboarding…', click: replayOnboarding }]
+@@ -3578,6 +3956,7 @@ async function quit(complete, failure = 'My Agent could not finish shutting down
+   await stoppingUpdates;
+   await chromeBridge?.close().catch(() => {});
+   await chatReadCursors.flush().catch(() => {});
++  await stopPhoneAccess();
+   await finishQuit(complete, failure, update, deadline);
+ }
+ 
+@@ -4116,16 +4495,43 @@ else {
+   ensureChromeBridge();
+   if (macInstallerBusy) void waitForMacInstaller();
+   if (testInstall) process.on('SIGTERM', () => app.quit());
++  if (process.argv.includes('--add-phone')) pendingPagePath = '/phones';
+   app.on('second-instance', (_event, argv) => {
+     if (argv.includes('--quit')) {
+       installUpdateOnQuit = false;
+       return void app.quit();
+     }
++    if (argv.includes('--add-phone')) {
++      openAppPage('/phones');
++      return;
++    }
+     if (launchedInBackground(argv)) return;
+     const path = argv.map((value) => appOpenPath(value, appPages)).find(Boolean);
+     if (path) pendingAppPath = path;
+     showEngine();
+   });
++  if (process.platform === 'win32') {
++    try {
++      app.setJumpList([
++        {
++          type: 'tasks',
++          items: [
++            {
++              type: 'task',
++              title: 'Add phone',
++              description: 'Add a phone to My Agent',
++              program: process.execPath,
++              args: '--add-phone',
++              iconPath: process.execPath,
++              iconIndex: 0,
++            },
++          ],
++        },
++      ]);
++    } catch {
++      // Jump lists are not available on this Windows setup.
++    }
++  }
+   app.on('activate', () => showEngine());
+   app.on('window-all-closed', () => {});
+   app.on('before-quit', (event) => {
+@@ -4764,6 +5170,102 @@ else {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return openExternal(url);
+       });
++      ipcMain.handle('myagent:code:show', (event) => {
++        if (
++          !phoneCodeWindow ||
++          phoneCodeWindow.isDestroyed() ||
++          event.sender !== phoneCodeWindow.webContents ||
++          event.senderFrame !== event.sender.mainFrame
++        )
++          return false;
++        armPhoneCodeTimer(phoneCodeWindow);
++        return true;
++      });
++      ipcMain.on('myagent:code:close', (event) => {
++        if (
++          phoneCodeWindow &&
++          !phoneCodeWindow.isDestroyed() &&
++          event.sender === phoneCodeWindow.webContents &&
++          event.senderFrame === event.sender.mainFrame
++        )
++          closePhoneCodeWindow();
++      });
++      ipcMain.handle('myagent:phones:state', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.state() : null;
++      });
++      ipcMain.handle('myagent:phones:add', async (event, name) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
++        return phoneAccess.addPhone(name);
++      });
++      ipcMain.handle('myagent:phones:cancel', (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.cancelCode() : null;
++      });
++      ipcMain.handle('myagent:phones:rename', (event, id, name) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
++        return phoneAccess.renamePhone(id, name);
++      });
++      ipcMain.handle('myagent:phones:remove', (event, id) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
++        return phoneAccess.removePhone(id);
++      });
++      ipcMain.handle('myagent:phones:check', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.checkAgain() : null;
++      });
++      ipcMain.handle('myagent:phones:retry', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.retryPorts() : null;
++      });
++      ipcMain.handle('myagent:phones:install', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.installTailscale() : null;
++      });
++      ipcMain.handle('myagent:phones:signin', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.signInTailscale() : null;
++      });
++      ipcMain.handle('myagent:phones:open-link', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return phoneAccess ? phoneAccess.openCheckedLink() : null;
++      });
++      ipcMain.handle('myagent:apps:list', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) return { ok: false, error: 'My apps is starting. Try again in a moment.' };
++        return phoneAccess.listMyApps();
++      });
++      ipcMain.handle('myagent:apps:pin', async (event, id, pinned) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!phoneAccess) throw new Error('My apps is starting. Try again in a moment.');
++        return phoneAccess.pinMyApp(id, pinned);
++      });
++      ipcMain.handle('myagent:apps:open', async (event, id, theme) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return openMyAppView(id, theme);
++      });
++      ipcMain.handle('myagent:apps:close', (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        closeMyAppView('close');
++      });
++      ipcMain.handle('myagent:apps:current', (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return myAppViewState ? { id: myAppViewState.appId, name: myAppViewState.name } : null;
++      });
++      ipcMain.handle('myagent:apps:bridge', async (event, raw) => {
++        if (
++          !myAppViewState ||
++          event.sender !== myAppViewState.view.webContents ||
++          event.senderFrame !== event.sender.mainFrame
++        )
++          return null;
++        return phoneAccess
++          ? phoneAccess.callMyAppBridge(myAppViewState.appId, raw, { theme: phoneTheme() })
++          : null;
++      });
+       ipcMain.handle('nod:data:remove', (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return removeAllData();
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 60e2554..3e3eeb9 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -49,6 +49,14 @@ ipcRenderer.on('nod:navigate', (_event, path) => {
+   else for (const listener of navigationListeners) listener(path);
+ });
+ 
++const pageListeners = new Set();
++let pendingPage;
++ipcRenderer.on('myagent:page', (_event, page) => {
++  if (page !== '/phones' && page !== '/my-apps') return;
++  if (!pageListeners.size) pendingPage = page;
++  else for (const listener of pageListeners) listener(page);
++});
++
+ ipcRenderer.on('nod:feedback:open', () => {
+   if (!feedbackListeners.size) {
+     pendingFeedback = true;
+@@ -93,6 +101,40 @@ const localRuntime = remote
+       reconcileSetup: () => invoke('nod:setup:reconcile'),
+     };
+ 
++contextBridge.exposeInMainWorld('myAgentDesktop', {
++  onPage: (listener) => {
++    if (typeof listener !== 'function') throw new TypeError('A page listener is required.');
++    pageListeners.add(listener);
++    if (pendingPage !== undefined) {
++      const page = pendingPage;
++      pendingPage = undefined;
++      listener(page);
++    }
++    return () => pageListeners.delete(listener);
++  },
++  phones: {
++    state: () => invoke('myagent:phones:state'),
++    add: (name) => invoke('myagent:phones:add', name),
++    cancel: () => invoke('myagent:phones:cancel'),
++    rename: (id, name) => invoke('myagent:phones:rename', id, name),
++    remove: (id) => invoke('myagent:phones:remove', id),
++    check: () => invoke('myagent:phones:check'),
++    retry: () => invoke('myagent:phones:retry'),
++    install: () => invoke('myagent:phones:install'),
++    signIn: () => invoke('myagent:phones:signin'),
++    openLink: () => invoke('myagent:phones:open-link'),
++    onChanged: (listener) => subscribe('myagent:phones:changed', listener),
++  },
++  apps: {
++    list: () => invoke('myagent:apps:list'),
++    pin: (id, pinned) => invoke('myagent:apps:pin', id, pinned),
++    open: (id, theme) => invoke('myagent:apps:open', id, theme),
++    close: () => invoke('myagent:apps:close'),
++    current: () => invoke('myagent:apps:current'),
++    onClosed: (listener) => subscribe('myagent:apps:closed', listener),
++  },
++});
++
+ contextBridge.exposeInMainWorld('nodDesktop', {
+   protocolVersion: 1,
+   mode: remote ? 'remote' : 'local',
+diff --git a/desktop/preload/my-apps-view.cjs b/desktop/preload/my-apps-view.cjs
+new file mode 100644
+index 0000000..a9a1627
+--- /dev/null
++++ b/desktop/preload/my-apps-view.cjs
+@@ -0,0 +1,24 @@
++const { contextBridge, ipcRenderer } = require('electron');
++
++// The host page of a My apps view gets only the bridge: a call channel to the
++// main process and an event channel from it. The iframe inside has no access.
++contextBridge.exposeInMainWorld('myAgentApps', {
++  call: (text) => {
++    if (typeof text !== 'string' || text.length > 131072) {
++      return Promise.resolve({
++        __myAppEvent: true,
++        type: 'reply',
++        id: null,
++        ok: false,
++        error: 'The message is too large.',
++      });
++    }
++    return ipcRenderer.invoke('myagent:apps:bridge', text);
++  },
++  onEvent: (listener) => {
++    if (typeof listener !== 'function') return () => {};
++    const receive = (_event, message) => listener(message);
++    ipcRenderer.on('myagent:apps:event', receive);
++    return () => ipcRenderer.removeListener('myagent:apps:event', receive);
++  },
++});
+diff --git a/desktop/preload/phone-code.cjs b/desktop/preload/phone-code.cjs
+new file mode 100644
+index 0000000..191adf8
+--- /dev/null
++++ b/desktop/preload/phone-code.cjs
+@@ -0,0 +1,8 @@
++const { contextBridge, ipcRenderer } = require('electron');
++
++// The code window gets only two things: "show" asks the main process to reveal
++// the code again (and starts its 60 second cover timer); "close" closes it.
++contextBridge.exposeInMainWorld('myAgentCode', {
++  show: () => ipcRenderer.invoke('myagent:code:show'),
++  close: () => ipcRenderer.send('myagent:code:close'),
++});
+diff --git a/src/web/app.tsx b/src/web/app.tsx
+index 5a4afb0..4a19a4b 100644
+--- a/src/web/app.tsx
++++ b/src/web/app.tsx
+@@ -240,6 +240,15 @@ function AuthenticatedApp({
+       ),
+     [],
+   );
++  useEffect(() => {
++    const bridge = (window as unknown as {
++      myAgentDesktop?: { onPage?: (listener: (page: string) => void) => () => void };
++    }).myAgentDesktop;
++    if (!bridge?.onPage) return;
++    return bridge.onPage((page) => {
++      if (page === '/phones' || page === '/my-apps') navigate(page);
++    });
++  }, []);
+   const pendingDesktopPage = useRef<string | null>(null);
+   useEffect(() => {
+     if (!onboarding && pendingDesktopPage.current) {
+diff --git a/src/web/components/account-menu.tsx b/src/web/components/account-menu.tsx
+index 4bdb67c..0caad84 100644
+--- a/src/web/components/account-menu.tsx
++++ b/src/web/components/account-menu.tsx
+@@ -10,7 +10,8 @@ export type AccountTab =
+   | 'Computer use'
+   | 'Privacy & data'
+   | 'Usage'
+-  | 'Vault';
++  | 'Vault'
++  | 'Phones';
+ export interface AccountControls {
+   user: AccountUser;
+   analyticsId?: string;
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+index 3081ae7..dfdc785 100644
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -18,6 +18,7 @@ import { SettingRow } from '../ui/setting-row';
+ import Select, { type SelectOption } from '../ui/select';
+ import { LocalFilesSettings } from './local-files-settings';
+ import { ChromeBrowserSettings } from './chrome-browser-settings';
++import { Phones } from '../pages/phones';
+ import { ComputerUseSettings } from './computer-use-settings';
+ import { ModelSettings } from './models';
+ import { VoiceSettings } from './voice-settings';
+@@ -414,6 +415,16 @@ export function AccountSettings({
+                   <ComputerUseSettings />
+                   <ChromeBrowserSettings />
+                 </section>
++                <section
++                  className="settings-category"
++                  aria-labelledby={`${id}-phones`}
++                  hidden={section !== 'phones'}
++                >
++                  <h2 id={`${id}-phones`} tabIndex={-1}>
++                    Phones
++                  </h2>
++                  <Phones embedded />
++                </section>
+                 {pagesVisited && (
+                   <Suspense fallback={null}>
+                     {(['usage', 'vault'] as const).map((page) => (
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index a2f0605..84254f2 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -25,6 +25,8 @@ import {
+   Plus,
+   Send,
+   Settings,
++  Smartphone,
++  Workflow,
+   X,
+   type IconComponent,
+ } from '../ui/common-icons';
+@@ -262,6 +264,8 @@ function BotScroll({ children }: { children: ReactNode }) {
+ 
+ const sidebarIcons: Partial<Record<(typeof sidebarItems)[number]['path'], IconComponent>> = {
+   '/apps': Blocks,
++  '/phones': Smartphone,
++  '/my-apps': Workflow,
+   '/channels': Send,
+   '/artifacts': FileText,
+ };
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index 7a08b45..8f73f65 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -6,7 +6,7 @@ const subtitles: Record<string, string> = {
+   '/tasks': 'Every schedule in one place.',
+ };
+ 
+-export const pagesWithOwnHeader = new Set(['/artifacts', '/apps', '/channels']);
++export const pagesWithOwnHeader = new Set(['/artifacts', '/apps', '/channels', '/phones', '/my-apps']);
+ 
+ export function PageHeader({
+   path,
+diff --git a/src/web/components/settings-nav.tsx b/src/web/components/settings-nav.tsx
+index ae15cc1..1339a65 100644
+--- a/src/web/components/settings-nav.tsx
++++ b/src/web/components/settings-nav.tsx
+@@ -11,6 +11,7 @@ import {
+   Monitor,
+   Settings,
+   ShieldCheck,
++  Smartphone,
+   Vault,
+ } from '../ui/common-icons';
+ import { usePageData } from '../hooks/use-page-data';
+@@ -28,6 +29,7 @@ const sectionIcons = {
+   memory: Brain,
+   skills: ListChecks,
+   computer: Monitor,
++  phones: Smartphone,
+   privacy: ShieldCheck,
+   usage: Gauge,
+   vault: Vault,
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+new file mode 100644
+index 0000000..eae55b9
+--- /dev/null
++++ b/src/web/lib/myagent-desktop.ts
+@@ -0,0 +1,93 @@
++// The narrow bridge that the My Agent desktop preload gives the window:
++// Phones commands and My apps commands. No key and no code text is here.
++
++export type PhoneSummary = {
++  id: string;
++  name: string;
++  addedAt: string;
++  lastSeen: string | null;
++};
++
++export type PhoneNotice = {
++  at: string;
++  sender: string;
++  count: number;
++};
++
++export type PhoneTailscale = {
++  state: string;
++  name?: string;
++  address?: string;
++  rootShared?: boolean;
++  old_apps_share?: boolean;
++  danger?: { code: string; message: string };
++  canOpenLink?: boolean;
++  message?: string;
++};
++
++export type PhoneAccessSnapshot = {
++  started: boolean;
++  enabled: boolean;
++  phones: PhoneSummary[];
++  notices: PhoneNotice[];
++  pending: { id: string; name: string; expiresAt: string } | null;
++  connected: { id: string; name: string } | null;
++  damaged: { path: string; reason: string } | null;
++  portProblem: { service: string; port: number; older: boolean; message: string } | null;
++  lastError: string | null;
++  tailscale: PhoneTailscale | null;
++  tailscaleChecked: boolean;
++  appsState: string;
++  gatewayRunning: boolean;
++};
++
++export type MyAppSummary = {
++  id: string;
++  name: string;
++  icon?: string;
++  description?: string;
++  version?: number;
++  itemCount?: number;
++  createdAt?: string;
++  updatedAt?: string;
++};
++
++export type MyAppsList =
++  | { ok: true; apps: MyAppSummary[]; pinned: string[]; hidden: string[]; revision: number }
++  | { ok: false; error: string };
++
++export type MyAgentDesktopBridge = {
++  onPage(listener: (page: string) => void): () => void;
++  phones: {
++    state(): Promise<PhoneAccessSnapshot | null>;
++    add(name: string): Promise<PhoneAccessSnapshot>;
++    cancel(): Promise<PhoneAccessSnapshot | null>;
++    rename(id: string, name: string): Promise<PhoneAccessSnapshot>;
++    remove(id: string): Promise<PhoneAccessSnapshot>;
++    check(): Promise<PhoneAccessSnapshot | null>;
++    retry(): Promise<PhoneAccessSnapshot | null>;
++    install(): Promise<PhoneAccessSnapshot | null>;
++    signIn(): Promise<PhoneAccessSnapshot | null>;
++    openLink(): Promise<PhoneAccessSnapshot | null>;
++    onChanged(listener: (snapshot: PhoneAccessSnapshot | null) => void): () => void;
++  };
++  apps: {
++    list(): Promise<MyAppsList>;
++    pin(id: string, pinned: boolean): Promise<MyAppsList>;
++    open(id: string, theme: string): Promise<{ id: string; name: string; theme: string } | null>;
++    close(): Promise<void>;
++    current(): Promise<{ id: string; name: string } | null>;
++    onClosed(listener: (value: { id: string; reason: string }) => void): () => void;
++  };
++};
++
++export function myAgentDesktop(): MyAgentDesktopBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
++  if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')
++    return null;
++  return bridge;
++}
++
++export function currentTheme(): 'light' | 'dark' {
++  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
++}
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index a8362be..0f28819 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -3,6 +3,8 @@ export const sidebarItems = [
+   { path: '/artifacts', label: 'Artifacts', key: '7' },
+   { path: '/tasks', label: 'Scheduled', key: '2' },
+   { path: '/apps', label: 'Apps', key: '3' },
++  { path: '/phones', label: 'Phones', key: '8' },
++  { path: '/my-apps', label: 'My apps', key: '9' },
+   { path: '/channels', label: 'Channels', key: '4' },
+   { path: '/usage', label: 'Usage', key: '5' },
+   { path: '/vault', label: 'Vault', key: '6' },
+diff --git a/src/web/lib/settings-sections.ts b/src/web/lib/settings-sections.ts
+index d42aebf..05586be 100644
+--- a/src/web/lib/settings-sections.ts
++++ b/src/web/lib/settings-sections.ts
+@@ -10,6 +10,7 @@ export const settingsSections = [
+     label: 'Computer use',
+     path: '/settings/computer-use',
+   },
++  { id: 'phones', label: 'Phones', path: '/settings/phones' },
+   { id: 'privacy', label: 'Privacy & data', path: '/settings/privacy' },
+   { id: 'usage', label: 'Usage', path: '/usage' },
+   { id: 'vault', label: 'Vault', path: '/vault' },
+diff --git a/src/web/pages/my-apps.css b/src/web/pages/my-apps.css
+new file mode 100644
+index 0000000..4244948
+--- /dev/null
++++ b/src/web/pages/my-apps.css
+@@ -0,0 +1,148 @@
++.ma-apps-page {
++  display: flex;
++  flex-direction: column;
++  gap: 18px;
++}
++.ma-apps-heading h1 {
++  margin: 0;
++}
++.ma-apps-heading p {
++  margin: 4px 0 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++}
++.ma-apps-loading {
++  margin: 0;
++  color: var(--color-text-secondary);
++}
++.ma-apps-notice {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px;
++}
++.ma-apps-error {
++  margin: 0;
++  color: var(--error);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++.ma-app-open {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 12px;
++  padding: 12px 16px;
++  border: 1px solid var(--accent-border);
++  border-radius: 12px;
++  background: var(--success-soft);
++}
++.ma-app-open p {
++  margin: 0;
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++.ma-apps-empty {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 10px;
++  padding: 48px 20px;
++  border: 1px dashed var(--color-border-secondary);
++  border-radius: 16px;
++  text-align: center;
++}
++.ma-apps-empty h2 {
++  margin: 0;
++  font-size: 19px;
++  font-weight: 600;
++}
++.ma-apps-empty p {
++  margin: 0 0 8px;
++  max-width: 48ch;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.6;
++}
++.ma-app-list {
++  display: grid;
++  gap: 12px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++.ma-app-card {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 14px;
++  padding: 16px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++}
++.ma-app-icon {
++  display: grid;
++  place-items: center;
++  flex: none;
++  width: 44px;
++  height: 44px;
++  border-radius: 12px;
++  background: var(--accent-soft);
++  font-size: 22px;
++}
++.ma-app-info {
++  flex: 1 1 220px;
++  min-width: 0;
++}
++.ma-app-info h2 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++  overflow-wrap: anywhere;
++}
++.ma-app-info p {
++  margin: 3px 0 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++  overflow-wrap: anywhere;
++}
++.ma-app-meta {
++  display: block;
++  margin-top: 4px;
++  color: var(--color-text-tertiary);
++  font-size: 13px;
++}
++.ma-app-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++.ma-app-actions .button {
++  min-height: var(--control-height);
++}
++@media (max-width: 520px) {
++  .ma-app-card {
++    align-items: flex-start;
++  }
++  .ma-app-actions {
++    width: 100%;
++  }
++  .ma-app-actions .button {
++    flex: 1 1 auto;
++  }
++  .ma-app-open .button {
++    width: 100%;
++  }
++}
++@media (prefers-reduced-motion: reduce) {
++  .ma-app-card,
++  .ma-apps-empty {
++    transition: none;
++    animation: none;
++  }
++}
+diff --git a/src/web/pages/my-apps.tsx b/src/web/pages/my-apps.tsx
+new file mode 100644
+index 0000000..e39d93b
+--- /dev/null
++++ b/src/web/pages/my-apps.tsx
+@@ -0,0 +1,205 @@
++import { useCallback, useEffect, useState } from 'react';
++import { Button, Notice } from '../ui/ui';
++import { navigate } from '../lib/navigation';
++import {
++  currentTheme,
++  myAgentDesktop,
++  type MyAppSummary,
++  type MyAppsList,
++} from '../lib/myagent-desktop';
++import './my-apps.css';
++
++function errorText(cause: unknown, fallback: string) {
++  return cause instanceof Error && cause.message ? cause.message : fallback;
++}
++
++export function MyApps() {
++  const bridge = myAgentDesktop();
++  const [list, setList] = useState<MyAppsList | undefined>(undefined);
++  const [error, setError] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [opened, setOpened] = useState<{ id: string; name: string } | null>(null);
++  const [openError, setOpenError] = useState('');
++
++  const load = useCallback(async () => {
++    if (!bridge) return;
++    try {
++      const next = await bridge.apps.list();
++      setList(next);
++      setError(next.ok ? '' : next.error);
++    } catch (cause) {
++      setError(errorText(cause, 'My apps could not be read. Try again.'));
++    }
++  }, [bridge]);
++
++  useEffect(() => {
++    if (!bridge) return;
++    let active = true;
++    void load();
++    const stopClosed = bridge.apps.onClosed(() => {
++      if (active) {
++        setOpened(null);
++        void load();
++      }
++    });
++    void bridge.apps
++      .current()
++      .then((current) => {
++        if (active && current) setOpened({ id: current.id, name: current.name });
++      })
++      .catch(() => {});
++    return () => {
++      active = false;
++      stopClosed();
++    };
++  }, [bridge, load]);
++
++  async function open(app: MyAppSummary) {
++    if (!bridge || busy) return;
++    setBusy(app.id);
++    setOpenError('');
++    try {
++      const result = await bridge.apps.open(app.id, currentTheme());
++      if (result) setOpened({ id: result.id, name: result.name });
++    } catch (cause) {
++      setOpenError(errorText(cause, 'The app could not be opened. Try again.'));
++    } finally {
++      setBusy(null);
++    }
++  }
++
++  async function pin(app: MyAppSummary, pinned: boolean) {
++    if (!bridge || busy) return;
++    setBusy(app.id);
++    setError('');
++    try {
++      const next = await bridge.apps.pin(app.id, pinned);
++      setList(next);
++      setError(next.ok ? '' : next.error);
++    } catch (cause) {
++      setError(errorText(cause, 'The app could not be pinned. Try again.'));
++    } finally {
++      setBusy(null);
++    }
++  }
++
++  async function closeApp() {
++    if (!bridge) return;
++    try {
++      await bridge.apps.close();
++      setOpened(null);
++    } catch (cause) {
++      setOpenError(errorText(cause, 'The app could not be closed. Try again.'));
++    }
++  }
++
++  if (!bridge) {
++    return (
++      <section className="content-page secondary-page ma-apps-page">
++        <header className="page-heading secondary-heading">
++          <h1>My apps</h1>
++        </header>
++        <Notice kind="info">Open this page in My Agent to see your My apps.</Notice>
++      </section>
++    );
++  }
++
++  const apps = list && list.ok ? list.apps : [];
++  const pinned = new Set(list && list.ok ? list.pinned : []);
++
++  return (
++    <section className="content-page secondary-page ma-apps-page" aria-busy={list === undefined}>
++      <header className="page-heading secondary-heading">
++        <div className="ma-apps-heading">
++          <h1>My apps</h1>
++          <p>Apps made for you, on your phone and on this PC.</p>
++        </div>
++      </header>
++
++      {error && (
++        <div className="ma-apps-notice">
++          <Notice kind="error">{error}</Notice>
++          <Button variant="outline" type="button" onClick={() => void load()}>
++            Try again
++          </Button>
++        </div>
++      )}
++
++      {opened && (
++        <section className="ma-app-open" role="status" aria-live="polite">
++          <p>
++            <strong>{opened.name}</strong> is open in the window. Press Escape to close it.
++          </p>
++          <Button variant="secondary" type="button" onClick={() => void closeApp()}>
++            Close app
++          </Button>
++        </section>
++      )}
++
++      {openError && (
++        <p className="ma-apps-error" role="alert">
++          {openError}
++        </p>
++      )}
++
++      {list === undefined && !error && <p className="ma-apps-loading">Loading your My apps…</p>}
++
++      {list && list.ok && apps.length === 0 && (
++        <section className="ma-apps-empty" aria-labelledby="ma-apps-empty-title">
++          <h2 id="ma-apps-empty-title">No My apps yet</h2>
++          <p>Ask My Agent to make an app for something you do often, like a list or a plan.</p>
++          <Button type="button" onClick={() => navigate('/')}>
++            Go to chat
++          </Button>
++        </section>
++      )}
++
++      {apps.length > 0 && (
++        <ul className="ma-app-list">
++          {apps.map((app) => {
++            const isPinned = pinned.has(app.id);
++            const working = busy === app.id;
++            return (
++              <li key={app.id} className="ma-app-card">
++                <div className="ma-app-icon" aria-hidden="true">
++                  {app.icon || '📱'}
++                </div>
++                <div className="ma-app-info">
++                  <h2>{app.name}</h2>
++                  {app.description && <p>{app.description}</p>}
++                  <span className="ma-app-meta">
++                    {isPinned ? 'Pinned' : 'Not pinned'}
++                    {typeof app.itemCount === 'number' && app.itemCount > 0
++                      ? ` · ${app.itemCount} ${app.itemCount === 1 ? 'item' : 'items'}`
++                      : ''}
++                  </span>
++                </div>
++                <div className="ma-app-actions">
++                  <Button
++                    variant="ghost"
++                    type="button"
++                    size="sm"
++                    disabled={working}
++                    onClick={() => void pin(app, !isPinned)}
++                  >
++                    {isPinned ? 'Unpin' : 'Pin'}
++                  </Button>
++                  <Button
++                    type="button"
++                    size="sm"
++                    disabled={working}
++                    onClick={() => void open(app)}
++                  >
++                    {working ? 'Opening…' : 'Open'}
++                  </Button>
++                </div>
++              </li>
++            );
++          })}
++        </ul>
++      )}
++    </section>
++  );
++}
++
++export default MyApps;
+diff --git a/src/web/pages/onboarding/steps/welcome.css b/src/web/pages/onboarding/steps/welcome.css
+index 2a58453..f72c204 100644
+--- a/src/web/pages/onboarding/steps/welcome.css
++++ b/src/web/pages/onboarding/steps/welcome.css
+@@ -32,6 +32,8 @@
+ 
+ .ob-welcome-mark {
+   flex: none;
++  border-radius: 12px;
++  overflow: hidden;
+ }
+ 
+ .ob-welcome-copy {
+diff --git a/src/web/pages/phones.css b/src/web/pages/phones.css
+new file mode 100644
+index 0000000..c6a4cc1
+--- /dev/null
++++ b/src/web/pages/phones.css
+@@ -0,0 +1,302 @@
++.ma-phones-embedded {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++}
++.ma-phones-embedded-actions {
++  display: flex;
++  justify-content: flex-end;
++}
++.ma-phones-page {
++  display: flex;
++  flex-direction: column;
++  gap: 20px;
++}
++.ma-phones-heading h1 {
++  margin: 0;
++}
++.ma-phones-heading p {
++  margin: 4px 0 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++}
++.ma-loading {
++  margin: 0;
++  color: var(--color-text-secondary);
++}
++.ma-state {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 16px;
++  padding: 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++.ma-state h2 {
++  margin: 0 0 4px;
++  font-size: 17px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++.ma-state p {
++  margin: 0;
++  max-width: 60ch;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.55;
++}
++.ma-state-warning {
++  border-color: var(--warning);
++  background: var(--warning-soft);
++}
++.ma-state-error {
++  border-color: var(--error);
++  background: var(--error-soft);
++}
++.ma-state-ready {
++  border-color: var(--accent-border);
++  background: var(--success-soft);
++}
++.ma-state .button {
++  min-height: var(--control-height);
++  padding: 8px 16px;
++}
++.ma-empty {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 10px;
++  padding: 48px 20px;
++  border: 1px dashed var(--color-border-secondary);
++  border-radius: 16px;
++  text-align: center;
++}
++.ma-empty h2 {
++  margin: 0;
++  font-size: 19px;
++  font-weight: 600;
++}
++.ma-empty p {
++  margin: 0 0 8px;
++  max-width: 52ch;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.6;
++}
++.ma-empty .button {
++  min-height: var(--control-height);
++  padding: 8px 18px;
++}
++.ma-section-title {
++  margin: 4px 0 10px;
++  font-size: 14px;
++  font-weight: 600;
++  color: var(--color-text-secondary);
++}
++.ma-phones-list ul {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++.ma-phone-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 16px;
++  padding: 14px 16px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-raised);
++}
++.ma-phone-main {
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++  min-width: 0;
++}
++.ma-phone-name {
++  font-size: 15px;
++  font-weight: 600;
++  overflow-wrap: anywhere;
++}
++.ma-phone-meta {
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++.ma-phone-actions,
++.ma-rename {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px;
++}
++.ma-bottom-hint {
++  margin: 0;
++}
++.ma-hint {
++  margin: 8px 0 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++.ma-error {
++  margin: 12px 0 0;
++  color: var(--error);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++.ma-modal-backdrop {
++  position: fixed;
++  inset: 0;
++  z-index: 80;
++  display: grid;
++  place-items: center;
++  padding: 16px;
++  background: color-mix(in srgb, var(--black) 45%, transparent);
++}
++.ma-modal {
++  width: min(460px, 100%);
++  max-height: calc(100vh - 32px);
++  overflow: auto;
++  padding: 24px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-overlay);
++  box-shadow: 0 16px 48px color-mix(in srgb, var(--black) 30%, transparent);
++}
++.ma-modal h2 {
++  margin: 0 0 14px;
++  font-size: 19px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++.ma-modal p {
++  margin: 0 0 12px;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.55;
++}
++.ma-modal .ma-connected {
++  margin: 0 0 14px;
++  color: var(--color-text);
++  font-size: 16px;
++  font-weight: 600;
++}
++.ma-modal label {
++  display: block;
++  margin-bottom: 6px;
++  font-size: 13px;
++  font-weight: 600;
++}
++.ma-modal input {
++  width: 100%;
++  min-height: var(--control-height);
++  padding: 8px 12px;
++  border: 1px solid var(--color-border);
++  border-radius: 8px;
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++}
++.ma-modal input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++.ma-modal-actions {
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: flex-end;
++  gap: 8px;
++  margin-top: 18px;
++}
++.ma-modal-actions .button {
++  min-height: var(--control-height);
++  padding: 8px 16px;
++}
++.ma-steps {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  margin: 0 0 18px;
++  padding: 0;
++  list-style: none;
++}
++.ma-steps li {
++  display: flex;
++  gap: 12px;
++  align-items: flex-start;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 10px;
++}
++.ma-steps li[data-done='true'] {
++  border-color: var(--accent-border);
++  background: var(--success-soft);
++}
++.ma-steps li[data-active='true'] {
++  border-color: var(--accent-border);
++}
++.ma-step-mark {
++  display: grid;
++  place-items: center;
++  flex: none;
++  width: 22px;
++  height: 22px;
++  margin-top: 1px;
++  border-radius: 50%;
++  background: var(--control);
++  color: var(--control-foreground);
++  font-size: 12px;
++  font-weight: 600;
++}
++.ma-steps li[data-done='true'] .ma-step-mark {
++  background: var(--primary);
++  color: var(--primary-foreground);
++}
++.ma-steps strong {
++  display: block;
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++}
++.ma-steps span:not(.ma-step-mark):not(.sr-only) {
++  display: block;
++  margin-top: 2px;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++@media (max-width: 520px) {
++  .ma-state {
++    padding: 16px;
++  }
++  .ma-state .button,
++  .ma-phone-actions .button {
++    width: 100%;
++  }
++  .ma-phone-actions {
++    width: 100%;
++  }
++  .ma-modal {
++    padding: 18px;
++  }
++  .ma-modal-actions .button {
++    flex: 1 1 auto;
++  }
++}
++@media (prefers-reduced-motion: reduce) {
++  .ma-modal,
++  .ma-state,
++  .ma-empty {
++    transition: none;
++    animation: none;
++  }
++}
+diff --git a/src/web/pages/phones.tsx b/src/web/pages/phones.tsx
+new file mode 100644
+index 0000000..2f599a9
+--- /dev/null
++++ b/src/web/pages/phones.tsx
+@@ -0,0 +1,674 @@
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Notice } from '../ui/ui';
++import { myAgentDesktop, type PhoneAccessSnapshot, type PhoneSummary } from '../lib/myagent-desktop';
++import './phones.css';
++
++function formatWhen(value: string | null | undefined, fallback: string) {
++  if (!value) return fallback;
++  const date = new Date(value);
++  if (Number.isNaN(date.getTime())) return fallback;
++  return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
++}
++
++function errorText(cause: unknown, fallback: string) {
++  return cause instanceof Error && cause.message ? cause.message : fallback;
++}
++
++function stateView(snapshot: PhoneAccessSnapshot) {
++  const port = snapshot.portProblem;
++  if (port) {
++    return {
++      tone: 'error' as const,
++      title: 'Phone access is not ready',
++      body: port.message,
++      action: { label: 'Try again', run: 'retry' as const },
++    };
++  }
++  const tailscale = snapshot.tailscale;
++  if (!snapshot.tailscaleChecked) {
++    return {
++      tone: 'info' as const,
++      title: 'Checking this PC',
++      body: 'My Agent checks Tailscale on this PC. This takes a moment.',
++      action: { label: 'Check again', run: 'check' as const },
++    };
++  }
++  if (!tailscale) {
++    return {
++      tone: 'error' as const,
++      title: 'Tailscale is not available',
++      body: 'My Agent could not check Tailscale on this PC.',
++      action: { label: 'Try again', run: 'check' as const },
++    };
++  }
++  switch (tailscale.state) {
++    case 'missing':
++      return {
++        tone: 'info' as const,
++        title: 'Tailscale is not installed',
++        body: 'Tailscale connects your phone to this PC. Install it, then come back.',
++        action: { label: 'Install', run: 'install' as const },
++      };
++    case 'signed_out':
++      return {
++        tone: 'info' as const,
++        title: 'Tailscale is not signed in',
++        body: 'Sign in to Tailscale on this PC to add a phone.',
++        action: { label: 'Sign in', run: 'signin' as const },
++      };
++    case 'no_name':
++      return {
++        tone: 'info' as const,
++        title: 'This PC has no name yet',
++        body: 'Turn on MagicDNS in Tailscale for this PC, then check again.',
++        action: { label: 'Check again', run: 'check' as const },
++      };
++    case 'https_not_allowed':
++      return {
++        tone: 'info' as const,
++        title: 'Tailscale needs HTTPS',
++        body: 'Allow HTTPS for this PC in Tailscale, then check again.',
++        action: tailscale.canOpenLink
++          ? { label: 'Allow HTTPS', run: 'open-link' as const }
++          : { label: 'Check again', run: 'check' as const },
++      };
++    case 'address_in_use':
++      return {
++        tone: 'error' as const,
++        title: 'This address is used by something else',
++        body:
++          tailscale.message ||
++          'Another program uses this PC’s Tailscale address. Turn it off there, then check again.',
++        action: { label: 'Check again', run: 'check' as const },
++      };
++    case 'blocked_funnel':
++    case 'funnel':
++      return {
++        tone: 'warning' as const,
++        title: 'Tailscale Funnel is on',
++        body:
++          tailscale.danger?.message ||
++          'Anyone on the internet can reach this address. Phone access stays off until you turn Funnel off in Tailscale.',
++        action: { label: 'Check again', run: 'check' as const },
++      };
++    case 'ready':
++      if (tailscale.rootShared) {
++        return {
++          tone: 'ready' as const,
++          title: 'Ready for your phone',
++          body: tailscale.address ? `Your phone reaches this PC at ${tailscale.address}.` : 'Phone access is on for this PC.',
++          action: null,
++        };
++      }
++      return {
++        tone: 'info' as const,
++        title: 'Phone access is off',
++        body: 'Turn it on to add a phone and let it reach this PC.',
++        action: { label: 'Turn on', run: 'check' as const },
++      };
++    default:
++      return {
++        tone: 'error' as const,
++        title: 'Tailscale did not answer',
++        body: tailscale.message || 'Try again in a moment.',
++        action: { label: 'Try again', run: 'check' as const },
++      };
++  }
++}
++
++function RemoveDialog({
++  phone,
++  busy,
++  onCancel,
++  onConfirm,
++}: {
++  phone: PhoneSummary;
++  busy: boolean;
++  onCancel(): void;
++  onConfirm(): void;
++}) {
++  const removeRef = useRef<HTMLButtonElement>(null);
++  useEffect(() => {
++    removeRef.current?.focus();
++  }, []);
++  return (
++    <div className="ma-modal-backdrop">
++      <div
++        className="ma-modal"
++        role="alertdialog"
++        aria-modal="true"
++        aria-labelledby="ma-remove-title"
++        aria-describedby="ma-remove-body"
++        onKeyDown={(event) => {
++          if (event.key === 'Escape') {
++            event.preventDefault();
++            onCancel();
++          }
++        }}
++      >
++        <h2 id="ma-remove-title">Remove {phone.name}?</h2>
++        <p id="ma-remove-body">
++          The phone cannot connect until you add it again. Its chats and files stay on this PC.
++        </p>
++        <div className="ma-modal-actions">
++          <Button variant="secondary" type="button" onClick={onCancel} disabled={busy}>
++            Cancel
++          </Button>
++          <Button ref={removeRef} type="button" onClick={onConfirm} disabled={busy}>
++            Remove
++          </Button>
++        </div>
++      </div>
++    </div>
++  );
++}
++
++function AddPhoneDialog({
++  snapshot,
++  onClose,
++  refresh,
++}: {
++  snapshot: PhoneAccessSnapshot;
++  onClose(): void;
++  refresh(): Promise<void>;
++}) {
++  const bridge = myAgentDesktop();
++  const [name, setName] = useState('');
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++  const [renameValue, setRenameValue] = useState('');
++  const nameRef = useRef<HTMLInputElement>(null);
++  const renameRef = useRef<HTMLInputElement>(null);
++  const ready = snapshot.tailscale?.state === 'ready' && snapshot.tailscale.rootShared === true;
++  const pending = snapshot.pending;
++  const connected = snapshot.connected;
++
++  useEffect(() => {
++    if (connected) {
++      setRenameValue(connected.name);
++      window.setTimeout(() => renameRef.current?.focus(), 0);
++    }
++  }, [connected?.id]);
++  useEffect(() => {
++    if (!pending && !connected) nameRef.current?.focus();
++  }, [pending, connected]);
++
++  async function run(action: () => Promise<unknown>, fallback: string) {
++    if (busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      await action();
++      await refresh();
++    } catch (cause) {
++      setError(errorText(cause, fallback));
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  async function getCode(event: React.FormEvent) {
++    event.preventDefault();
++    if (!bridge || busy || !name.trim()) return;
++    await run(() => bridge.phones.add(name.trim()), 'The code could not be made. Try again.');
++  }
++
++  async function cancelCode() {
++    if (!bridge || busy) return;
++    await run(() => bridge.phones.cancel(), 'The code could not be cancelled. Try again.');
++  }
++
++  async function renameConnected(event: React.FormEvent) {
++    event.preventDefault();
++    if (!bridge || busy || !connected || !renameValue.trim()) return;
++    await run(
++      () => bridge.phones.rename(connected.id, renameValue.trim()),
++      'The name could not be changed. Try again.',
++    );
++  }
++
++  return (
++    <div className="ma-modal-backdrop">
++      <div
++        className="ma-modal ma-add-modal"
++        role="dialog"
++        aria-modal="true"
++        aria-labelledby="ma-add-title"
++        onKeyDown={(event) => {
++          if (event.key === 'Escape') {
++            event.preventDefault();
++            onClose();
++          }
++        }}
++      >
++        <h2 id="ma-add-title">Add phone</h2>
++        <ol className="ma-steps">
++          <li data-done={ready}>
++            <span className="ma-step-mark" aria-hidden="true">
++              {ready ? '✓' : '1'}
++            </span>
++            <div>
++              <strong>Tailscale on this PC</strong>
++              <span>{ready ? 'Done.' : 'Needs your attention on this page.'}</span>
++            </div>
++            {ready && <span className="sr-only">Done</span>}
++          </li>
++          <li data-done={Boolean(pending || connected)}>
++            <span className="ma-step-mark" aria-hidden="true">
++              {pending || connected ? '✓' : '2'}
++            </span>
++            <div>
++              <strong>My Agent on your phone</strong>
++              <span>
++                {pending || connected ? 'Done.' : 'Open My Agent on your phone and sign in to Tailscale there.'}
++              </span>
++            </div>
++            {(pending || connected) && <span className="sr-only">Done</span>}
++          </li>
++          <li data-done={Boolean(connected)} data-active={Boolean(pending && !connected)}>
++            <span className="ma-step-mark" aria-hidden="true">
++              {connected ? '✓' : '3'}
++            </span>
++            <div>
++              <strong>Connection code</strong>
++              <span>
++                {connected
++                  ? 'The phone scanned the code.'
++                  : pending
++                    ? 'Press Show code in the code window, then scan it with the phone.'
++                    : 'Make a code for your phone.'}
++              </span>
++            </div>
++            {connected && <span className="sr-only">Done</span>}
++          </li>
++        </ol>
++
++        {connected ? (
++          <div className="ma-add-result">
++            <p className="ma-connected" role="status">
++              Connected: {connected.name}
++            </p>
++            <form onSubmit={renameConnected}>
++              <label htmlFor="ma-connected-name">Phone name</label>
++              <input
++                id="ma-connected-name"
++                ref={renameRef}
++                value={renameValue}
++                maxLength={60}
++                onChange={(event) => setRenameValue(event.target.value)}
++                disabled={busy}
++              />
++              <div className="ma-modal-actions">
++                <Button variant="secondary" type="button" onClick={onClose}>
++                  Done
++                </Button>
++                <Button
++                  type="submit"
++                  disabled={busy || !renameValue.trim() || renameValue.trim() === connected.name}
++                >
++                  Rename
++                </Button>
++              </div>
++            </form>
++          </div>
++        ) : pending ? (
++          <div className="ma-add-result">
++            <p role="status">
++              Waiting for {pending.name} to scan the code. The code works until{' '}
++              {formatWhen(pending.expiresAt, 'it ends')}, and only once.
++            </p>
++            <p className="ma-hint">
++              The code window stays covered until you press Show code. It hides again when the window
++              loses the focus or after one minute.
++            </p>
++            <div className="ma-modal-actions">
++              <Button variant="secondary" type="button" onClick={onClose}>
++                Close
++              </Button>
++              <Button type="button" onClick={() => void cancelCode()} disabled={busy}>
++                Cancel code
++              </Button>
++            </div>
++          </div>
++        ) : (
++          <form onSubmit={getCode}>
++            <label htmlFor="ma-phone-name">Phone name</label>
++            <input
++              id="ma-phone-name"
++              ref={nameRef}
++              value={name}
++              maxLength={60}
++              required
++              placeholder="For example: Sam’s phone"
++              onChange={(event) => setName(event.target.value)}
++              disabled={busy || !ready}
++            />
++            {!ready && <p className="ma-hint">Finish the step above before you make a code.</p>}
++            <div className="ma-modal-actions">
++              <Button variant="secondary" type="button" onClick={onClose}>
++                Cancel
++              </Button>
++              <Button type="submit" disabled={busy || !ready || !name.trim()}>
++                {busy ? 'Making code…' : 'Get code'}
++              </Button>
++            </div>
++          </form>
++        )}
++        {error && (
++          <p className="ma-error" role="alert">
++            {error}
++          </p>
++        )}
++      </div>
++    </div>
++  );
++}
++
++export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
++  const bridge = myAgentDesktop();
++  const pageClass = embedded
++    ? 'ma-phones-page ma-phones-embedded'
++    : 'content-page secondary-page ma-phones-page';
++  const [snapshot, setSnapshot] = useState<PhoneAccessSnapshot | null | undefined>(undefined);
++  const [error, setError] = useState('');
++  const [busy, setBusy] = useState(false);
++  const [addOpen, setAddOpen] = useState(false);
++  const [removing, setRemoving] = useState<PhoneSummary | null>(null);
++  const [renamingId, setRenamingId] = useState<string | null>(null);
++  const [renameValue, setRenameValue] = useState('');
++
++  const refresh = useCallback(async () => {
++    if (!bridge) return;
++    try {
++      const next = await bridge.phones.state();
++      setSnapshot(next);
++      setError('');
++    } catch (cause) {
++      setError(errorText(cause, 'Phone access could not be read. Try again.'));
++    }
++  }, [bridge]);
++
++  useEffect(() => {
++    if (!bridge) return;
++    let active = true;
++    void refresh();
++    const stop = bridge.phones.onChanged((next) => {
++      if (active) setSnapshot(next);
++    });
++    const onFocus = () => void refresh();
++    window.addEventListener('focus', onFocus);
++    return () => {
++      active = false;
++      stop();
++      window.removeEventListener('focus', onFocus);
++    };
++  }, [bridge, refresh]);
++
++  useEffect(() => {
++    if (!addOpen) return;
++    const previous = document.activeElement as HTMLElement | null;
++    return () => previous?.focus?.({ preventScroll: true });
++  }, [addOpen]);
++
++  async function command(run: 'retry' | 'check' | 'install' | 'signin' | 'open-link') {
++    if (!bridge || busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      const handlers = {
++        retry: () => bridge.phones.retry(),
++        check: () => bridge.phones.check(),
++        install: () => bridge.phones.install(),
++        signin: () => bridge.phones.signIn(),
++        'open-link': () => bridge.phones.openLink(),
++      } as const;
++      const next = await handlers[run]();
++      if (next) setSnapshot(next);
++    } catch (cause) {
++      setError(errorText(cause, 'That did not work. Try again.'));
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  async function rename(id: string) {
++    if (!bridge || busy || !renameValue.trim()) return;
++    setBusy(true);
++    setError('');
++    try {
++      const next = await bridge.phones.rename(id, renameValue.trim());
++      setSnapshot(next);
++      setRenamingId(null);
++    } catch (cause) {
++      setError(errorText(cause, 'The name could not be changed. Try again.'));
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  async function remove(id: string) {
++    if (!bridge || busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      const next = await bridge.phones.remove(id);
++      setSnapshot(next);
++      setRemoving(null);
++    } catch (cause) {
++      setError(errorText(cause, 'The phone could not be removed. Try again.'));
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  if (!bridge) {
++    return (
++      <section className={pageClass}>
++        {!embedded && (
++          <header className="page-heading secondary-heading">
++            <h1>Phones</h1>
++          </header>
++        )}
++        <Notice kind="info">Open this page in My Agent to add a phone.</Notice>
++      </section>
++    );
++  }
++
++  const loaded = snapshot !== undefined;
++  const view = snapshot ? stateView(snapshot) : null;
++  const ready = Boolean(snapshot && view?.tone === 'ready');
++  const phones = snapshot?.phones ?? [];
++  const notices = snapshot?.notices ?? [];
++
++  return (
++    <section className={pageClass} aria-busy={!loaded}>
++      {!embedded && (
++        <header className="page-heading secondary-heading">
++          <div className="ma-phones-heading">
++            <h1>Phones</h1>
++            <p>Use My Agent from your phone. Your chats stay on this PC.</p>
++          </div>
++          {ready && (
++            <div className="secondary-heading-actions">
++              <Button type="button" onClick={() => setAddOpen(true)}>
++                Add phone
++              </Button>
++            </div>
++          )}
++        </header>
++      )}
++      {embedded && ready && (
++        <div className="ma-phones-embedded-actions">
++          <Button type="button" onClick={() => setAddOpen(true)}>
++            Add phone
++          </Button>
++        </div>
++      )}
++
++      {!loaded && !error && <p className="ma-loading">Checking phone access…</p>}
++
++      {error && (
++        <Notice kind="error">
++          {error}
++        </Notice>
++      )}
++
++      {snapshot?.damaged && (
++        <Notice kind="info">
++          The saved phone list could not be read and was kept aside. No phone can connect until you add
++          it again.
++        </Notice>
++      )}
++
++      {snapshot && view && (
++        <section className={`ma-state ma-state-${view.tone}`} aria-labelledby="ma-state-title">
++          <div>
++            <h2 id="ma-state-title">{view.title}</h2>
++            <p>{view.body}</p>
++          </div>
++          {view.action && (
++            <Button
++              type="button"
++              disabled={busy}
++              onClick={() => void command(view.action!.run)}
++            >
++              {busy ? 'Working…' : view.action.label}
++            </Button>
++          )}
++        </section>
++      )}
++
++      {notices.length > 0 && (
++        <Notice kind="info">
++          {notices.length === 1
++            ? `Someone tried a wrong code ${notices[0].count} times. That sender is paused for a while.`
++            : `Wrong codes were tried ${notices.length} times. Those senders are paused for a while.`}
++        </Notice>
++      )}
++
++      {snapshot && ready && phones.length === 0 && (
++        <section className="ma-empty" aria-labelledby="ma-empty-title">
++          <h2 id="ma-empty-title">Add your phone</h2>
++          <p>
++            Chat with My Agent and use your My apps from your phone. Your phone reaches this PC through
++            Tailscale, and nobody else can connect without its own key.
++          </p>
++          <Button type="button" onClick={() => setAddOpen(true)}>
++            Add phone
++          </Button>
++        </section>
++      )}
++
++      {phones.length > 0 && (
++        <section className="ma-phones-list" aria-labelledby="ma-list-title">
++          <h2 id="ma-list-title" className="ma-section-title">
++            Your phones
++          </h2>
++          <ul>
++            {phones.map((phone) => {
++              const editing = renamingId === phone.id;
++              return (
++                <li key={phone.id} className="ma-phone-row">
++                  <div className="ma-phone-main">
++                    {editing ? (
++                      <form
++                        className="ma-rename"
++                        onSubmit={(event) => {
++                          event.preventDefault();
++                          void rename(phone.id);
++                        }}
++                      >
++                        <label className="sr-only" htmlFor={`ma-rename-${phone.id}`}>
++                          Phone name
++                        </label>
++                        <input
++                          id={`ma-rename-${phone.id}`}
++                          value={renameValue}
++                          maxLength={60}
++                          autoFocus
++                          onChange={(event) => setRenameValue(event.target.value)}
++                          disabled={busy}
++                        />
++                        <Button
++                          type="submit"
++                          size="sm"
++                          disabled={busy || !renameValue.trim()}
++                        >
++                          Save
++                        </Button>
++                        <Button
++                          type="button"
++                          variant="ghost"
++                          size="sm"
++                          onClick={() => setRenamingId(null)}
++                        >
++                          Cancel
++                        </Button>
++                      </form>
++                    ) : (
++                      <>
++                        <strong className="ma-phone-name">{phone.name}</strong>
++                        <span className="ma-phone-meta">
++                          Added {formatWhen(phone.addedAt, 'recently')} · Last seen{' '}
++                          {formatWhen(phone.lastSeen, 'not yet')}
++                        </span>
++                      </>
++                    )}
++                  </div>
++                  {!editing && (
++                    <div className="ma-phone-actions">
++                      <Button
++                        type="button"
++                        variant="ghost"
++                        size="sm"
++                        onClick={() => {
++                          setRenamingId(phone.id);
++                          setRenameValue(phone.name);
++                        }}
++                      >
++                        Rename
++                      </Button>
++                      <Button
++                        type="button"
++                        variant="ghost"
++                        size="sm"
++                        onClick={() => setRemoving(phone)}
++                      >
++                        Remove
++                      </Button>
++                    </div>
++                  )}
++                </li>
++              );
++            })}
++          </ul>
++        </section>
++      )}
++
++      {snapshot && !ready && phones.length === 0 && view && (
++        <p className="ma-hint ma-bottom-hint">
++          Phone access starts when Tailscale is ready on this PC.
++        </p>
++      )}
++
++      {addOpen && snapshot && (
++        <AddPhoneDialog
++          snapshot={snapshot}
++          onClose={() => setAddOpen(false)}
++          refresh={refresh}
++        />
++      )}
++
++      {removing && (
++        <RemoveDialog
++          phone={removing}
++          busy={busy}
++          onCancel={() => setRemoving(null)}
++          onConfirm={() => void remove(removing.id)}
++        />
++      )}
++    </section>
++  );
++}
++
++export default Phones;
+diff --git a/src/web/ui/common-icons.ts b/src/web/ui/common-icons.ts
+index b76978c..d7df3f0 100644
+--- a/src/web/ui/common-icons.ts
++++ b/src/web/ui/common-icons.ts
+@@ -10,6 +10,7 @@ import {
+   Presentation as LucidePresentation,
+   Repeat as LucideRepeat,
+   Route as LucideRoute,
++  Smartphone as LucideSmartphone,
+ } from 'lucide-react';
+ import * as drawings from './icon-drawings';
+ import { n8nIcon, lucideIcon } from './core-icons';
+@@ -78,3 +79,4 @@ export const Pause = lucideIcon(LucidePause);
+ export const Presentation = lucideIcon(LucidePresentation);
+ export const Repeat = lucideIcon(LucideRepeat);
+ export const Route = lucideIcon(LucideRoute);
++export const Smartphone = lucideIcon(LucideSmartphone);
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index decf405..0974aa7 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -34,6 +34,8 @@ const Chat = lazy(() => import('./pages/chat').then((m) => ({ default: m.Chat })
+ const BotChat = lazy(() => import('./pages/bot-chat').then((m) => ({ default: m.BotChat })));
+ const Apps = lazy(() => import('./pages/apps').then((m) => ({ default: m.Apps })));
+ const Channels = lazy(() => import('./pages/channels').then((m) => ({ default: m.Channels })));
++const Phones = lazy(() => import('./pages/phones').then((m) => ({ default: m.Phones })));
++const MyApps = lazy(() => import('./pages/my-apps').then((m) => ({ default: m.MyApps })));
+ const Artifacts = lazy(() => import('./pages/artifacts').then((m) => ({ default: m.Artifacts })));
+ const Scheduled = lazy(() => import('./pages/tasks').then((m) => ({ default: m.Scheduled })));
+ const PreparedWork = lazy(() =>
+@@ -399,6 +401,8 @@ export default function WorkspaceView({
+                   {path === '/apps' && (
+                     <Apps key={ownerId} configuration={state?.configuration} onAsk={askInChat} />
+                   )}
++                  {path === '/phones' && <Phones />}
++                  {path === '/my-apps' && <MyApps />}
+                   {path === '/channels' && <Channels />}
+                   {path === '/artifacts' && <Artifacts bots={bots} onAttach={attachInChat} />}
+                   {path === '/tasks' && (

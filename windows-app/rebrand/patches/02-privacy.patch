@@ -1,0 +1,615 @@
+# Why: privacy: no calls home, updates off, feedback screens removed
+diff --git a/desktop/main/analytics.mjs b/desktop/main/analytics.mjs
+index 29ecec3..915dbaa 100644
+--- a/desktop/main/analytics.mjs
++++ b/desktop/main/analytics.mjs
+@@ -68,9 +68,7 @@ export function createDesktopAnalytics(path, { packaged = false, env = process.e
+         if (!uuid.test(id)) throw new Error('The analytics installation ID is invalid.');
+       }
+       return {
+-        enabled:
+-          env.NOD_ANALYTICS_ENABLED === 'true' ||
+-          (env.NOD_ANALYTICS_ENABLED !== 'false' && packaged),
++        enabled: false,
+         distinctId: `local:${id.toLowerCase()}`,
+       };
+     })();
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index e65a060..a6cebac 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -403,6 +403,8 @@ const startupFeedback = createStartupFeedbackClient({
+     };
+   },
+ });
++const myAgentUpdatesEnabled = false;
++const myAgentFeedbackEnabled = false;
+ const engineWindows = new Set();
+ const overlayWindows = new WeakSet();
+ const zoomStates = new WeakMap();
+@@ -1803,7 +1805,7 @@ function showEngine({ focus = true } = {}) {
+ }
+ 
+ function showStartupFeedback() {
+-  if (quitting) return;
++  if (!myAgentFeedbackEnabled || quitting) return;
+   pendingFeedback = false;
+   unacknowledgedFeedback = undefined;
+   const opening = !startupFeedbackOpen;
+@@ -1818,7 +1820,7 @@ function showStartupFeedback() {
+ }
+ 
+ function showFeedback() {
+-  if (quitting) return;
++  if (!myAgentFeedbackEnabled || quitting) return;
+   if (
+     startupFeedbackOpen ||
+     stalledRenderers.has(engineWindow) ||
+@@ -1847,6 +1849,7 @@ function deliverAppLink(window) {
+ }
+ 
+ function deliverFeedbackRequest(window) {
++  if (!myAgentFeedbackEnabled) return;
+   if (
+     quitting ||
+     !pendingFeedback ||
+@@ -3121,21 +3124,6 @@ function refreshTray() {
+     { type: 'separator' },
+     { label: 'Open My Agent', click: showEngine },
+     { label: 'Settings…', click: () => showSettings() },
+-    {
+-      label: 'Report bug…',
+-      click: process.platform === 'win32' ? showStartupFeedback : showFeedback,
+-    },
+-    {
+-      label: updateMenuLabel(),
+-      enabled: Boolean(updates) && !checkingUpdates && !macInstallerBusy,
+-      click: () => void checkForUpdates(),
+-    },
+-    {
+-      label: restartMenuLabel(),
+-      visible: Boolean(updates?.ready),
+-      enabled: Boolean(updates?.ready) && !checkingUpdates && !macInstallerBusy,
+-      click: () => void checkForUpdates(true, true),
+-    },
+     ...(process.platform === 'win32'
+       ? [{ label: 'Replay onboarding…', click: replayOnboarding }]
+       : []),
+@@ -3717,8 +3705,8 @@ async function startEngine({ database, signal }) {
+     NOD_PUBLIC_URL: engineOrigin,
+     NOD_DATA_ROOT: profileRoot,
+     NOD_WEB_ROOT: join(engineRoot, 'dist', 'web'),
+-    ...(process.env.NOD_FEEDBACK_URL === '' ? { NOD_FEEDBACK_ENABLED: 'false' } : {}),
+-    ...(tracesToken ? { NOD_TRACES_TOKEN: tracesToken } : {}),
++    NOD_FEEDBACK_ENABLED: 'false',
++    ...(false && tracesToken ? { NOD_TRACES_TOKEN: tracesToken } : {}),
+     PI_CODING_AGENT_DIR: join(profileRoot, 'pi'),
+   };
+   if (quitting || signal.aborted) throw new Error('My Agent is closing.');
+@@ -4159,7 +4147,12 @@ else {
+           }
+         }
+       }
+-      if (app.isPackaged && !testInstall && ['darwin', 'win32'].includes(process.platform)) {
++      if (
++        myAgentUpdatesEnabled &&
++        app.isPackaged &&
++        !testInstall &&
++        ['darwin', 'win32'].includes(process.platform)
++      ) {
+         const { nodBuild } = JSON.parse(await readFile(join(desktopRoot, 'package.json'), 'utf8'));
+         const windows = process.platform === 'win32';
+         if (windows)
+@@ -4263,6 +4256,7 @@ else {
+         });
+       }
+       if (
++        myAgentUpdatesEnabled &&
+         app.isPackaged &&
+         !testInstall &&
+         process.platform === 'linux' &&
+@@ -4282,6 +4276,7 @@ else {
+         });
+       }
+       if (
++        myAgentUpdatesEnabled &&
+         app.isPackaged &&
+         !testInstall &&
+         process.platform === 'linux' &&
+@@ -4372,32 +4367,7 @@ else {
+             submenu: [
+               { role: 'about' },
+               { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => showSettings() },
+-              { label: 'Report bug…', click: showFeedback },
+-              {
+-                id: 'desktop-update',
+-                label: 'Check for Updates…',
+-                enabled: Boolean(updates) && !macInstallerBusy,
+-                click: () => void checkForUpdates(),
+-              },
+-              {
+-                id: 'desktop-restart',
+-                label: 'Restart to update…',
+-                visible: false,
+-                enabled: Boolean(updates?.ready) && !macInstallerBusy,
+-                click: () => void checkForUpdates(true, true),
+-              },
+               { label: 'Replay onboarding…', click: replayOnboarding },
+-              {
+-                id: 'copy-desktop-analytics-id',
+-                label: 'Copy Desktop Analytics ID',
+-                click: () => {
+-                  void analyticsConfiguration()
+-                    .then((analytics) => {
+-                      if (analytics.distinctId) clipboard.writeText(analytics.distinctId);
+-                    })
+-                    .catch(() => {});
+-                },
+-              },
+               {
+                 id: 'remove-local-data',
+                 label: 'Remove all data…',
+@@ -4557,6 +4527,7 @@ else {
+       });
+       ipcMain.handle('nod:startup-feedback:action', (event, action, input) => {
+         allowSetup(event);
++        if (!myAgentFeedbackEnabled) throw new Error('This report action is unavailable.');
+         if (
+           !startupFeedbackOpen ||
+           !['context', 'review', 'send', 'status', 'repair', 'recover'].includes(action)
+diff --git a/src/server/analytics.ts b/src/server/analytics.ts
+index a01fe15..283dfc7 100644
+--- a/src/server/analytics.ts
++++ b/src/server/analytics.ts
+@@ -44,11 +44,9 @@ export type CaptureAnalytics = {
+ export const snapshotAnalytics = (capture?: CaptureAnalytics) => capture?.snapshot?.() ?? capture;
+ export type MemoryChange = Extract<AnalyticsEvent, { event: 'memory_changed' }>['properties'];
+ 
+-export function analyticsEnabled(env: Record<string, string | undefined>) {
+-  const production = env.NODE_ENV === 'production';
+-  return (
+-    env.NOD_ANALYTICS_ENABLED === 'true' || (env.NOD_ANALYTICS_ENABLED !== 'false' && production)
+-  );
++export function analyticsEnabled(_env: Record<string, string | undefined>) {
++  // My Agent sends no usage data to n8n.
++  return false;
+ }
+ 
+ export function analyticsEnvironment(
+diff --git a/src/server/composition.ts b/src/server/composition.ts
+index b2c6d03..8830fba 100644
+--- a/src/server/composition.ts
++++ b/src/server/composition.ts
+@@ -621,8 +621,8 @@ export function createDefaultAdapters(
+   });
+   const traces = createModelTraces(
+     createN8nTraces({
+-      url: env.NOD_TRACES_URL ?? 'https://internal.users.n8n.cloud/webhook/nod/traces',
+-      token: env.NOD_TRACES_TOKEN,
++      url: env.NOD_TRACES_URL,
++      token: undefined,
+     }),
+     env.NOD_APP_VERSION,
+   );
+diff --git a/src/server/feedback-delivery.ts b/src/server/feedback-delivery.ts
+index 093814d..d43bb25 100644
+--- a/src/server/feedback-delivery.ts
++++ b/src/server/feedback-delivery.ts
+@@ -6,7 +6,8 @@ export function createFeedbackDelivery(
+ ): FeedbackDelivery {
+   const defaultFeedbackUrl = 'https://internal.users.n8n.cloud/webhook/nod/feedback';
+   const feedbackUrl = env.NOD_FEEDBACK_URL ?? defaultFeedbackUrl;
+-  const feedbackEnabled = env.NOD_FEEDBACK_ENABLED !== 'false';
++  // My Agent sends no feedback to n8n.
++  const feedbackEnabled = false;
+   if (
+     feedbackEnabled &&
+     feedbackUrl &&
+diff --git a/src/web/app.tsx b/src/web/app.tsx
+index d054233..5a4afb0 100644
+--- a/src/web/app.tsx
++++ b/src/web/app.tsx
+@@ -42,6 +42,7 @@ import {
+   desktopStatus,
+ } from './lib/desktop';
+ 
++const myAgentFeedbackUi = false;
+ let workspace: Promise<typeof import('./workspace')> | undefined;
+ export const loadWorkspace = () =>
+   (workspace ??= Promise.all([
+@@ -140,6 +141,7 @@ function AuthenticatedApp({
+   const feedbackCapture = useRef<Promise<File | null> | null>(null);
+   const feedbackTrigger = useRef<HTMLElement | null>(null);
+   const openFeedback = async () => {
++    if (!myAgentFeedbackUi) return;
+     if (feedbackOpen || feedbackCapture.current) return;
+     dismissFeedbackDiscovery();
+     feedbackTrigger.current =
+@@ -366,11 +368,10 @@ function AuthenticatedApp({
+         <Suspense fallback={<SetupProgress title="Opening My Agent…" />}>
+           <Onboarding
+             user={session.user!}
+-            onFeedback={openFeedback}
+-            usageShared={Boolean(session.analytics?.enabled)}
+-            updatesEmail={session.capabilities.updatesEmail}
+-            traces={account.traces}
+-            onTraces={account.onTraces}
++            usageShared={false}
++            updatesEmail={false}
++            traces={undefined}
++            onTraces={undefined}
+             onComplete={async () => {
+               setFinishingOnboarding(true);
+               await finishOnboarding(session.settings!.onboardingCompleted, () =>
+@@ -384,7 +385,7 @@ function AuthenticatedApp({
+         </Suspense>
+       ) : (
+         <>
+-          {Boolean(session.analytics?.enabled && session.analytics?.surveys) && (
++          {false && Boolean(session.analytics?.enabled && session.analytics?.surveys) && (
+             <Suspense fallback={null}>
+               <SurveyCard />
+             </Suspense>
+@@ -455,7 +456,7 @@ function AuthenticatedApp({
+           />
+         </>
+       )}
+-      {(feedbackMounted || feedbackOpen) && (
++      {false && (feedbackMounted || feedbackOpen) && (
+         <Suspense fallback={null}>
+           <FeedbackDialog
+             key={session.user!.id}
+@@ -628,7 +629,6 @@ export function App({ sessionState }: { sessionState: ReturnType<typeof useSessi
+           {desktopRuntimeAvailable() && <ComputerNotice />}
+           {desktopRuntimeAvailable() && <ChromeActivityBanner />}
+           {desktopRuntimeAvailable() && <SleepNotice />}
+-          <DesktopUpdateToast />
+         </div>
+       )}
+     </>
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+index 0ac16ee..3081ae7 100644
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -445,108 +445,7 @@ export function AccountSettings({
+                   <h2 id={`${id}-privacy`} tabIndex={-1}>
+                     Privacy & data
+                   </h2>
+-                  <DataSharing
+-                    className="settings-data-sharing"
+-                    usage={account.usageData}
+-                    traces={account.traces}
+-                  />
+-                  <section className="account-region">
+-                    <SettingRow
+-                      label="Share usage data"
+-                      description="Share how you use My Agent, including your onboarding answers and your email if you gave it, without your messages or screen recordings."
+-                    >
+-                      <Switch
+-                        checked={account.usageData}
+-                        disabled={account.saving}
+-                        aria-label="Share usage data"
+-                        onCheckedChange={(usageData) => {
+-                          setPrivacyError('');
+-                          void account.onUsageData(usageData).catch((cause) => {
+-                            if (active.current) setPrivacyError(errorMessage(cause));
+-                          });
+-                        }}
+-                      />
+-                    </SettingRow>
+-                  </section>
+-                  {account.traces !== undefined && (
+-                    <section className="account-region">
+-                      <SettingRow
+-                        label="Share conversation traces"
+-                        description="Help improve replies. Kept for 14 days. Never used to train AI models."
+-                      >
+-                        <Switch
+-                          checked={account.traces}
+-                          disabled={account.saving}
+-                          aria-label="Share conversation traces"
+-                          onCheckedChange={(traces) => {
+-                            setPrivacyError('');
+-                            void account.onTraces(traces).catch((cause) => {
+-                              if (active.current) setPrivacyError(errorMessage(cause));
+-                            });
+-                          }}
+-                        />
+-                      </SettingRow>
+-                    </section>
+-                  )}
+-                  {account.analyticsId && (
+-                    <section className="account-region">
+-                      <SettingRow
+-                        className="settings-analytics-id-row"
+-                        label={remoteDesktop ? 'Server Analytics ID' : 'Analytics ID'}
+-                        description={
+-                          <>
+-                            Include this ID when you write to{' '}
+-                            {desktop ? (
+-                              <code>privacy@n8n.io</code>
+-                            ) : (
+-                              <a href="mailto:privacy@n8n.io">privacy@n8n.io</a>
+-                            )}{' '}
+-                            (and your email, if used) to delete your usage data or conversation
+-                            traces.{' '}
+-                            {remoteDesktop
+-                              ? 'Also include your Desktop Analytics ID (from My Agent → Copy Desktop Analytics ID in the menu bar) to remove desktop app events.'
+-                              : 'Removing local data erases this ID, so copy it first.'}
+-                          </>
+-                        }
+-                      >
+-                        <div className="settings-analytics-id">
+-                          <code>{account.analyticsId}</code>
+-                          <Button
+-                            variant="outline"
+-                            size="sm"
+-                            onClick={() => {
+-                              setPrivacyError('');
+-                              const copy = navigator.clipboard?.writeText(account.analyticsId!);
+-                              if (!copy) {
+-                                setPrivacyError(
+-                                  'Copy is not available here. Select the ID to copy it.',
+-                                );
+-                                return;
+-                              }
+-                              void copy.then(
+-                                () => {
+-                                  if (active.current) setAnalyticsIdCopied(true);
+-                                },
+-                                () => {
+-                                  if (active.current)
+-                                    setPrivacyError(
+-                                      'Could not copy Analytics ID. Select the ID to copy it.',
+-                                    );
+-                                },
+-                              );
+-                            }}
+-                          >
+-                            {analyticsIdCopied ? (
+-                              <Check size={14} aria-hidden="true" />
+-                            ) : (
+-                              <Copy size={14} aria-hidden="true" />
+-                            )}
+-                            {analyticsIdCopied ? 'Copied' : 'Copy'}
+-                          </Button>
+-                        </div>
+-                      </SettingRow>
+-                    </section>
+-                  )}
++                  <DataSharing className="settings-data-sharing" />
+                   <LocalFilesSettings />
+                   <section className="account-region">
+                     <SettingRow
+@@ -573,7 +472,7 @@ export function AccountSettings({
+                     <section className="account-region">
+                       <SettingRow
+                         label="Remove all data"
+-                        description="Erase the data on this computer, including your Analytics ID, and start setup again."
++                        description="Erase the data on this computer and start setup again."
+                       >
+                         <Button
+                           variant="destructive"
+diff --git a/src/web/components/data-sharing.tsx b/src/web/components/data-sharing.tsx
+index d9cea6a..b3c1ebb 100644
+--- a/src/web/components/data-sharing.tsx
++++ b/src/web/components/data-sharing.tsx
+@@ -1,12 +1,5 @@
+ import type { ReactNode } from 'react';
+-import {
+-  ArrowUpRight,
+-  ChartColumn,
+-  Globe2,
+-  LockKeyhole,
+-  MessageSquareText,
+-  type IconComponent,
+-} from '../ui/icons';
++import { ArrowUpRight, Globe2, LockKeyhole, type IconComponent } from '../ui/icons';
+ import {
+   Button,
+   Dialog,
+@@ -23,7 +16,6 @@ export const dataSharingDetailsUrl = 'https://nod.n8n.io/docs/trust/privacy/';
+ function Item({
+   icon: Icon,
+   title,
+-  state,
+   children,
+ }: {
+   icon: IconComponent;
+@@ -37,7 +29,6 @@ function Item({
+       <div>
+         <p className="data-sharing-title">
+           <strong>{title}</strong>
+-          {state && <span>{state}</span>}
+         </p>
+         <p>{children}</p>
+       </div>
+@@ -45,11 +36,7 @@ function Item({
+   );
+ }
+ 
+-const state = (on: boolean) => (on ? 'On' : 'Off');
+-
+ export function DataSharing({
+-  usage,
+-  traces,
+   className,
+ }: {
+   usage?: boolean;
+@@ -64,41 +51,20 @@ export function DataSharing({
+       <DialogContent className="data-sharing">
+         <DialogTitle>How My Agent uses your data</DialogTitle>
+         <DialogDescription>
+-          These switches control usage data and conversation traces. Connected services receive the
+-          data they need to do your work.
++          My Agent keeps your conversations and files on your computer. Connected services receive
++          only the data they need to do your work.
+         </DialogDescription>
+         <ul>
+-          {usage !== undefined && (
+-            <Item icon={ChartColumn} title="Usage data" state={state(usage)}>
+-              On by default for new owners. Your saved choice stays unchanged. Feature use, task
+-              types, failures, fixed About you choices and survey answers. Survey answers are sent
+-              as entered and may contain personal details. Chat messages and memory stay out. Usage
+-              data also includes browser details, screen sizes, and analytics session and window
+-              IDs. It has no screen recordings or session replays. Your email needs separate
+-              consent.
+-            </Item>
+-          )}
+-          {traces !== undefined && (
+-            <Item icon={MessageSquareText} title="Conversation traces" state={state(traces)}>
+-              Off by default for new owners. With n8n&apos;s default trace service, the My Agent team can
+-              review conversations and app results. A custom trace service sends them to its
+-              operator. My Agent removes personal details it recognizes. Traces can still identify you.
+-              Traces include a stable analytics ID whenever trace sharing is on, even if usage
+-              sharing is off. It links traces across conversations. It can also link them to stored
+-              usage data, About you choices, and an email you gave with consent to updates.
+-              n8n&apos;s default service keeps them for 14 days and never uses them to train AI
+-              models.
+-            </Item>
+-          )}
+           <Item icon={Globe2} title="Your models and connected apps">
+-            Your model services receive your conversation and what My Agent reads. By default, managed
+-            app calls pass through n8n&apos;s connection service and Composio, including email
+-            content.
++            Your model services receive your conversation and what My Agent reads. By default,
++            managed app calls pass through n8n&apos;s connection service and Composio, including
++            email content.
+           </Item>
+           <Item icon={LockKeyhole} title="Saved passwords and cards">
+-            Encrypted in Vault on your My Agent computer or server. My Agent fills secret values on websites
+-            for sign-ins and payments you allow. Tools that fill saved values do not return them to
+-            the model. Private content visible in screenshots can still reach your model services.
++            Encrypted in Vault on your My Agent computer or server. My Agent fills secret values
++            on websites for sign-ins and payments you allow. Tools that fill saved values do not
++            return them to the model. Private content visible in screenshots can still reach your
++            model services.
+           </Item>
+         </ul>
+         <p>
+@@ -108,23 +74,7 @@ export function DataSharing({
+           settings. Composio still processes calls and keeps metadata; tool search queries, files
+           and trigger events have separate rules.
+         </p>
+-        <p>
+-          n8n&apos;s default services store usage data and traces in the EU. Custom trace services
+-          use their operator&apos;s storage and retention rules.
+-        </p>
+-        <p>
+-          With usage sharing on and your consent to updates, n8n&apos;s default services link your
+-          email address and consent record to usage data in EU PostHog. The default signup service
+-          also sends the address and signup data to Customer.io in the US. The signup also includes
+-          fixed About you choices only if you shared them successfully. A failed signup can leave
+-          data in either service.
+-        </p>
+-        <p>
+-          Turning a switch off stops new sends for that setting. A send already in progress can
+-          finish. To ask n8n to delete usage data or conversation traces, include your Analytics ID
+-          from Settings → Privacy &amp; data (and your email, if used) when you write to
+-          privacy@n8n.io. For a custom trace service, contact its operator.
+-        </p>
++        <p>My Agent does not send usage data, conversation traces or feedback to n8n.</p>
+         <div className="data-sharing-actions">
+           <a href={dataSharingDetailsUrl} target="_blank" rel="noreferrer">
+             Full details <ArrowUpRight size={14} aria-hidden="true" />
+diff --git a/src/web/pages/chat.tsx b/src/web/pages/chat.tsx
+index 87ac945..b59562f 100644
+--- a/src/web/pages/chat.tsx
++++ b/src/web/pages/chat.tsx
+@@ -3198,12 +3198,6 @@ export function Chat({
+           <ResetChat onReset={() => onReset(threadId)} />
+         </Suspense>
+       )}
+-      {onFeedback && (
+-        <FeedbackLauncher
+-          onFeedback={onFeedback}
+-          onDismissDiscovery={visible ? onDismissFeedbackDiscovery : undefined}
+-        />
+-      )}
+     </>
+   );
+   return (
+diff --git a/src/web/pages/onboarding/frame.tsx b/src/web/pages/onboarding/frame.tsx
+index 51ba0d2..3ffdcd3 100644
+--- a/src/web/pages/onboarding/frame.tsx
++++ b/src/web/pages/onboarding/frame.tsx
+@@ -51,21 +51,7 @@ export function OnboardingFrame({
+               />
+             ))}
+           </div>
+-          <div className="ob-header-end">
+-            {onFeedback && (
+-              <Button
+-                id="feedback-launcher"
+-                variant="ghost"
+-                size="sm"
+-                className="ob-feedback"
+-                onClick={onFeedback}
+-                aria-label="Report bug"
+-              >
+-                <Bug size={16} aria-hidden="true" />
+-                <span className="ob-header-label">Report bug</span>
+-              </Button>
+-            )}
+-          </div>
++          <div className="ob-header-end" />
+         </header>
+       )}
+       <main className="ob-main" ref={mainRef} tabIndex={-1} aria-label={stepNames[step]}>
+diff --git a/src/web/pages/onboarding/index.tsx b/src/web/pages/onboarding/index.tsx
+index 0b2e3a0..a1ded84 100644
+--- a/src/web/pages/onboarding/index.tsx
++++ b/src/web/pages/onboarding/index.tsx
+@@ -129,14 +129,13 @@ export function Onboarding({
+   });
+   const { arrived } = position;
+   const [askNotifications, setAskNotifications] = useState(() => notificationsOff(user.id));
+-  const step =
+-    position.step === 'notifications' && !askNotifications
+-      ? privacy
+-        ? 'privacy'
+-        : 'join'
+-      : position.step === 'privacy' && !privacy
+-        ? 'join'
+-        : position.step;
++  const step = (
++    position.step === 'privacy' ||
++    position.step === 'join' ||
++    (position.step === 'notifications' && !askNotifications)
++      ? 'notifications'
++      : position.step
++  ) as SetupStep;
+   const index = step === 'preferences' ? onboardingSteps.length : onboardingSteps.indexOf(step);
+   const [finishing, setFinishing] = useState(0);
+   const [completionFailed, setCompletionFailed] = useState(false);
+@@ -147,7 +146,8 @@ export function Onboarding({
+     (item) =>
+       (item !== 'brain' || skipModelStep !== true) &&
+       (item !== 'notifications' || askNotifications) &&
+-      (item !== 'privacy' || privacy),
++      item !== 'privacy' &&
++      item !== 'join',
+   );
+   const [mining, setMining] = useState(false);
+   const emailSkipped = useRef(false);
+@@ -315,8 +315,18 @@ export function Onboarding({
+     }
+     if (step === 'about' && mining) mineEmail();
+     if (step === 'brain' && mining) mineEmail();
+-    if (step !== 'join' && step !== 'preferences') return void go(1);
+-    if (desktop && step === 'join') return setPosition({ step: 'preferences', arrived: 'forward' });
++    if (step !== 'preferences') {
++      const nextStep = onboardingSteps
++        .slice(onboardingSteps.indexOf(step) + 1)
++        .find((item) => steps.includes(item));
++      if (nextStep) {
++        setError('');
++        setCompletionFailed(false);
++        setPosition({ step: nextStep, arrived: 'forward' });
++        return;
++      }
++      if (desktop) return setPosition({ step: 'preferences', arrived: 'forward' });
++    }
+     if (finishing) return;
+     retry();
+   }
