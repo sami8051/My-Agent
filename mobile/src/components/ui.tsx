@@ -23,6 +23,7 @@ import { ArrowLeft, Search, X } from 'lucide-react-native';
 import { useTheme, type ThemePreference } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, touchTarget, type as typeScale } from '../theme/tokens';
 import { resolveAllowedLink } from '../lib/address';
+import { paymentRequestIdFromLink } from '../lib/payments';
 import { alert } from '../lib/alert';
 import { getBaseUrl } from '../api/session';
 import { directionStyle, isPersianText } from '../lib/direction';
@@ -838,6 +839,18 @@ export function ThemeChoice({
 export async function openServerLink(rawUrl: string): Promise<boolean> {
   const baseUrl = getBaseUrl();
   if (!rawUrl) return false;
+  const paymentId = paymentRequestIdFromLink(rawUrl);
+  if (
+    paymentId &&
+    (rawUrl.startsWith('/') ||
+      /^myagent:\/\//i.test(rawUrl) ||
+      (baseUrl !== null &&
+        baseUrl !== undefined &&
+        rawUrl.startsWith(baseUrl.replace(/\/+$/, ''))))
+  ) {
+    router.push({ pathname: '/payment/[id]', params: { id: paymentId } });
+    return true;
+  }
   let absolute: string | null = null;
   if (baseUrl) {
     absolute = resolveAllowedLink(baseUrl, rawUrl);

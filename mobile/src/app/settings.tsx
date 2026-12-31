@@ -96,6 +96,11 @@ import {
 } from '../lib/trust';
 import { parseSession, profileSummaryLine } from '../lib/account';
 import { VOICE_SUBTITLE_DEFAULT, parseSpeechSettings, speechSubtitle } from '../lib/voice-settings';
+import {
+  CHANNELS_SUBTITLE_DEFAULT,
+  channelSubtitle,
+  parseChannelSettings,
+} from '../lib/channels';
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 
@@ -109,6 +114,7 @@ function SettingsContent() {
   const [trustLine, setTrustLine] = useState(TRUST_SUBTITLE_DEFAULT);
   const [accountLine, setAccountLine] = useState(profileSummaryLine(null));
   const [voiceLine, setVoiceLine] = useState(VOICE_SUBTITLE_DEFAULT);
+  const [channelsLine, setChannelsLine] = useState(CHANNELS_SUBTITLE_DEFAULT);
   const [briefBusy, setBriefBusy] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
@@ -340,6 +346,24 @@ function SettingsContent() {
       .catch(() => {
         // Older servers and offline starts keep the calm default subtitle.
         if (mounted) setVoiceLine(VOICE_SUBTITLE_DEFAULT);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [api, refreshTick]);
+
+  useEffect(() => {
+    let mounted = true;
+    void api
+      .getChannelSettings()
+      .then((raw) => {
+        if (!mounted) return;
+        const channels = parseChannelSettings(raw);
+        setChannelsLine(channels ? channelSubtitle(channels) : CHANNELS_SUBTITLE_DEFAULT);
+      })
+      .catch(() => {
+        // Older servers and offline starts keep the calm default subtitle.
+        if (mounted) setChannelsLine(CHANNELS_SUBTITLE_DEFAULT);
       });
     return () => {
       mounted = false;
@@ -697,6 +721,20 @@ function SettingsContent() {
               fullWidth={false}
               onPress={() => router.push('/voice')}
               accessibilityHint="Opens available voices, try-out preview and on-device audio"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Channels</Heading>
+          <Secondary>{channelsLine}</Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Channels"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/channels')}
+              accessibilityHint="Opens Telegram, WhatsApp and other channel settings"
             />
           </View>
         </View>

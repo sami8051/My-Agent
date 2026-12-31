@@ -1263,3 +1263,73 @@ export interface SpeechPreviewAudio {
   base64: string;
   mimeType: string;
 }
+
+// --- Channels and payment requests (TASK-18-CHANNELS) ---
+
+export type ChannelProvider = 'telegram' | 'whatsapp';
+
+export interface ChannelLinkStatus {
+  pairingId?: string;
+  state:
+    | 'connecting'
+    | 'awaiting_scan'
+    | 'connected'
+    | 'disconnected'
+    | 'logged_out'
+    | 'expired'
+    | 'failed';
+  qr?: string;
+  expiresAt?: string;
+  rescan?: boolean;
+  linkedAt?: string;
+  accountHandle?: string;
+  accountName?: string;
+  error?: string;
+}
+
+export interface ChannelSetupSummary {
+  provider: ChannelProvider | string;
+  enabled: boolean;
+  managed?: boolean;
+  accountName?: string;
+  accountHandle?: string;
+  mode?: 'polling' | 'webhook' | 'linked';
+  connectionState?: ChannelLinkStatus['state'];
+  webhookStatus?: 'registered' | 'manual_setup' | 'registration_pending';
+  webhookUrl?: string;
+  pairedUser?: string;
+  pairedUsername?: string;
+  allowedUserId?: string;
+  pairingExpiresAt?: string;
+  error?: string;
+}
+
+export interface ChannelSettings {
+  ready: boolean;
+  channels: ChannelSetupSummary[];
+}
+
+export interface ChannelChangeResponse {
+  ok: boolean;
+  channel: ChannelSetupSummary;
+  pairingUrl?: string;
+}
+
+export type PaymentRequestStatusValue =
+  | 'pending'
+  | 'entering'
+  | 'completed'
+  | 'failed'
+  | 'expired';
+
+export interface PaymentRequestStatus {
+  status: PaymentRequestStatusValue;
+  notEntered?: boolean;
+}
+
+export interface PaymentRequest {
+  origin: string;
+  amount: string;
+  card: string;
+  destinations: string[];
+}

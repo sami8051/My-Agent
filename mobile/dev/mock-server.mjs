@@ -6319,6 +6319,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, state.usage);
     }
 
+    // Channels and payment requests (TASK-18-CHANNELS).
+    if (await handleChannelsAndPayments(req, res, method, path, requestUrl)) return;
+
     return sendError(res, 404, 'Not found.');
   } catch (error) {
     if (error?.status === 400) return sendError(res, 400, error.message);
@@ -6484,6 +6487,618 @@ function mockWavBytes() {
     buffer.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 4000), 44 + i * 2);
   }
   return buffer;
+}
+
+// ---------------------------------------------------------------------------
+// Channels and payment requests (TASK-18-CHANNELS)
+// ---------------------------------------------------------------------------
+
+const MOCK_CHANNEL_MESSAGES = {
+  invalid_input:
+    'Check the account details and use a public HTTPS URL ending in the channel webhook path.',
+  verification_failed:
+    'The account could not be verified. Check the token, account and permissions.',
+  existing_webhook:
+    'This bot already uses a webhook. Remove it before connecting here, or configure webhook delivery on your server.',
+  webhook_failed:
+    'Telegram did not confirm the webhook registration. Check the public URL and try again.',
+  activation_pending:
+    'The setup was saved, but message delivery could not be confirmed. Retry the connection to continue.',
+  server_managed:
+    'This channel is managed by the server environment. Update it there and restart Nod.',
+  pairing_unavailable:
+    'This channel setup step is no longer available. Refresh Channels and try again.',
+  save_failed:
+    'Channel settings could not be saved securely. Check the setup before retrying.',
+};
+
+const MOCK_CHANNEL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const mockChannels = {
+  ready: true,
+  managed: { telegram: false, whatsapp: false },
+  telegram: {
+    provider: 'telegram',
+    enabled: true,
+    mode: 'polling',
+    accountName: 'My Agent bot',
+    accountHandle: '@my_agent_bot',
+    pairedUser: 'Alex',
+    pairedUsername: 'alex',
+    allowedUserId: '123456789',
+  },
+  whatsapp: { provider: 'whatsapp', enabled: false },
+  whatsappLink: null,
+};
+
+const mockPayments = new Map([
+  [
+    '77777777-7777-4777-8777-777777777777',
+    {
+      status: 'pending',
+      origin: 'https://shop.example.com',
+      amount: '$42.50',
+      card: 'Visa ••4242',
+      destinations: ['https://shop.example.com/checkout', 'https://pay.example.com'],
+    },
+  ],
+  [
+    '88888888-8888-4888-8888-888888888888',
+    {
+      status: 'expired',
+      notEntered: true,
+      origin: 'https://shop.example.com',
+      amount: '$12.00',
+      card: 'Visa ••4242',
+      destinations: ['https://shop.example.com/checkout'],
+    },
+  ],
+  [
+    '99999999-9999-4999-8999-999999999999',
+    {
+      status: 'failed',
+      origin: 'https://shop.example.com',
+      amount: '$18.75',
+      card: 'Visa ••4242',
+      destinations: ['https://shop.example.com/checkout'],
+    },
+  ],
+  [
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    {
+      status: 'entering',
+      origin: 'https://shop.example.com',
+      amount: '$7.90',
+      card: 'Visa ••4242',
+      destinations: ['https://shop.example.com/checkout'],
+    },
+  ],
+  [
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    {
+      status: 'completed',
+      origin: 'https://shop.example.com',
+      amount: '$30.00',
+      card: 'Visa ••4242',
+      destinations: ['https://shop.example.com/checkout'],
+    },
+  ],
+]);
+
+function mockChannelCurrent(provider) {
+  if (provider === 'telegram') {
+    const channel = { ...mockChannels.telegram };
+    if (mockChannels.managed.telegram) channel.managed = true;
+    return channel;
+  }
+  const channel = { ...mockChannels.whatsapp };
+  if (mockChannels.managed.whatsapp) channel.managed = true;
+  if (channel.provider === 'whatsapp' && channel.enabled && channel.mode === 'linked') {
+    const link = mockChannels.whatsappLink;
+    if (link) {
+      channel.connectionState = link.state;
+      if (link.accountHandle) channel.accountHandle = link.accountHandle;
+      if (link.accountName) channel.accountName = link.accountName;
+    }
+  }
+  return channel;
+}
+
+function mockChannelSettingsPayload() {
+  return {
+    ready: mockChannels.ready,
+    channels: [mockChannelCurrent('telegram'), mockChannelCurrent('whatsapp')],
+  };
+}
+
+function mockChannelPairingCode() {
+  return `${randomUUID().replace(/-/g, '')}${randomUUID().replace(/-/g, '')}`.slice(0, 32);
+}
+
+function mockIssueChannelPairing(provider, channel) {
+  const handle = channel.accountHandle ?? '';
+  const valid =
+    provider === 'telegram'
+      ? /^@[A-Za-z0-9_]{1,64}$/.test(handle)
+      : /^\+\d{7,15}$/.test(handle);
+  if (!valid) return null;
+  const code = mockChannelPairingCode();
+  channel.pairingExpiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  return {
+    code,
+    url:
+      provider === 'telegram'
+        ? `https://t.me/${handle.slice(1)}?start=${code}`
+        : `https://wa.me/${handle.slice(1)}?text=${code}`,
+  };
+}
+
+function mockChannelWebhookUrl(raw, provider) {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw !== 'string') return { ok: false };
+  const clean = raw.trim();
+  if (!clean) return { ok: false };
+  let url;
+  try {
+    url = new URL(clean);
+  } catch {
+    return { ok: false };
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const expected =
+    url.pathname === `/api/webhooks/${provider}` ||
+    new RegExp(`^/api/webhooks/${provider}/[A-Za-z0-9_-]{32,256}$`).test(url.pathname);
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    /^[\d.]+$/.test(host) ||
+    host.includes(':') ||
+    !host.includes('.') ||
+    /(^|\.)(localhost|local|internal|test|invalid)$/.test(host) ||
+    !expected
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, value: url.href };
+}
+
+function mockChannelStrictBody(body, allowed) {
+  return (
+    body !== null &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
+    Object.keys(body).every((key) => allowed.includes(key))
+  );
+}
+
+async function handleChannelsAndPayments(req, res, method, path, requestUrl) {
+  const isChannel = path === '/api/channel-settings' || path.startsWith('/api/channel-settings/');
+  const isPayment = path === '/api/payment-requests' || path.startsWith('/api/payment-requests/');
+  const isControl =
+    method === 'POST' &&
+    (path === '/mock/channel-managed' || path === '/mock/channel-whatsapp-state');
+  if (!isChannel && !isPayment && !isControl) return false;
+  if (OLD_SERVER) {
+    sendError(res, 404, 'Not found.');
+    return true;
+  }
+  if (isControl) {
+    const body = await readJson(req);
+    if (path === '/mock/channel-managed') {
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        (body.provider !== 'telegram' && body.provider !== 'whatsapp') ||
+        typeof body.managed !== 'boolean'
+      ) {
+        sendError(res, 400, 'Send a provider and a managed flag.');
+        return true;
+      }
+      mockChannels.managed[body.provider] = body.managed;
+      const channels = mockChannelSettingsPayload();
+      sendJson(res, 200, { ok: true, ...channels });
+      return true;
+    }
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body) ||
+      !['connecting', 'awaiting_scan', 'connected', 'disconnected', 'logged_out', 'expired', 'failed'].includes(
+        body.state,
+      )
+    ) {
+      sendError(res, 400, 'Send a WhatsApp link state.');
+      return true;
+    }
+    if (!mockChannels.whatsappLink) {
+      mockChannels.whatsappLink = {
+        pairingId: randomUUID(),
+        state: body.state,
+        expiresAt: new Date(Date.now() + 60 * 1000).toISOString(),
+        accountHandle: '+15550001111',
+        accountName: 'Alex',
+      };
+    } else {
+      mockChannels.whatsappLink.state = body.state;
+      if (body.state === 'connected') {
+        mockChannels.whatsappLink.linkedAt = nowIso();
+        delete mockChannels.whatsappLink.qr;
+      } else if (body.state === 'awaiting_scan') {
+        mockChannels.whatsappLink.qr = '2@mock-whatsapp-qr-payload';
+      }
+    }
+    sendJson(res, 200, { ok: true, link: { ...mockChannels.whatsappLink } });
+    return true;
+  }
+
+  if (isChannel) {
+    if (path === '/api/channel-settings') {
+      if (method !== 'GET') {
+        sendError(res, 404, 'Not found.');
+        return true;
+      }
+      sendJson(res, 200, mockChannelSettingsPayload());
+      return true;
+    }
+    if (path === '/api/channel-settings/telegram/pairing') {
+      if (method !== 'POST') {
+        sendError(res, 404, 'Not found.');
+        return true;
+      }
+      if (mockChannels.managed.telegram) {
+        sendError(res, 409, MOCK_CHANNEL_MESSAGES.server_managed);
+        return true;
+      }
+      const channel = mockChannels.telegram;
+      if (!channel.enabled) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+        return true;
+      }
+      const pairing = mockIssueChannelPairing('telegram', channel);
+      if (!pairing) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.verification_failed);
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        channel: mockChannelCurrent('telegram'),
+        pairingUrl: pairing.url,
+      });
+      return true;
+    }
+    if (path === '/api/channel-settings/whatsapp/phone') {
+      if (method !== 'POST') {
+        sendError(res, 404, 'Not found.');
+        return true;
+      }
+      if (mockChannels.managed.whatsapp) {
+        sendError(res, 409, MOCK_CHANNEL_MESSAGES.server_managed);
+        return true;
+      }
+      const channel = mockChannelCurrent('whatsapp');
+      if (
+        !channel.enabled ||
+        channel.mode !== 'linked' ||
+        mockChannels.whatsappLink?.state !== 'connected'
+      ) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+        return true;
+      }
+      const pairing = mockIssueChannelPairing('whatsapp', channel);
+      if (!pairing) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+        return true;
+      }
+      mockChannels.whatsapp.pairingExpiresAt = channel.pairingExpiresAt;
+      sendJson(res, 200, {
+        ok: true,
+        channel: mockChannelCurrent('whatsapp'),
+        pairingUrl: pairing.url,
+      });
+      return true;
+    }
+    if (path === '/api/channel-settings/whatsapp/pairing') {
+      const current = mockChannelCurrent('whatsapp');
+      const link = mockChannels.whatsappLink;
+      if (method === 'GET') {
+        if (!current.enabled || current.mode !== 'linked' || !link) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+          return true;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(link));
+        return true;
+      }
+      if (method === 'POST' || method === 'DELETE') {
+        if (method === 'DELETE' && mockChannels.managed.whatsapp) {
+          sendError(res, 409, MOCK_CHANNEL_MESSAGES.server_managed);
+          return true;
+        }
+        const body = await readJson(req);
+        if (
+          !mockChannelStrictBody(body, ['pairingId']) ||
+          typeof body.pairingId !== 'string' ||
+          !MOCK_CHANNEL_UUID.test(body.pairingId)
+        ) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.save_failed);
+          return true;
+        }
+        if (method === 'DELETE') {
+          if (
+            !current.enabled ||
+            current.mode !== 'linked' ||
+            !link ||
+            link.pairingId !== body.pairingId
+          ) {
+            sendJson(res, 200, { ok: true, channel: current });
+            return true;
+          }
+          mockChannels.whatsappLink = null;
+          mockChannels.whatsapp = { provider: 'whatsapp', enabled: false };
+          sendJson(res, 200, { ok: true, channel: { provider: 'whatsapp', enabled: false } });
+          return true;
+        }
+        if (!current.enabled || current.mode !== 'linked' || !link) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+          return true;
+        }
+        if (link.pairingId !== body.pairingId) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+          return true;
+        }
+        mockChannels.whatsappLink = {
+          pairingId: randomUUID(),
+          state: 'awaiting_scan',
+          qr: `2@mock-whatsapp-qr-${Date.now()}`,
+          expiresAt: new Date(Date.now() + 60 * 1000).toISOString(),
+          accountHandle: link.accountHandle,
+          accountName: link.accountName,
+        };
+        sendJson(res, 200, mockChannels.whatsappLink);
+        return true;
+      }
+      sendError(res, 404, 'Not found.');
+      return true;
+    }
+    const reconnectMatch = /^\/api\/channel-settings\/([^/]+)\/reconnect$/.exec(path);
+    if (reconnectMatch) {
+      if (method !== 'POST') {
+        sendError(res, 404, 'Not found.');
+        return true;
+      }
+      const provider = decodeURIComponent(reconnectMatch[1]);
+      if (provider !== 'telegram' && provider !== 'whatsapp') {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.save_failed);
+        return true;
+      }
+      const channel = mockChannelCurrent(provider);
+      if (!channel.enabled) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.pairing_unavailable);
+        return true;
+      }
+      sendJson(res, 200, { ok: true, channel });
+      return true;
+    }
+    const providerMatch = /^\/api\/channel-settings\/([^/]+)$/.exec(path);
+    if (providerMatch) {
+      const provider = decodeURIComponent(providerMatch[1]);
+      if (provider !== 'telegram' && provider !== 'whatsapp') {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.save_failed);
+        return true;
+      }
+      if (method === 'DELETE') {
+        if (mockChannels.managed[provider]) {
+          sendError(res, 409, MOCK_CHANNEL_MESSAGES.server_managed);
+          return true;
+        }
+        if (provider === 'telegram') {
+          mockChannels.telegram = { provider: 'telegram', enabled: false };
+        } else {
+          mockChannels.whatsappLink = null;
+          mockChannels.whatsapp = { provider: 'whatsapp', enabled: false };
+        }
+        sendJson(res, 200, { ok: true, channel: { provider, enabled: false } });
+        return true;
+      }
+      if (method !== 'PUT') {
+        sendError(res, 404, 'Not found.');
+        return true;
+      }
+      if (mockChannels.managed[provider]) {
+        sendError(res, 409, MOCK_CHANNEL_MESSAGES.server_managed);
+        return true;
+      }
+      const body = await readJson(req);
+      if (provider === 'telegram') {
+        if (
+          !mockChannelStrictBody(body, ['botToken', 'webhookUrl']) ||
+          typeof body.botToken !== 'string'
+        ) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.invalid_input);
+          return true;
+        }
+        const tokens = body.botToken.match(/(?<![\w:-])\d+:[\w-]+(?![\w:-])/g) ?? [];
+        const token = tokens.length === 1 ? tokens[0] : '';
+        if (!/^\d+:[A-Za-z0-9_-]+$/.test(token) || token.length > 512) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.invalid_input);
+          return true;
+        }
+        const webhook = mockChannelWebhookUrl(body.webhookUrl, 'telegram');
+        if (!webhook.ok) {
+          sendError(res, 400, MOCK_CHANNEL_MESSAGES.invalid_input);
+          return true;
+        }
+        const accountId = token.split(':')[0];
+        const channel = {
+          provider: 'telegram',
+          enabled: true,
+          mode: webhook.value ? 'webhook' : 'polling',
+          accountName: 'My Agent bot',
+          accountHandle: `@bot${accountId}`,
+          ...(webhook.value
+            ? { webhookUrl: webhook.value, webhookStatus: 'registration_pending' }
+            : {}),
+        };
+        mockChannels.telegram = channel;
+        const pairing = mockIssueChannelPairing('telegram', channel);
+        sendJson(res, 200, {
+          ok: true,
+          channel: mockChannelCurrent('telegram'),
+          ...(pairing ? { pairingUrl: pairing.url } : {}),
+        });
+        return true;
+      }
+      const linked =
+        mockChannelStrictBody(body, ['mode', 'policyConfirmed']) &&
+        body.mode === 'linked' &&
+        body.policyConfirmed === true;
+      if (linked) {
+        const expiresAt = new Date(Date.now() + 60 * 1000).toISOString();
+        mockChannels.whatsapp = {
+          provider: 'whatsapp',
+          enabled: true,
+          mode: 'linked',
+          accountName: 'Alex',
+          accountHandle: '+15550001111',
+        };
+        mockChannels.whatsappLink = {
+          pairingId: randomUUID(),
+          state: 'awaiting_scan',
+          qr: '2@mock-whatsapp-qr-payload',
+          expiresAt,
+          accountHandle: '+15550001111',
+          accountName: 'Alex',
+        };
+        sendJson(res, 200, { ok: true, channel: mockChannelCurrent('whatsapp') });
+        return true;
+      }
+      if (
+        !mockChannelStrictBody(body, [
+          'accessToken',
+          'appSecret',
+          'phoneNumberId',
+          'allowedNumber',
+          'verifyToken',
+          'webhookUrl',
+          'policyConfirmed',
+        ]) ||
+        body.policyConfirmed !== true ||
+        typeof body.accessToken !== 'string' ||
+        body.accessToken.trim().length < 10 ||
+        body.accessToken.trim().length > 4096 ||
+        typeof body.appSecret !== 'string' ||
+        !/^[a-fA-F0-9]{32}$/.test(body.appSecret.trim()) ||
+        typeof body.phoneNumberId !== 'string' ||
+        !/^\d{1,30}$/.test(body.phoneNumberId.trim()) ||
+        typeof body.allowedNumber !== 'string' ||
+        !/^\d{7,15}$/.test(body.allowedNumber.trim()) ||
+        typeof body.verifyToken !== 'string' ||
+        !/^[A-Za-z0-9_-]{16,256}$/.test(body.verifyToken)
+      ) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.invalid_input);
+        return true;
+      }
+      const webhook = mockChannelWebhookUrl(body.webhookUrl, 'whatsapp');
+      if (!webhook.ok) {
+        sendError(res, 400, MOCK_CHANNEL_MESSAGES.invalid_input);
+        return true;
+      }
+      mockChannels.whatsappLink = null;
+      mockChannels.whatsapp = {
+        provider: 'whatsapp',
+        enabled: true,
+        mode: 'webhook',
+        accountName: 'My Agent Business',
+        accountHandle: '+15550001111',
+        webhookStatus: 'manual_setup',
+        ...(webhook.value ? { webhookUrl: webhook.value } : {}),
+      };
+      sendJson(res, 200, { ok: true, channel: mockChannelCurrent('whatsapp') });
+      return true;
+    }
+    sendError(res, 404, 'Not found.');
+    return true;
+  }
+
+  if (path === '/api/payment-requests') {
+    sendError(res, 404, 'Not found.');
+    return true;
+  }
+  const statusMatch = /^\/api\/payment-requests\/([^/]+)\/status$/.exec(path);
+  if (statusMatch) {
+    if (method !== 'GET') {
+      sendError(res, 404, 'Not found.');
+      return true;
+    }
+    const id = decodeURIComponent(statusMatch[1]);
+    if (!MOCK_CHANNEL_UUID.test(id)) {
+      sendError(res, 404, 'This payment request is unavailable.');
+      return true;
+    }
+    const record = mockPayments.get(id);
+    if (!record) {
+      sendError(res, 404, 'This payment request is unavailable.');
+      return true;
+    }
+    sendJson(res, 200, {
+      status: record.status,
+      ...(record.notEntered ? { notEntered: true } : {}),
+    });
+    return true;
+  }
+  const paymentMatch = /^\/api\/payment-requests\/([^/]+)$/.exec(path);
+  if (paymentMatch) {
+    const id = decodeURIComponent(paymentMatch[1]);
+    if (method === 'GET') {
+      if (!MOCK_CHANNEL_UUID.test(id)) {
+        sendError(res, 404, 'This payment request is unavailable.');
+        return true;
+      }
+      const record = mockPayments.get(id);
+      if (!record || record.status !== 'pending') {
+        sendError(res, 409, 'This payment request is no longer open.');
+        return true;
+      }
+      sendJson(res, 200, {
+        origin: record.origin,
+        amount: record.amount,
+        card: record.card,
+        destinations: [...record.destinations],
+      });
+      return true;
+    }
+    if (method === 'POST') {
+      const body = await readJson(req);
+      const valid =
+        mockChannelStrictBody(body, ['code']) &&
+        typeof body.code === 'string' &&
+        /^\d{3,4}$/.test(body.code) &&
+        MOCK_CHANNEL_UUID.test(id);
+      if (!valid) {
+        sendError(res, 400, 'Check the payment fields.');
+        return true;
+      }
+      const record = mockPayments.get(id);
+      if (!record || record.status !== 'pending') {
+        sendError(res, 409, 'This payment needs a fresh secure request.');
+        return true;
+      }
+      record.status = 'completed';
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    sendError(res, 404, 'Not found.');
+    return true;
+  }
+  sendError(res, 404, 'Not found.');
+  return true;
 }
 
 server.listen(PORT, '0.0.0.0', () => {

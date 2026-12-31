@@ -67,6 +67,12 @@ import type {
   SpeechPrepareResult,
   SpeechPreviewAudio,
   SpeechSettings,
+  ChannelChangeResponse,
+  ChannelLinkStatus,
+  ChannelProvider,
+  ChannelSettings,
+  PaymentRequest,
+  PaymentRequestStatus,
 } from './types';
 import { serverUrlFor } from '../lib/address.ts';
 import type { BrowserHandoffInput } from '../lib/browser.ts';
@@ -1792,6 +1798,124 @@ export class ApiClient {
       base64: bytesToBase64(bytes),
       mimeType: response.headers.get('content-type') || 'audio/wav',
     };
+  }
+
+  // --- Channels (TASK-18-CHANNELS) ---
+
+  /** GET /api/channel-settings: all channel providers with their saved state. */
+  getChannelSettings(signal?: AbortSignal): Promise<ChannelSettings> {
+    return this.request<ChannelSettings>('/api/channel-settings', { signal });
+  }
+
+  /** PUT /api/channel-settings/:provider: saves and enables a channel configuration. */
+  saveChannelSettings(
+    provider: ChannelProvider | string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<ChannelChangeResponse> {
+    return this.request<ChannelChangeResponse>(
+      `/api/channel-settings/${encodeURIComponent(provider)}`,
+      { method: 'PUT', body, signal },
+    );
+  }
+
+  /** DELETE /api/channel-settings/:provider: disconnects and removes a channel. */
+  removeChannelSettings(
+    provider: ChannelProvider | string,
+    signal?: AbortSignal,
+  ): Promise<ChannelChangeResponse> {
+    return this.request<ChannelChangeResponse>(
+      `/api/channel-settings/${encodeURIComponent(provider)}`,
+      { method: 'DELETE', signal },
+    );
+  }
+
+  /** POST /api/channel-settings/:provider/reconnect: reconnects a dropped channel. */
+  reconnectChannel(
+    provider: ChannelProvider | string,
+    signal?: AbortSignal,
+  ): Promise<ChannelChangeResponse> {
+    return this.request<ChannelChangeResponse>(
+      `/api/channel-settings/${encodeURIComponent(provider)}/reconnect`,
+      { method: 'POST', body: {}, signal },
+    );
+  }
+
+  /** POST /api/channel-settings/telegram/pairing: starts or restarts Telegram pairing. */
+  startTelegramPairing(signal?: AbortSignal): Promise<ChannelChangeResponse> {
+    return this.request<ChannelChangeResponse>('/api/channel-settings/telegram/pairing', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** GET /api/channel-settings/whatsapp/pairing: polls the WhatsApp link state (no-store). */
+  getWhatsappPairing(signal?: AbortSignal): Promise<ChannelLinkStatus> {
+    return this.request<ChannelLinkStatus>('/api/channel-settings/whatsapp/pairing', { signal });
+  }
+
+  /** POST /api/channel-settings/whatsapp/pairing: restarts WhatsApp linked pairing. */
+  restartWhatsappPairing(
+    pairingId: string,
+    signal?: AbortSignal,
+  ): Promise<ChannelLinkStatus> {
+    return this.request<ChannelLinkStatus>('/api/channel-settings/whatsapp/pairing', {
+      method: 'POST',
+      body: { pairingId },
+      signal,
+    });
+  }
+
+  /** DELETE /api/channel-settings/whatsapp/pairing: cancels WhatsApp pairing. */
+  cancelWhatsappPairing(
+    pairingId: string,
+    signal?: AbortSignal,
+  ): Promise<ChannelChangeResponse> {
+    return this.request<ChannelChangeResponse>('/api/channel-settings/whatsapp/pairing', {
+      method: 'DELETE',
+      body: { pairingId },
+      signal,
+    });
+  }
+
+  /** POST /api/channel-settings/whatsapp/phone: restarts WhatsApp phone pairing. */
+  startWhatsappPhonePairing(signal?: AbortSignal): Promise<ChannelChangeResponse> {
+    return this.request<ChannelChangeResponse>('/api/channel-settings/whatsapp/phone', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  // --- Payment requests (TASK-18-CHANNELS) ---
+
+  /** GET /api/payment-requests/:id/status: reads the current payment request state. */
+  getPaymentRequestStatus(id: string, signal?: AbortSignal): Promise<PaymentRequestStatus> {
+    return this.request<PaymentRequestStatus>(
+      `/api/payment-requests/${encodeURIComponent(id)}/status`,
+      { signal },
+    );
+  }
+
+  /** GET /api/payment-requests/:id: reads origin, amount, card and destinations. */
+  getPaymentRequest(id: string, signal?: AbortSignal): Promise<PaymentRequest> {
+    return this.request<PaymentRequest>(
+      `/api/payment-requests/${encodeURIComponent(id)}`,
+      { signal },
+    );
+  }
+
+  /** POST /api/payment-requests/:id: submits the 3- or 4-digit card security code. */
+  submitPaymentCode(
+    id: string,
+    code: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      `/api/payment-requests/${encodeURIComponent(id)}`,
+      { method: 'POST', body: { code }, signal },
+    );
   }
 }
 

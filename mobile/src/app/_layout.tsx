@@ -6,6 +6,7 @@ import * as Notifications from 'expo-notifications';
 import '../notifications/background';
 import { claimNotificationResponseToken, handleReminderNotificationResponse } from '../notifications';
 import { notificationResponseToken } from '../lib/reminder-press.ts';
+import { paymentRequestIdFromLink } from '../lib/payments.ts';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import * as SystemUI from 'expo-system-ui';
@@ -84,6 +85,25 @@ function NotificationTaps() {
   useEffect(() => {
     if (!sessionReady) return;
     const routeTap = (data: Record<string, unknown>) => {
+      const directPaymentId =
+        typeof data.paymentRequestId === 'string'
+          ? data.paymentRequestId
+          : typeof data.paymentId === 'string'
+            ? data.paymentId
+            : '';
+      const linkCandidate =
+        typeof data.url === 'string'
+          ? data.url
+          : typeof data.link === 'string'
+            ? data.link
+            : '';
+      const paymentId = directPaymentId
+        ? paymentRequestIdFromLink(`myagent://payment/${directPaymentId}`)
+        : paymentRequestIdFromLink(linkCandidate);
+      if (paymentId) {
+        router.push({ pathname: '/payment/[id]', params: { id: paymentId } });
+        return;
+      }
       if (data.kind === 'job') {
         void openChat(null).then(() => router.navigate('/'));
         return;
