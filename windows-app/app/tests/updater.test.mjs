@@ -61,9 +61,9 @@ if (args[0] === 'image' && args.includes('{{.Id}}')) {
   process.stdout.write(read('latest-image', 'sha256:new'));
   process.exit(0);
 }
-if (args[0] === 'image' && joined.includes('org.opencontainers.image.version')) {
+if (args[0] === 'image' && joined.includes('{{json .Config.Labels}}')) {
   const pinned = String(args[args.length - 1]).includes('previous');
-  process.stdout.write(read(pinned ? 'previous-version' : 'version', '1.2.3'));
+  process.stdout.write(JSON.stringify({ 'org.opencontainers.image.version': read(pinned ? 'previous-version' : 'version', '1.2.3').trim() }));
   process.exit(0);
 }
 if (args[0] === 'volume' && args[1] === 'ls') {

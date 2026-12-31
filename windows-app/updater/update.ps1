@@ -10,7 +10,8 @@
 # own with our patches (build.mjs --tag --work --dist), runs check.mjs and all
 # app tests, and only when all pass and the assistant is not working installs
 # it silently. The last installer is kept. Otherwise the running version stays.
-# One plain line is always written to updater/last-result.json.
+# One plain line is always written to updater/last-result.json and, for the app,
+# to update-result.json in the user data folder.
 param(
   [string]$ProjectDir = '',
   [string]$NodSource = '',
@@ -86,8 +87,14 @@ function One-Line {
 
 function Get-N8nVersion {
   param([string]$Image = 'n8nio/n8n:2')
-  $named = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{index .Config.Labels "org.opencontainers.image.version"}}', $Image)
-  if ($named.Code -eq 0 -and $named.Text -and $named.Text -ne '<no value>') { return $named.Text.Trim() }
+  # No quotes inside the format: Windows PowerShell drops them on the way to docker.
+  $named = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{json .Config.Labels}}', $Image)
+  if ($named.Code -eq 0) {
+    try {
+      $version = ($named.Text | ConvertFrom-Json).'org.opencontainers.image.version'
+      if ($version) { return "$version".Trim() }
+    } catch {}
+  }
   $id = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{.Id}}', $Image)
   if ($id.Code -eq 0 -and $id.Text) {
     $short = $id.Text.Trim()
@@ -398,6 +405,11 @@ function Write-Result {
   }
   $line = ($record | ConvertTo-Json -Compress)
   [IO.File]::WriteAllText($ResultFile, $line + "`n")
+  # The app shows this one in Settings, About. It lies with the user data, because
+  # a new install replaces the program folder.
+  if (Test-Path -LiteralPath $UserDataDir) {
+    try { [IO.File]::WriteAllText((Join-Path $UserDataDir 'update-result.json'), $line + "`n") } catch {}
+  }
   return $line
 }
 
