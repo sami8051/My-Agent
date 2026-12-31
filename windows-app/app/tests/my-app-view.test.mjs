@@ -156,8 +156,15 @@ test('the main process lays the view exactly over the measured page area and nev
   assert.match(main, /return \{ ok: false, reason: check\.reason \}/);
   const appPage = read('src/web/components/my-app-view.tsx');
   assert.equal(/Math\.round\(box\./.test(appPage), false, 'the page sends its measured values without rounding');
-  assert.match(appPage, /result\.ok === false && result\.reason !== 'stale'/);
+  assert.match(appPage, /result\.ok !== false \|\| result\.reason === 'stale'/);
+  assert.match(appPage, /now - refusedSinceRef\.current < 600/);
   assert.match(appPage, /The app could not be shown in this window\. Try again, or go back\./);
+  // A refused view shows Try again, and a window size change measures and tries again.
+  assert.match(appPage, /refusedErrorRef\.current = true/);
+  assert.match(appPage, /if \(status !== 'error' \|\| !refusedErrorRef\.current\) return;/);
+  assert.match(appPage, /window\.addEventListener\('resize', again\)/);
+  assert.match(appPage, /new ResizeObserver\(again\)/);
+  assert.equal(/__rectLog/.test(appPage), false, 'no debug log in the app view page');
   const rectSource = readFileSync(new URL('../my-apps-rect.mjs', import.meta.url), 'utf8');
   assert.match(rectSource, /export function roundAppViewRect/);
   assert.match(rectSource, /export function roundAppViewArea/);

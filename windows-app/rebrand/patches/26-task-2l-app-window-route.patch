@@ -161,10 +161,10 @@ index 4737f39..49dd7ad 100644
    }
 diff --git a/desktop/main/test-app-view.mjs b/desktop/main/test-app-view.mjs
 new file mode 100644
-index 0000000..3775d15
+index 0000000..4dab7fb
 --- /dev/null
 +++ b/desktop/main/test-app-view.mjs
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,550 @@
 +// Test-only scenario for the real window and the opened app view (TASK-2L).
 +// It runs only in a test-profile copy with the stand-in engine. It drives the
 +// real page, the real preload and the real main-process handlers, takes
@@ -496,9 +496,17 @@ index 0000000..3775d15
 +      const back = await page(`
 +        document.querySelector('[data-app-view-bar] button[aria-label="Back"]').click();
 +        await waitFor(() => location.pathname === '/' && !document.querySelector('[data-app-view-bar]'), 'back to the chat');
-+        await waitFor(() => document.activeElement && document.activeElement.matches('[data-app-focus="app-' + A.appId + '"]'), 'focus returns to the chat card');
-+        await sleep(200);
-+        return { path: location.pathname + location.search, focused: document.activeElement.getAttribute('data-app-focus') };
++        await sleep(700);
++        const active = document.activeElement;
++        const info = {
++          path: location.pathname + location.search,
++          focused: active ? active.getAttribute('data-app-focus') : null,
++          activeTag: active ? active.tagName + '.' + String(active.className).slice(0, 60) : null,
++          hasFocus: document.hasFocus(),
++          cardPresent: Boolean(document.querySelector('[data-app-focus="app-' + A.appId + '"]')),
++        };
++        if (info.focused !== 'app-' + A.appId) throw new Error('focus after chat Back: ' + JSON.stringify(info));
++        return info;
 +      `);
 +      await viewGone('view closed after the chat Back');
 +      await shot('05-back-to-chat.png');
@@ -642,7 +650,14 @@ index 0000000..3775d15
 +      const largeState = await viewWait(
 +        (s) => s.visible === true && s.bounds && s.bounds.width > small.bounds.width + 20,
 +        'view follows the large window',
-+      );
++      ).catch(async (error) => {
++        const m = await page(`return measure();`).catch(() => null);
++        const st = getViewState();
++        const errorText = await page(`return document.querySelector('.my-app-view-error')?.innerText || '';`).catch(() => '');
++        throw new Error(
++          `${error.message}; content=${JSON.stringify(window.getContentBounds())}; state=${JSON.stringify(st ? { visible: st.visible, bounds: st.bounds } : null)}; measured=${JSON.stringify(m)}; pageError=${JSON.stringify(errorText)}`,
++        );
++      });
 +      const largeInfo = await page(`return measure();`);
 +      const large = assertBounds(largeState, largeInfo, 'large window');
 +      await shot('11-large-window.png');
@@ -735,10 +750,19 @@ index d5f0fc4..7954b21 100644
 +  };
  }
 diff --git a/src/web/components/my-app-view.tsx b/src/web/components/my-app-view.tsx
-index af7fcc2..1d2ee95 100644
+index af7fcc2..61b66f0 100644
 --- a/src/web/components/my-app-view.tsx
 +++ b/src/web/components/my-app-view.tsx
-@@ -30,9 +30,26 @@ export function MyAppView({ id }: { id: string }) {
+@@ -23,6 +23,8 @@ export function MyAppView({ id }: { id: string }) {
+   const [menuOpen, setMenuOpen] = useState(false);
+   const [attempt, setAttempt] = useState(0);
+   const openedRef = useRef(false);
++  const refusedSinceRef = useRef(0);
++  const refusedErrorRef = useRef(false);
+ 
+   const leave = useCallback(() => {
+     const state = window.history.state;
+@@ -30,9 +32,26 @@ export function MyAppView({ id }: { id: string }) {
      const target = appViewBackTarget(state);
      if (target && window.history.length > 1) window.history.back();
      else navigate('/my-apps');
@@ -768,8 +792,11 @@ index af7fcc2..1d2ee95 100644
    }, []);
  
    useEffect(() => {
-@@ -80,7 +97,7 @@ export function MyAppView({ id }: { id: string }) {
+@@ -78,9 +97,10 @@ export function MyAppView({ id }: { id: string }) {
+     setStatus('opening');
+     setMessage('');
      openedRef.current = false;
++    refusedErrorRef.current = false;
      const stopClosed = bridge.apps.onClosed((value) => {
        if (cancelled || value.id !== id) return;
 -      if (value.reason === 'escape') {
@@ -777,7 +804,16 @@ index af7fcc2..1d2ee95 100644
          leave();
          return;
        }
-@@ -131,12 +148,20 @@ export function MyAppView({ id }: { id: string }) {
+@@ -118,7 +138,7 @@ export function MyAppView({ id }: { id: string }) {
+     };
+   }, [bridge, id, leave, attempt]);
+ 
+-  const pushRect = useCallback(() => {
++  const pushRect = useCallback((): void => {
+     if (!bridge || !openedRef.current) return;
+     const element = area.current;
+     if (!element) return;
+@@ -131,12 +151,33 @@ export function MyAppView({ id }: { id: string }) {
        .setRect({
          id,
          rect: {
@@ -792,16 +828,55 @@ index af7fcc2..1d2ee95 100644
          },
        })
 +      .then((result) => {
-+        if (result && result.ok === false && result.reason !== 'stale') {
-+          openedRef.current = false;
-+          void bridge.apps.close().catch(() => {});
-+          setStatus('error');
-+          setMessage('The app could not be shown in this window. Try again, or go back.');
++        if (!result || result.ok !== false || result.reason === 'stale') {
++          refusedSinceRef.current = 0;
++          return;
 +        }
++        // A window that is still resizing can give bad rectangles for a moment.
++        // Measure again until the layout is still; only a refusal that stays
++        // shows the error state.
++        const now = Date.now();
++        if (!refusedSinceRef.current) refusedSinceRef.current = now;
++        if (now - refusedSinceRef.current < 600) {
++          window.setTimeout(pushRect, 60);
++          return;
++        }
++        refusedSinceRef.current = 0;
++        openedRef.current = false;
++        refusedErrorRef.current = true;
++        void bridge.apps.close().catch(() => {});
++        setStatus('error');
++        setMessage('The app could not be shown in this window. Try again, or go back.');
 +      })
        .catch(() => {});
    }, [bridge, id]);
  
+@@ -172,6 +213,25 @@ export function MyAppView({ id }: { id: string }) {
+     };
+   }, [status, pushRect, menuOpen]);
+ 
++  // The refused area can become right when the window changes size, for example
++  // when the width crosses the point where the side menu becomes a top bar.
++  // While the error state offers "Try again", a size change measures and opens
++  // the app again.
++  useEffect(() => {
++    if (status !== 'error' || !refusedErrorRef.current) return;
++    const again = () => setAttempt((value) => value + 1);
++    window.addEventListener('resize', again);
++    window.visualViewport?.addEventListener('resize', again);
++    const element = area.current;
++    const observer = element ? new ResizeObserver(again) : null;
++    if (element && observer) observer.observe(element);
++    return () => {
++      window.removeEventListener('resize', again);
++      window.visualViewport?.removeEventListener('resize', again);
++      observer?.disconnect();
++    };
++  }, [status]);
++
+   function reload() {
+     setMenuOpen(false);
+     if (!bridge) return;
 diff --git a/src/web/lib/my-app-view.ts b/src/web/lib/my-app-view.ts
 index 22d4596..90ad678 100644
 --- a/src/web/lib/my-app-view.ts

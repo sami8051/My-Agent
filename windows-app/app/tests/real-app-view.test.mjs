@@ -380,6 +380,14 @@ test('the real packaged window opens an app, goes back every way, follows resize
     const done = await waitFor(() => fs.existsSync(resultFile), 200_000, 200);
     assert.equal(done, true, `the app did not write its app view results: ${running.output()}`);
     const result = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+    const startupLog = path.join(profile, 'profiles', 'local', 'logs', 'startup.log');
+    const refusalLog = fs.existsSync(startupLog)
+      ? fs
+          .readFileSync(startupLog, 'utf8')
+          .split('\n')
+          .filter((line) => line.includes('app view'))
+          .join('\n')
+      : '';
     assert.deepEqual(result.errors, [], `the stand-in app reported errors: ${JSON.stringify(result.errors)}`);
     assert.deepEqual(
       result.consoleErrors,
@@ -388,7 +396,11 @@ test('the real packaged window opens an app, goes back every way, follows resize
     );
     const view = result.appView;
     assert.ok(view, 'the app view scenario did not run');
-    assert.deepEqual(view.errors, [], `the app view scenario reported errors: ${JSON.stringify(view.errors)}`);
+    assert.deepEqual(
+      view.errors,
+      [],
+      `the app view scenario reported errors: ${JSON.stringify(view.errors)} | ${refusalLog}`,
+    );
     for (const step of view.steps) {
       assert.equal(step.ok, true, `${step.name}: ${step.error || 'failed'}`);
     }

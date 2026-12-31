@@ -248,7 +248,12 @@ async function prepare(state) {
   const patches = (await readdir(patchDir)).filter((name) => name.endsWith('.patch')).sort();
   if (!patches.length) fail('no patches in rebrand/patches');
   for (const patch of patches) {
-    run('git', ['apply', '--whitespace=nowarn', join(patchDir, patch)], { cwd: nodDir });
+    run('git', ['apply', '--whitespace=nowarn', join(patchDir, patch)], {
+      cwd: nodDir,
+      // Patches are written for the extracted tree. Keep Git from using a
+      // repository above this folder, which would skip their paths.
+      env: { ...process.env, GIT_CEILING_DIRECTORIES: appRoot },
+    });
   }
   // My Agent phone access and My apps modules ship inside the packaged main process.
   // The My apps service folder sits beside phone-access.mjs so defaultServerDir finds it.
@@ -327,6 +332,8 @@ async function web(state) {
     console.log('web: up to date');
     return;
   }
+  // Remove the old web build first so no stale hashed file stays in dist/web.
+  await rm(join(nodDir, 'dist', 'web'), { recursive: true, force: true });
   runPnpm(['run', 'build'], nodDir);
   state.web = state.prepare;
   await writeState(state);
