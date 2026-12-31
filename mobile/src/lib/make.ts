@@ -385,6 +385,32 @@ export function planJobCards(jobs: MediaJob[], messages: Array<Pick<Message, 'at
   return plans;
 }
 
+/** A job belongs to a turn when it began at most this long after the last message of that turn. */
+const JOB_TURN_MS = 15 * 60_000;
+
+/**
+ * The jobs that were asked for in one side chat. The media service does not know
+ * the chat, so the time decides: the job began after a question of the owner in
+ * this chat, before the next question, and while that turn was still going on.
+ */
+export function jobsOfChat(jobs: MediaJob[], messages: Array<Pick<Message, 'role' | 'createdAt'>>): MediaJob[] {
+  const sorted = messages
+    .map((message) => ({ role: message.role, at: Date.parse(message.createdAt) }))
+    .filter((message) => Number.isFinite(message.at))
+    .sort((a, b) => a.at - b.at);
+  return jobs.filter((job) => {
+    const at = Date.parse(job.createdAt);
+    let asked = -1;
+    sorted.forEach((message, index) => {
+      if (message.role === 'user' && message.at <= at) asked = index;
+    });
+    if (asked < 0) return false;
+    let last = asked;
+    while (sorted[last + 1]?.role === 'assistant') last += 1;
+    return at - sorted[last]!.at <= JOB_TURN_MS;
+  });
+}
+
 /** One notification when a job that took over 20 seconds is ready and the app is not in front. */
 export function jobsNeedingNotification(
   jobs: MediaJob[],
@@ -436,7 +462,7 @@ export function jobCostText(job: MediaJob): string {
 }
 
 export function jobStatusLine(job: MediaJob): string {
-  if (job.status === 'waiting') return 'Waiting for your yes';
+  if (job.status === 'waiting') return job.waitReason === 'connect' ? 'Waiting for OpenRouter' : 'Waiting for your yes';
   if (job.status === 'queued') return 'Waiting to start';
   if (job.status === 'running') return job.kind === 'video' ? 'Making the video' : 'Making the picture';
   if (job.status === 'done') return 'Done';

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { FSI, PDI, isolateBidi, ownerName, shortenNameEnd } from '../src/lib/bidi.ts';
+import { FSI, PDI, fitName, isolateBidi, ownerName, shortenNameEnd } from '../src/lib/bidi.ts';
 import { deleteChatQuestion, bulkDeleteSummary } from '../src/lib/chat-delete.ts';
 import { composerPlaceholder } from '../src/lib/chat-avatar.ts';
 import { deleteFileQuestion } from '../src/lib/files.ts';
@@ -50,4 +50,12 @@ test('names in English sentences carry isolates: message box, deletion questions
 
   const failed = bulkDeleteSummary([], [{ name: PERSIAN, reason: 'Try again.' }]);
   assert.ok(failed.includes(`${FSI}${PERSIAN}${PDI}:`));
+});
+
+test('a long Persian name is shortened to the width, with its first word whole', () => {
+  const name = 'یک کارت تبریک زیبا برای سال نو';
+  const narrow = fitName(name, 150, 16 * 1.3);
+  assert.ok(narrow.startsWith('یک کارت') && narrow.endsWith('…'));
+  assert.ok(narrow.length < fitName(name, 150, 16).length, 'larger letters, shorter name');
+  assert.equal(fitName(name, 600, 16), name);
 });

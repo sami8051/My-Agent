@@ -162,7 +162,9 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
   };
 
   const fileRetry = jobNeedsFileRetry(job);
-  const keyBlocked = mentionsKey(job.failure) || mentionsKey(job.note) || mentionsKey(error);
+  // The job waits for the connection and starts by itself after it: no price question before.
+  const waitsForConnection = job.status === 'waiting' && job.waitReason === 'connect';
+  const keyBlocked = waitsForConnection || mentionsKey(job.failure) || mentionsKey(job.note) || mentionsKey(error);
 
   const connectAndContinue = async () => {
     if (busy) return;
@@ -301,7 +303,7 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
               </Pressable>
             ) : null}
             <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-              <Pressable
+              {waitsForConnection ? null : <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={confirmLabel(confirmPrice)}
                 disabled={busy !== null}
@@ -309,7 +311,7 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
                 style={{ minHeight: 48, paddingHorizontal: spacing.lg, borderRadius: radii.card, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
               >
                 <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>{confirmLabel(confirmPrice)}</Text>
-              </Pressable>
+              </Pressable>}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="No"

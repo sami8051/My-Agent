@@ -14,6 +14,7 @@ import {
   modelCapabilities,
   modelPriceText,
   openRouterAuthUrl,
+  jobsOfChat,
   planJobCards,
   priceLine,
   type MediaEstimateAnswer,
@@ -165,6 +166,18 @@ test('a job and its message never show the same file twice', () => {
   assert.equal(planJobCards([running], withMedia)[0]!.hidden, false);
   const twice = planJobCards([done, done], []);
   assert.equal(twice.length, 1, 'the same job is listed once');
+});
+
+test('a side chat shows the jobs that were asked for there, and no others', () => {
+  const at = (minute: string) => `2026-12-31T16:${minute}:00.000Z`;
+  const say = (role: 'user' | 'assistant', minute: string) => ({ role, createdAt: at(minute) });
+  const chat = [say('assistant', '20'), say('user', '16'), say('assistant', '10'), say('user', '09'), say('user', '59')];
+  const shown = (minute: string) => jobsOfChat([job({ createdAt: at(minute) })], chat).length === 1;
+  assert.equal(shown('17'), true, 'asked at 16:16, card at 16:17');
+  assert.equal(shown('09'), true);
+  assert.equal(shown('05'), false, 'before the first question');
+  assert.equal(shown('45'), false, 'long after the answer: from another chat');
+  assert.equal(jobsOfChat([job({ createdAt: at('17') })], [say('assistant', '16')]).length, 0);
 });
 
 test('a job that took over 20 seconds notifies once when the app is not in front', () => {

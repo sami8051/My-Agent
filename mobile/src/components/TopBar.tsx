@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { router } from 'expo-router';
 import { Menu, MoreVertical, Settings, SquarePen } from 'lucide-react-native';
 
@@ -14,9 +14,9 @@ import { ModelPicker } from './ModelPicker';
 import { ChatSettingsForm, MainChatSettings } from './ChatSettings';
 import { useApp } from '../state/AppProvider';
 import { chatEntryRingState, topBarStatusLabel, type RingState } from '../lib/status';
-import { isPersianText } from '../lib/direction';
+import { directionStyle, isPersianText } from '../lib/direction';
 import { modelShortName } from '../lib/chat-avatar';
-import { ownerName } from '../lib/bidi';
+import { fitName, ownerName } from '../lib/bidi';
 import { headerLine, headerPictureLabel } from '../lib/status-words';
 import { CHAT_HEADER_HEIGHT, CHAT_HEADER_PICTURE } from '../lib/chat-header';
 import { useSideMenu } from './SideMenu';
@@ -167,6 +167,13 @@ export function TopBar({
         words: statusText,
       })
     : '';
+  const { width: windowWidth, fontScale } = useWindowDimensions();
+  const lineName = line.startsWith(titleText) ? titleText : line;
+  const lineRest = line.slice(lineName.length);
+  // The line stands between the buttons on both sides (100 dp each).
+  const letterSize = typeScale.caption.fontSize * fontScale;
+  const lineWidth = windowWidth - 200;
+  const nameWidth = lineWidth - Math.min(lineWidth * 0.65, lineRest.length * letterSize * 0.55);
   const pictureLabel = headerPictureLabel({ name: titleText, line });
   const openDetails = () => {
     if (onStatusPress) onStatusPress();
@@ -218,20 +225,30 @@ export function TopBar({
       onPress={openDetails}
       disabled={!onStatusPress}
       hitSlop={6}
-      style={{ maxWidth: '100%', minHeight: 20, justifyContent: 'center', flexShrink: 1 }}
+      style={{ maxWidth: '100%', minHeight: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', flexShrink: 1 }}
     >
+      {/* The name has its own piece: Android cuts a Persian name at the wrong end inside an English line. */}
       <Text
         numberOfLines={1}
-        accessibilityLiveRegion="polite"
         style={{
           ...typeScale.caption,
           color: colors.inkMuted,
           includeFontPadding: false,
-          textAlign: 'center',
+          writingDirection: directionStyle(titleText).writingDirection,
+          flexShrink: 1,
         }}
       >
-        {line}
+        {fitName(lineName, nameWidth, letterSize)}
       </Text>
+      {lineRest ? (
+        <Text
+          numberOfLines={1}
+          accessibilityLiveRegion="polite"
+          style={{ ...typeScale.caption, color: colors.inkMuted, includeFontPadding: false, maxWidth: '65%' }}
+        >
+          {lineRest}
+        </Text>
+      ) : null}
     </Pressable>
   );
 

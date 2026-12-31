@@ -24,7 +24,7 @@ import { SUGGESTION_HELLO } from '../../lib/suggestion-sync';
 import type { ScheduleIdea } from '../../api/types';
 import { JobCard } from '../../components/JobCard';
 import { BackgroundJobCard } from '../../components/BackgroundJobCard';
-import { planJobCards } from '../../lib/make';
+import { jobsOfChat, planJobCards } from '../../lib/make';
 import {
   extractAnswerAppLinks,
   linkedAppStatus,
@@ -680,12 +680,11 @@ function ChatContent() {
       message,
       at: message.createdAt,
     }));
-    // Made pictures and videos sit in the main chat at the time they were made.
-    if (!activeBotId) {
-      const plans = planJobCards(mediaJobs ?? [], messages).filter((plan) => !plan.hidden);
-      for (const plan of plans) {
-        result.push({ kind: 'job', key: `j:${plan.job.id}`, plan, at: plan.job.createdAt } as ChatRow & { at: string });
-      }
+    // The main chat lists every made picture and video, a side chat the ones asked for there.
+    const jobs = activeBotId ? jobsOfChat(mediaJobs ?? [], messages) : mediaJobs ?? [];
+    for (const plan of planJobCards(jobs, messages)) {
+      if (plan.hidden) continue;
+      result.push({ kind: 'job', key: `j:${plan.job.id}`, plan, at: plan.job.createdAt } as ChatRow & { at: string });
     }
     // Background jobs show one quiet card in the chat where they started.
     for (const task of appState?.tasks ?? []) {

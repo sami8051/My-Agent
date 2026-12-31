@@ -48,6 +48,15 @@ export function ownerName(name: string | null | undefined, maxChars = 0): string
   return `${FSI}${shown}${PDI}`;
 }
 
+/**
+ * A name shortened to what fits a width (dp) at a letter size (dp, with the
+ * phone's own letter scale). Android's own "…" drops the FIRST letters of a
+ * Persian name, so the name must be short enough before Android sees it.
+ */
+export function fitName(name: string | null | undefined, width: number, letterSize: number): string {
+  return shortenNameEnd(name, Math.max(4, Math.floor(width / (letterSize * 0.55))));
+}
+
 /** A name for display in its own slot: trimmed and shortened at its own end. */
 export function shortenNameEnd(name: string | null | undefined, maxChars: number): string {
   const clean = (name ?? '').trim();

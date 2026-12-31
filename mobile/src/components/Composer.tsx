@@ -8,6 +8,7 @@ import {
   Text,
   TextInput,
   View,
+  useWindowDimensions,
   type GestureResponderEvent,
 } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
@@ -44,6 +45,7 @@ import { allMessages, isAgentWorking } from '../lib/chat-state';
 import { replyAttachment } from '../lib/side-menu';
 import { formatTimer, truncate } from '../lib/format';
 import { directionStyle, isPersianText } from '../lib/direction';
+import { fitName } from '../lib/bidi';
 import { composerPlaceholder } from '../lib/chat-avatar';
 import { speechActionRowLabels, speechRowLayout } from '../lib/speech-row';
 import { EMPTY_CHAT_NOTE, composerChatName } from '../lib/chat-view';
@@ -266,6 +268,10 @@ export function Composer() {
     ? bots.find((bot) => bot.id === chat.activeBotId)?.name ?? 'Chat'
     : 'My Agent';
   const activeChatName = composerChatName({ composingChat, activeBotName: savedChatName });
+  // Its own piece of text: Android cuts a Persian name at the wrong end inside an English line.
+  const placeholderName = ready ? (activeChatName ?? '').trim() : '';
+  const { width: windowWidth, fontScale } = useWindowDimensions();
+  const letterSize = typeScale.message.fontSize * fontScale;
   const messagePlaceholder = ready ? composerPlaceholder(activeChatName) : 'Loading…';
 
   // A new chat and each chat own their attachments; leaving one drops them.
@@ -1317,28 +1323,33 @@ export function Composer() {
               {!draft ? (
                 <View
                   pointerEvents="none"
+                  accessible={false}
+                  importantForAccessibility="no-hide-descendants"
                   style={{
                     position: 'absolute',
                     top: spacing.sm,
                     left: spacing.md,
                     right: spacing.md,
+                    flexDirection: 'row',
                   }}
                 >
-                  <Text
-                    accessible={false}
-                    importantForAccessibility="no"
-                    numberOfLines={1}
-                    ellipsizeMode="tail"
-                    style={{
-                      ...typeScale.message,
-                      color: colors.inkMuted,
-                      fontFamily: isPersianText(messagePlaceholder) ? fonts.persian : fonts.body,
-                      writingDirection: directionStyle(messagePlaceholder).writingDirection,
-                      textAlign: directionStyle(messagePlaceholder).textAlign,
-                    }}
-                  >
-                    {messagePlaceholder}
+                  <Text style={{ ...typeScale.message, color: colors.inkMuted }}>
+                    {placeholderName ? 'Message ' : messagePlaceholder}
                   </Text>
+                  {placeholderName ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        ...typeScale.message,
+                        color: colors.inkMuted,
+                        fontFamily: isPersianText(placeholderName) ? fonts.persian : fonts.body,
+                        writingDirection: directionStyle(placeholderName).writingDirection,
+                        flexShrink: 1,
+                      }}
+                    >
+                      {fitName(placeholderName, windowWidth - 170 - letterSize * 4.5, letterSize)}
+                    </Text>
+                  ) : null}
                 </View>
               ) : null}
               <TextInput
