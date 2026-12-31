@@ -30,7 +30,7 @@ import { isImageMime } from '../../lib/picture';
 import { registerVideoRow } from '../../lib/video-row';
 import { isVideoFile, videoFromLibraryEntry, videoFromMediaFile } from '../../lib/video';
 import { mediaMetaForJob, mediaFileUrl, type MediaJob, type MediaJobFile } from '../../lib/make';
-import { VideoTile } from '../../components/VideoTile';
+import { ChatMedia } from '../../components/ChatMedia';
 import {
   APPS_EMPTY_TEXT,
   filterLibraryApps,
@@ -671,9 +671,9 @@ function LibraryContent() {
             />
           ) : item.file.kind === 'video' ? (
             <View style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.xs, borderTopWidth: hairline, borderColor: colors.line }}>
-              <VideoTile
-                compact
-                video={videoFromMediaFile(item.file, mediaMetaForJob(item.job, item.file.id), { baseUrl: serverUrl, origin: 'Library', botId: null })}
+              <ChatMedia
+                item={{ kind: 'video', video: videoFromMediaFile(item.file, mediaMetaForJob(item.job, item.file.id), { baseUrl: serverUrl, origin: 'Library', botId: null }) }}
+                fixedSize={{ width: 120, height: 72 }}
                 onPress={() => openMedia(item)}
               />
             </View>

@@ -161,16 +161,15 @@ test('failed message stays visible and can be retried with the same id', async (
   assert.equal(visibleOutgoing(state)[0]?.status, 'accepted');
 });
 
-test('queue keeps order and drops removed items', () => {
+test('there is no phone queue: outgoing messages post at once in any chat', () => {
   let state: ChatState = initialChatState;
-  state = chatReducer(state, { type: 'outgoing/enqueue', clientMessageId: 'a' });
-  state = chatReducer(state, { type: 'outgoing/enqueue', clientMessageId: 'b' });
-  state = chatReducer(state, { type: 'outgoing/enqueue', clientMessageId: 'a' });
-  assert.deepEqual(state.queue, ['a', 'b']);
-  state = chatReducer(state, { type: 'outgoing/dequeue', clientMessageId: 'a' });
-  assert.deepEqual(state.queue, ['b']);
-  state = chatReducer(state, { type: 'outgoing/remove', clientMessageId: 'b' });
-  assert.deepEqual(state.queue, []);
+  const item = createOutgoingText({ text: 'Now', threadId: 't1' }, { id: 'a' });
+  state = chatReducer(state, { type: 'outgoing/add', item });
+  assert.equal('queue' in state, false);
+  assert.equal(visibleOutgoing(state).length, 1);
+  assert.equal(visibleOutgoing(state)[0]?.status, 'sending');
+  state = chatReducer(state, { type: 'outgoing/remove', clientMessageId: 'a' });
+  assert.equal(visibleOutgoing(state).length, 0);
 });
 
 test('accepted outgoing is dropped when the saved message id arrives', () => {
@@ -181,7 +180,6 @@ test('accepted outgoing is dropped when the saved message id arrives', () => {
   state = chatReducer(state, { type: 'outgoing/update', item });
   state = chatReducer(state, { type: 'state', state: appState({ messages: [message('m9', 'user', 'Hi')] }) });
   assert.equal(state.outgoing.length, 0);
-  assert.equal(state.queue.length, 0);
 });
 
 test('pending approvals and questions are detected', () => {
@@ -232,7 +230,7 @@ function activityItem(turnId: string, overrides: Partial<Activity> = {}): Activi
   };
 }
 
-test('bots keep their own messages, drafts and outgoing queue', () => {
+test('bots keep their own messages, drafts and outgoing items', () => {
   let state = chatReducer(initialChatState, { type: 'state', state: appState({ messages: [message('m1', 'user', 'Main')] }) });
   state = chatReducer(state, { type: 'draft', text: 'Main draft' });
   state = chatReducer(state, { type: 'switchChat', botId: 'bot1' });
@@ -263,7 +261,7 @@ test('turns and activity are filtered per chat and background work stays out of 
     { id: 't2', status: 'running', source: 'user', createdAt: '2026-01-01T00:00:00.000Z', botId: 'bot1' },
     { id: 't3', status: 'running', source: 'schedule', createdAt: '2026-01-01T00:00:00.000Z' },
   ];
-  assert.deepEqual(turnsForChat(turns, null).map((turn) => turn.id), ['t1', 't3']);
+  assert.deepEqual(turnsForChat(turns, null).map((turn) => turn.id), ['t1']);
   assert.deepEqual(turnsForChat(turns, 'bot1').map((turn) => turn.id), ['t2']);
   const items: Activity[] = [
     activityItem('t1'),
@@ -426,26 +424,20 @@ test('a decision started in chat A updates and releases in chat A while chat B i
   assert.equal(state.outgoing.some((entry) => entry.clientMessageId === 'd2'), false);
 });
 
-test('a queued item started in chat A is flushed in chat A while chat B is open', () => {
+test('an item started in chat A stays in chat A while chat B is open', () => {
   let state = chatReducer(initialChatState, { type: 'state', state: appState() });
-  const queued = { ...createOutgoingText({ text: 'Later', threadId: 't1' }, { id: 'q1' }), chat: 'main', status: 'queued' as const };
-  state = chatReducer(state, { type: 'outgoing/add', item: queued, chat: 'main' });
-  state = chatReducer(state, { type: 'outgoing/enqueue', clientMessageId: 'q1', chat: 'main' });
+  const item = { ...createOutgoingText({ text: 'Now', threadId: 't1' }, { id: 'q1' }), chat: 'main' };
+  state = chatReducer(state, { type: 'outgoing/add', item, chat: 'main' });
   state = chatReducer(state, { type: 'switchChat', botId: 'bot1' });
-  state = chatReducer(state, { type: 'outgoing/dequeue', clientMessageId: 'q1', chat: 'main' });
-  const sending = { ...queued, status: 'sending' as const };
-  state = chatReducer(state, { type: 'outgoing/update', item: sending, chat: 'main' });
   state = chatReducer(state, {
     type: 'outgoing/update',
-    item: { ...sending, status: 'accepted', serverMessageId: 'm1', turnId: 'turnQ' },
+    item: { ...item, status: 'accepted', serverMessageId: 'm1', turnId: 'turnQ' },
     chat: 'main',
   });
   assert.equal(state.activeBotId, 'bot1');
-  assert.deepEqual(state.queue, []);
   assert.deepEqual(state.workingTurnIds, []);
   assert.equal(state.outgoing.length, 0);
   state = chatReducer(state, { type: 'switchChat', botId: null });
-  assert.deepEqual(state.queue, []);
   assert.equal(visibleOutgoing(state)[0]?.status, 'accepted');
   assert.deepEqual(state.workingTurnIds, ['turnQ']);
 });

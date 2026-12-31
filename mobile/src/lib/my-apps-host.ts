@@ -816,9 +816,9 @@ export function buildHostPageDetails(options: HostPageOptions): BuiltHostPage {
     `<!doctype html><html><head>` +
     `<meta http-equiv="Content-Security-Policy" content="${escapeCspAttribute(hostCsp)}">` +
     `<meta http-equiv="x-dns-prefetch-control" content="off">` +
-    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-    `<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:${options.background}}` +
-    `iframe{display:block;width:100%;height:100%;border:0;background:transparent}</style>` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">` +
+    `<style>html,body{margin:0;padding:0;width:100%;max-width:100vw;height:100%;overflow:hidden;background:${options.background}}` +
+    `iframe{display:block;width:100%;max-width:100%;height:100%;border:0;background:transparent}</style>` +
     `</head><body>` +
     `<iframe id="page" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" src="about:blank" srcdoc="${srcdoc}"></iframe>` +
     `<script>${HOST_SCRIPT}</script>` +

@@ -1,4 +1,4 @@
-// Chat data reducer: server state, older pages, outgoing messages, queue,
+// Chat data reducer: server state, older pages, outgoing messages,
 // decisions, draft and reply target. Each chat (the main chat and each bot)
 // keeps its own bucket; top-level fields mirror the open chat.
 
@@ -10,7 +10,7 @@ export type DecisionKind = 'approved' | 'declined' | 'answered';
 
 export interface DecisionEntry {
   clientMessageId: string;
-  status: 'sending' | 'queued' | 'failed' | 'accepted';
+  status: 'sending' | 'failed' | 'accepted';
   error?: string;
   errorKind?: string;
   decision: DecisionKind;
@@ -28,8 +28,6 @@ export interface ChatBucket {
   hasEarlierState: boolean;
   chatClearedAt: string | null;
   outgoing: Outgoing[];
-  /** clientMessageIds waiting for the agent to finish. */
-  queue: string[];
   /** Message ids where the owner tapped Approve, Decline or sent choices. */
   lockedDecisions: Record<string, DecisionKind>;
   /** Outgoing decision item per card message. */
@@ -37,6 +35,8 @@ export interface ChatBucket {
   draft: string;
   replyToId: string | null;
   workingTurnIds: string[];
+  /** When a working turn id first went missing from server state. */
+  missingTurnSince: Record<string, number>;
 }
 
 export interface CreatedBot {
@@ -72,12 +72,12 @@ export const emptyBucket: ChatBucket = {
   hasEarlierState: false,
   chatClearedAt: null,
   outgoing: [],
-  queue: [],
   lockedDecisions: {},
   decisions: {},
   draft: '',
   replyToId: null,
   workingTurnIds: [],
+  missingTurnSince: {},
 };
 
 export const initialChatState: ChatState = {
@@ -146,17 +146,17 @@ export function bucketOf(state: ChatState): ChatBucket {
     hasEarlierState: state.hasEarlierState,
     chatClearedAt: state.chatClearedAt,
     outgoing: state.outgoing,
-    queue: state.queue,
     lockedDecisions: state.lockedDecisions,
     decisions: state.decisions,
     draft: state.draft,
     replyToId: state.replyToId,
     workingTurnIds: state.workingTurnIds,
+    missingTurnSince: state.missingTurnSince,
   };
 }
 
 export type ChatAction =
-  | { type: 'state'; state: AppState; seq?: number }
+  | { type: 'state'; state: AppState; seq?: number; now?: number }
   | { type: 'botCreated'; bot: Bot; seq: number }
   | { type: 'botUpdated'; bot: Bot }
   | { type: 'botDeleted'; botId: string; seq?: number }
@@ -166,25 +166,66 @@ export type ChatAction =
   | { type: 'outgoing/add'; item: Outgoing; chat?: string }
   | { type: 'outgoing/update'; item: Outgoing; chat?: string }
   | { type: 'outgoing/remove'; clientMessageId: string; chat?: string }
-  | { type: 'outgoing/enqueue'; clientMessageId: string; chat?: string }
-  | { type: 'outgoing/dequeue'; clientMessageId: string; chat?: string }
   | { type: 'decision/start'; messageId: string; decision: DecisionKind; item: Outgoing; chat?: string }
   | { type: 'decision/release'; messageId: string; chat?: string }
   | { type: 'draft'; text: string }
   | { type: 'replyTo'; messageId: string | null }
   | { type: 'activity'; items: Activity[] }
+  | { type: 'working/prune'; now?: number; chat?: string }
+  | { type: 'working/lost' }
   | { type: 'reset'; draft?: string };
 
-/** Turns that belong to one chat. */
+/** A turn of the chat itself: an owner message (or its resume). Background job and schedule turns stay out. */
+export function isChatTurn(turn: Turn): boolean {
+  if (turn.background === true) return false;
+  return turn.source === 'user' || turn.source === 'resume';
+}
+
+/** Turns that belong to one chat and are answers in that chat. */
 export function turnsForChat(turns: Turn[], botId: string | null): Turn[] {
-  if (!botId) return turns.filter((turn) => !turn.botId);
-  return turns.filter((turn) => turn.botId === botId);
+  const own = botId ? turns.filter((turn) => turn.botId === botId) : turns.filter((turn) => !turn.botId);
+  return own.filter(isChatTurn);
 }
 
 /** Activity items that belong to one chat. Background and schedule work stays out of chat. */
 export function activityForChat(items: Activity[], botId: string | null): Activity[] {
-  if (!botId) return items.filter((item) => !item.botId && !item.background && !item.scheduleId);
-  return items.filter((item) => item.botId === botId);
+  return items.filter(
+    (item) =>
+      (botId ? item.botId === botId : !item.botId) && !item.background && !item.scheduleId,
+  );
+}
+
+/** An unknown working turn id ends after this long. */
+export const UNKNOWN_TURN_GRACE_MS = 10_000;
+
+/**
+ * Keeps only working turns that belong to the chat itself. A known turn follows
+ * the server state: finished, failed, cancelled or background turns go at once.
+ * A turn still missing from server state goes after UNKNOWN_TURN_GRACE_MS.
+ */
+export function pruneWorkingTurnIds(
+  ids: string[],
+  turns: Turn[],
+  missingSince: Record<string, number>,
+  now: number,
+): { ids: string[]; missingSince: Record<string, number> } {
+  if (!ids.length) return { ids: [], missingSince: {} };
+  const byId = new Map(turns.map((turn) => [turn.id, turn]));
+  const kept: string[] = [];
+  const nextMissing: Record<string, number> = {};
+  for (const id of ids) {
+    const turn = byId.get(id);
+    if (turn) {
+      if (TERMINAL_TURN_STATUSES.has(turn.status) || !isChatTurn(turn)) continue;
+      kept.push(id);
+      continue;
+    }
+    const since = missingSince[id] ?? now;
+    if (now - since >= UNKNOWN_TURN_GRACE_MS) continue;
+    kept.push(id);
+    nextMissing[id] = since;
+  }
+  return { ids: kept, missingSince: nextMissing };
 }
 
 function mergeOlder(earlier: Message[], added: Message[]): Message[] {
@@ -296,7 +337,6 @@ function removeOutgoing(bucket: ChatBucket, clientMessageId: string): ChatBucket
   return {
     ...bucket,
     outgoing,
-    queue: bucket.queue.filter((id) => id !== clientMessageId),
     decisions,
     lockedDecisions,
   };
@@ -338,7 +378,6 @@ function releaseDecision(bucket: ChatBucket, messageId: string): ChatBucket {
     outgoing: entry
       ? bucket.outgoing.filter((item) => item.clientMessageId !== entry.clientMessageId)
       : bucket.outgoing,
-    queue: entry ? bucket.queue.filter((id) => id !== entry.clientMessageId) : bucket.queue,
   };
 }
 
@@ -378,7 +417,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
             ]
           : state.deletedBots.filter((entry) => entry.id !== action.botId);
       const buckets = { ...state.buckets };
-      // Remove the deleted chat's bucket (queued messages, outgoing, draft) even when it is not open.
+      // Remove the deleted chat's bucket (outgoing, draft) even when it is not open.
       delete buckets[chatKey(action.botId)];
       if (state.activeBotId !== action.botId) {
         return { ...state, bots, createdBots, deletedBots, buckets };
@@ -440,6 +479,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     }
     case 'state': {
       const next = action.state;
+      const now = action.now ?? Date.now();
       const stateSeq = action.seq ?? Number.POSITIVE_INFINITY;
       const botMerge = mergeServerBots(
         next.bots,
@@ -453,7 +493,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const deletedBots = botMerge.deleted;
       if (next.threadId !== state.threadId && state.threadId) {
         // A different chat thread: start again and keep the current draft.
-        const fresh = applyMainBucket(emptyBucket, next);
+        const fresh = applyMainBucket(emptyBucket, next, now);
         return {
           ...initialChatState,
           ...fresh,
@@ -465,15 +505,15 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         };
       }
       if (state.activeBotId) {
-        const main = applyMainBucket(state.buckets.main ?? emptyBucket, next);
+        const main = applyMainBucket(state.buckets.main ?? emptyBucket, next, now);
         const turns = turnsForChat(next.turns, state.activeBotId);
         const activity = activityForChat(next.activity ?? state.activity, state.activeBotId);
-        const turnById = new Map(next.turns.map((turn) => [turn.id, turn]));
-        const working = state.workingTurnIds.filter((id) => {
-          const turn = turnById.get(id);
-          if (!turn) return true;
-          return !TERMINAL_TURN_STATUSES.has(turn.status);
-        });
+        const pruned = pruneWorkingTurnIds(
+          state.workingTurnIds,
+          next.turns,
+          state.missingTurnSince,
+          now,
+        );
         let merged: ChatState = {
           ...state,
           threadId: next.threadId,
@@ -482,13 +522,14 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           activity,
           llmReady: next.configuration?.llmReady ?? state.llmReady,
           chatClearedAt: next.chatClearedAt ?? null,
-          workingTurnIds: working,
+          workingTurnIds: pruned.ids,
+          missingTurnSince: pruned.missingSince,
           buckets: { ...state.buckets, main },
         };
         merged = releaseResolvedDecisions(merged, merged.stateMessages);
         return { ...merged, bots, createdBots, deletedBots };
       }
-      const main = applyMainBucket(state, next);
+      const main = applyMainBucket(state, next, now);
       const activeKey = chatKey(null);
       const buckets = activeKey in state.buckets ? { ...state.buckets, [activeKey]: main } : state.buckets;
       return {
@@ -521,7 +562,6 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         earlierMessages: earlier,
         hasEarlierState: action.hasMore || earlier.length > 0,
         outgoing,
-        queue: state.queue.filter((id) => live.has(id)),
         decisions,
         lockedDecisions,
       };
@@ -540,17 +580,26 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return withBucket(state, action.chat, (bucket) => updateOutgoing(bucket, action.item));
     case 'outgoing/remove':
       return withBucket(state, action.chat, (bucket) => removeOutgoing(bucket, action.clientMessageId));
-    case 'outgoing/enqueue':
-      return withBucket(state, action.chat, (bucket) =>
-        bucket.queue.includes(action.clientMessageId)
-          ? bucket
-          : { ...bucket, queue: [...bucket.queue, action.clientMessageId] },
-      );
-    case 'outgoing/dequeue':
-      return withBucket(state, action.chat, (bucket) => ({
+    case 'working/lost':
+      return withBucket(state, undefined, (bucket) => ({
         ...bucket,
-        queue: bucket.queue.filter((id) => id !== action.clientMessageId),
+        workingTurnIds: [],
+        missingTurnSince: {},
+        // A lost connection ends the shown work; the next server state is the truth.
+        turns: bucket.turns.filter((turn) => TERMINAL_TURN_STATUSES.has(turn.status)),
       }));
+    case 'working/prune':
+      return withBucket(state, action.chat, (bucket) => {
+        const key = action.chat ?? chatKey(state.activeBotId);
+        const turns = key === chatKey(state.activeBotId) ? state.turns : bucket.turns;
+        const pruned = pruneWorkingTurnIds(
+          bucket.workingTurnIds,
+          turns,
+          bucket.missingTurnSince,
+          action.now ?? Date.now(),
+        );
+        return { ...bucket, workingTurnIds: pruned.ids, missingTurnSince: pruned.missingSince };
+      });
     case 'decision/start':
       return withBucket(state, action.chat, (bucket) =>
         startDecision(bucket, action.messageId, action.decision, action.item),
@@ -568,15 +617,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
   }
 }
 
-function applyMainBucket(bucket: ChatBucket, next: AppState): ChatBucket {
+function applyMainBucket(bucket: ChatBucket, next: AppState, now: number): ChatBucket {
   const merged = applyMainState(bucket, next);
   const messageIds = new Set([...merged.earlierMessages, ...next.messages].map((message) => message.id));
-  const turnById = new Map(next.turns.map((turn) => [turn.id, turn]));
-  const working = merged.workingTurnIds.filter((id) => {
-    const turn = turnById.get(id);
-    if (!turn) return true;
-    return !TERMINAL_TURN_STATUSES.has(turn.status);
-  });
+  const pruned = pruneWorkingTurnIds(merged.workingTurnIds, next.turns, bucket.missingTurnSince, now);
+  const working = pruned.ids;
   const outgoing = merged.outgoing.filter(
     (item) => !(item.status === 'accepted' && item.serverMessageId && messageIds.has(item.serverMessageId)),
   );
@@ -590,8 +635,8 @@ function applyMainBucket(bucket: ChatBucket, next: AppState): ChatBucket {
   const cleaned: ChatBucket = {
     ...merged,
     workingTurnIds: working,
+    missingTurnSince: pruned.missingSince,
     outgoing,
-    queue: merged.queue.filter((id) => live.has(id)),
     decisions,
     lockedDecisions,
   };
@@ -603,11 +648,6 @@ function applyMainState(state: ChatBucket, next: AppState): ChatBucket {
     (older) => !next.messages.some((message) => message.id === older.id),
   );
   const working = [...state.workingTurnIds];
-  for (const turn of turnsForChat(next.turns, null)) {
-    if (turn.status === 'queued' || turn.status === 'running') continue;
-    const index = working.indexOf(turn.id);
-    if (index !== -1 && TERMINAL_TURN_STATUSES.has(turn.status)) working.splice(index, 1);
-  }
   return {
     ...emptyBucket,
     ...localFields(state),
@@ -626,13 +666,13 @@ function applyMainState(state: ChatBucket, next: AppState): ChatBucket {
 function localFields(state: ChatBucket): Partial<ChatBucket> {
   return {
     outgoing: state.outgoing,
-    queue: state.queue,
     lockedDecisions: state.lockedDecisions,
     decisions: state.decisions,
     draft: state.draft,
     replyToId: state.replyToId,
     earlierMessages: state.earlierMessages,
     workingTurnIds: state.workingTurnIds,
+    missingTurnSince: state.missingTurnSince,
     llmReady: state.llmReady,
   };
 }

@@ -220,10 +220,19 @@ test('Use in all chats reports changed, unchanged and failed separately', () => 
 });
 
 test('the chat list row and the chat header use one status function', () => {
+  // bot.status working alone can come from a background job: the row is not working.
   const working = bot('b1', { name: 'B', status: 'working' });
   const s1 = state({ bots: [working] });
   const chat1 = chatReducer(initialChatState, { type: 'state', state: s1 });
-  assert.equal(chatEntryRingState({ bot: working, appState: s1, chat: chat1, busy: false }), 'working');
+  assert.equal(chatEntryRingState({ bot: working, appState: s1, chat: chat1, busy: false }), 'done');
+  const s1Turn = state({
+    bots: [working],
+    turns: [{ id: 'tb1', status: 'running', source: 'user', createdAt: '', botId: 'b1' }],
+  });
+  let chat1b = chatReducer(initialChatState, { type: 'state', state: s1Turn });
+  chat1b = chatReducer(chat1b, { type: 'switchChat', botId: 'b1' });
+  chat1b = chatReducer(chat1b, { type: 'state', state: s1Turn });
+  assert.equal(chatEntryRingState({ bot: working, appState: s1Turn, chat: chat1b, busy: false }), 'working');
 
   const needs = bot('b2', { name: 'Needs', status: 'needs_you', question: 'Which?' });
   const s2 = state({ bots: [needs] });

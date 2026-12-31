@@ -1,16 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { router } from 'expo-router';
+import * as Clipboard from 'expo-clipboard';
+import { EllipsisVertical, Copy } from 'lucide-react-native';
 
 import { useTheme } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, type as typeScale } from '../theme/tokens';
 import { useApp } from '../state/AppProvider';
 import { MyAppsError } from '../api/client';
 import { alert } from '../lib/alert';
+import { toast } from '../lib/toast';
 import { truncate } from '../lib/format';
-import { PictureImage } from './PictureImage';
-import { VideoTile } from './VideoTile';
+import { ChatMedia, ChatMediaGrid, MakingPicture } from './ChatMedia';
+import { FloatingMenu } from './FloatingMenu';
+import { IconButton, Sheet } from './ui';
+import { MediaModelChooserSheet, useMediaModels } from './MediaModels';
 import { Ring } from './Ring';
+import { connectOpenRouterNow } from '../lib/openrouter-connect';
+import { mediaRatio } from '../lib/image-viewer';
 import { registerPictureRow } from '../lib/picture-row';
 import { registerVideoRow } from '../lib/video-row';
 import { videoFromMediaFile } from '../lib/video';
@@ -41,8 +48,16 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
   const { colors } = useTheme();
   const { api, serverUrl, refreshMediaJobs, fillComposer, openChat } = useApp();
   const [now, setNow] = useState(() => Date.now());
-  const [busy, setBusy] = useState<'confirm' | 'stop' | 'no' | 'retry' | null>(null);
+  const [busy, setBusy] = useState<'confirm' | 'stop' | 'no' | 'retry' | 'connect' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const media = useMediaModels();
+  const knownRatio = useMemo(() => {
+    const shape = job.choices?.aspectRatio ?? job.choices?.aspect_ratio ?? job.choices?.shape;
+    return mediaRatio(shape);
+  }, [job.choices]);
   const [confirmPrice, setConfirmPrice] = useState<{ known: boolean; estimateUsd: number | null }>(() => ({
     known: job.estimateKnown,
     estimateUsd: job.estimateUsd,
@@ -147,6 +162,32 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
   };
 
   const fileRetry = jobNeedsFileRetry(job);
+  const keyBlocked = mentionsKey(job.failure) || mentionsKey(job.note) || mentionsKey(error);
+
+  const connectAndContinue = async () => {
+    if (busy) return;
+    setBusy('connect');
+    setError(null);
+    try {
+      const connected = await connectOpenRouterNow(api);
+      if (!connected) {
+        setBusy(null);
+        setError('OpenRouter is not connected. Try again.');
+        return;
+      }
+      await refreshMediaJobs();
+      if (job.status === 'failed' && keyBlocked) {
+        // The same request goes on by itself: no retyping.
+        await api.retryMediaJob(job.id);
+        await refreshMediaJobs();
+      }
+      await media.reload();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not connect OpenRouter. Try again.');
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const tryAgain = async () => {
     if (busy) return;
@@ -222,6 +263,11 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
             {job.kind === 'video' ? 'Video' : 'Picture'} · {modelNames[job.model] || job.model}
           </Text>
           <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{jobStatusLine(job)}</Text>
+          <IconButton
+            label="Picture actions"
+            onPress={() => setMenuOpen(true)}
+            icon={<EllipsisVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
+          />
         </View>
         <Text
           style={{
@@ -239,14 +285,15 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
           <View style={{ gap: spacing.sm }}>
             <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{priceLine(confirmPrice)}</Text>
             {error ? <Text style={{ ...typeScale.caption, color: colors.error }}>{error}</Text> : null}
-            {mentionsKey(error) ? (
+            {keyBlocked ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Connect OpenRouter"
-                onPress={() => router.push('/media-settings?connect=1')}
-                style={{ minHeight: 48, alignSelf: 'flex-start', paddingHorizontal: spacing.lg, borderRadius: radii.card, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' }}
+                disabled={busy !== null}
+                onPress={() => void connectAndContinue()}
+                style={{ minHeight: 48, alignSelf: 'flex-start', paddingHorizontal: spacing.lg, borderRadius: radii.card, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
               >
-                <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>Connect OpenRouter</Text>
+                <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>{busy === 'connect' ? 'Connecting…' : 'Connect OpenRouter'}</Text>
               </Pressable>
             ) : null}
             <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
@@ -274,8 +321,11 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
 
         {job.status === 'running' || job.status === 'queued' ? (
           <View style={{ gap: spacing.sm }}>
+            {job.kind === 'picture' ? (
+              <MakingPicture knownRatio={knownRatio} createdAt={job.createdAt} now={now} />
+            ) : null}
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-              <Ring state="working" size={18} decorative />
+              {job.kind === 'picture' ? null : <Ring state="working" size={18} decorative />}
               <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{elapsedText(job.createdAt, now)}</Text>
               {typeof job.progress === 'number' && job.progress > 0 ? (
                 <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{Math.round(job.progress * 100)}%</Text>
@@ -303,14 +353,15 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
             <Text style={{ ...typeScale.secondary, color: colors.ink }}>{job.failure || (job.status === 'stopped' ? 'It was stopped.' : 'It did not finish.')}</Text>
             {jobCostText(job) ? <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{jobCostText(job)}</Text> : null}
             {error ? <Text style={{ ...typeScale.caption, color: colors.error }}>{error}</Text> : null}
-            {mentionsKey(error) ? (
+            {keyBlocked ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Connect OpenRouter"
-                onPress={() => router.push('/media-settings?connect=1')}
-                style={{ minHeight: 48, alignSelf: 'flex-start', paddingHorizontal: spacing.lg, borderRadius: radii.card, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' }}
+                disabled={busy !== null}
+                onPress={() => void connectAndContinue()}
+                style={{ minHeight: 48, alignSelf: 'flex-start', paddingHorizontal: spacing.lg, borderRadius: radii.card, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', opacity: busy ? 0.6 : 1 }}
               >
-                <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>Connect OpenRouter</Text>
+                <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>{busy === 'connect' ? 'Connecting…' : 'Connect OpenRouter'}</Text>
               </Pressable>
             ) : null}
             <Pressable
@@ -328,17 +379,28 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
 
         {job.status === 'done' ? (
           <View style={{ gap: spacing.sm }}>
-            {pictures.map((picture) => (
-              <PictureImage
-                key={picture.id}
-                picture={picture}
-                height={200}
-                onPress={() => openPicture(picture, pictures)}
+            {pictures.length > 1 ? (
+              <ChatMediaGrid pictures={pictures} knownRatioFor={() => knownRatio} onPress={(picture) => openPicture(picture, pictures)} />
+            ) : null}
+            {pictures.length === 1 ? (
+              <ChatMedia
+                item={{ kind: 'picture', picture: pictures[0]! }}
+                knownRatio={knownRatio}
+                fadeIn
+                onPress={() => openPicture(pictures[0]!, pictures)}
               />
-            ))}
+            ) : null}
             {videoFiles.map((file) => {
               const video = videoFromMediaFile(file, mediaMetaForJob(job, file.id), context);
-              return <VideoTile key={file.id} video={video} width="100%" height={180} onPress={() => openVideo(video.id)} />;
+              return (
+                <ChatMedia
+                  key={file.id}
+                  item={{ kind: 'video', video }}
+                  knownRatio={knownRatio}
+                  fadeIn
+                  onPress={() => openVideo(video.id)}
+                />
+              );
             })}
             {pictures.length === 0 && videoFiles.length === 0 ? (
               <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Done, but no file came back.</Text>
@@ -351,6 +413,53 @@ export function JobCard({ plan }: { plan: JobCardPlan }) {
           <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Not sure it finished. It will show here when it does.</Text>
         ) : null}
       </View>
+
+      <FloatingMenu
+        visible={menuOpen}
+        onClose={() => setMenuOpen(false)}
+        title="Picture and video actions"
+        items={[
+          {
+            key: 'change-model',
+            label: 'Change model',
+            Icon: EllipsisVertical,
+            onPress: () => setModelOpen(true),
+          },
+          {
+            key: 'prompt',
+            label: 'Prompt',
+            Icon: Copy,
+            onPress: () => setPromptOpen(true),
+          },
+        ]}
+      />
+
+      <Sheet visible={promptOpen} onClose={() => setPromptOpen(false)} title="Prompt">
+        <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.lg, gap: spacing.md }}>
+          <ScrollView style={{ maxHeight: 460 }}>
+            <Text selectable style={{ ...typeScale.message, color: colors.ink }}>
+              {job.prompt}
+            </Text>
+          </ScrollView>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Copy prompt"
+            onPress={() => {
+              void Clipboard.setStringAsync(job.prompt).then(() => toast('Prompt copied.'));
+            }}
+            style={{ minHeight: 48, alignSelf: 'flex-start', paddingHorizontal: spacing.lg, borderRadius: radii.card, borderWidth: hairline, borderColor: colors.line, alignItems: 'center', justifyContent: 'center' }}
+          >
+            <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>Copy</Text>
+          </Pressable>
+        </View>
+      </Sheet>
+
+      <MediaModelChooserSheet
+        visible={modelOpen}
+        kind={job.kind}
+        state={media}
+        onClose={() => setModelOpen(false)}
+      />
     </View>
   );
 }

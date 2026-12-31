@@ -20,7 +20,7 @@ export const CHOICE_STATUS_TEXT: Record<Exclude<QuestionState, 'open' | 'sending
 
 export interface QuestionStateInput {
   message: Message;
-  decision?: { status: 'queued' | 'sending' | 'accepted' | 'failed' } | null;
+  decision?: { status: 'sending' | 'accepted' | 'failed' } | null;
   legacyLocked?: 'answered' | 'approved' | 'declined' | null;
   dismissed?: boolean;
   now: number;
@@ -29,7 +29,7 @@ export interface QuestionStateInput {
 /** State of one question card from server data and local send state. */
 export function questionState(input: QuestionStateInput): QuestionState {
   const { message, decision, legacyLocked, dismissed, now } = input;
-  if (decision?.status === 'sending' || decision?.status === 'queued') return 'sending';
+  if (decision?.status === 'sending') return 'sending';
   if (decision?.status === 'accepted') return 'answered';
   if (dismissed) return 'dismissed';
   if (legacyLocked === 'answered') return 'answered';

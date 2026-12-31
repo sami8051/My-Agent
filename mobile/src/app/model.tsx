@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Modal,
+  Pressable,
   RefreshControl,
   Text,
   View,
@@ -32,6 +34,9 @@ import { alert } from '../lib/alert';
 import { formatModelPrice } from '../lib/format';
 import { titleCase } from '../lib/format';
 import { ModelPicker } from '../components/ModelPicker';
+import { MediaModelChooserSheet, MediaModelRow, useMediaModels } from '../components/MediaModels';
+import { ChevronRight } from 'lucide-react-native';
+import type { MediaKind } from '../lib/make';
 import { bulkModelReport, bulkModelSentence, chatsNeedingModel, sameModelSelection } from '../lib/chat-avatar';
 
 const methodLabels: Record<string, string> = {
@@ -71,6 +76,9 @@ function ModelScreen() {
   const [bulkRunning, setBulkRunning] = useState(false);
   const [oauthStarting, setOauthStarting] = useState(false);
   const [attempt, setAttempt] = useState<string | null>(null);
+  const [chatPicker, setChatPicker] = useState(false);
+  const [mediaKind, setMediaKind] = useState<MediaKind | null>(null);
+  const media = useMediaModels();
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const attemptRef = useRef<string | null>(null);
   const mounted = useRef(true);
@@ -255,7 +263,7 @@ function ModelScreen() {
   if (models === null && !error) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top', 'left', 'right', 'bottom']}>
-        <ScreenHeader title="Model" onBack={goBackSafe} />
+        <ScreenHeader title="Models" onBack={goBackSafe} />
         {header}
         <SkeletonRows rows={6} />
       </SafeAreaView>
@@ -265,7 +273,7 @@ function ModelScreen() {
   if (models === null) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top', 'left', 'right', 'bottom']}>
-        <ScreenHeader title="Model" onBack={goBackSafe} />
+        <ScreenHeader title="Models" onBack={goBackSafe} />
         <ErrorState message={error ?? 'Could not load models.'} onRetry={() => void load()} />
       </SafeAreaView>
     );
@@ -407,7 +415,7 @@ function ModelScreen() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top', 'left', 'right', 'bottom']}>
-      <ScreenHeader title="Model" onBack={goBackSafe} />
+      <ScreenHeader title="Models" onBack={goBackSafe} />
       {!online ? <OfflineBar onRetry={() => void refreshNow()} /> : null}
       <KeyboardAvoider>
         <ModelPicker
@@ -416,7 +424,33 @@ function ModelScreen() {
           savingKey={savingKey}
           disabled={Boolean(savingKey) || bulkRunning}
           onSelect={(selection) => void choose(selection)}
-          listHeader={listHeader}
+          listHeader={
+            <View style={{ gap: spacing.lg }}>
+              <View style={{ marginHorizontal: spacing.lg, borderWidth: hairline, borderColor: colors.line, borderRadius: radii.card, backgroundColor: colors.surface, paddingHorizontal: spacing.md }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Chat. ${selected.model?.name ?? 'No model chosen'}${selected.model ? `. ${selected.model.ownerPricing === 'free' ? 'Free' : formatModelPrice(selected.model)}` : ''}`}
+                  onPress={() => setChatPicker(true)}
+                  style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: spacing.md, minHeight: 56, paddingVertical: spacing.sm, opacity: pressed ? 0.7 : 1 })}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold }}>Chat</Text>
+                    <Text numberOfLines={1} style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                      {selected.model
+                        ? `${selected.model.name} · ${selected.model.ownerPricing === 'free' ? 'Free' : formatModelPrice(selected.model)}`
+                        : 'Choose a model'}
+                    </Text>
+                  </View>
+                  <ChevronRight size={20} color={colors.inkMuted} strokeWidth={1.75} />
+                </Pressable>
+                <View style={{ height: hairline, backgroundColor: colors.line }} />
+                <MediaModelRow kind="picture" state={media} onPress={() => setMediaKind('picture')} />
+                <View style={{ height: hairline, backgroundColor: colors.line }} />
+                <MediaModelRow kind="video" state={media} onPress={() => setMediaKind('video')} />
+              </View>
+              {listHeader}
+            </View>
+          }
           listFooter={listFooter}
           renderConnectionExtra={(connection) => {
             const connected = connection.status === 'connected';
@@ -459,6 +493,29 @@ function ModelScreen() {
           }
         />
       </KeyboardAvoider>
+      <Modal visible={chatPicker} animationType="slide" onRequestClose={() => setChatPicker(false)}>
+        <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top', 'left', 'right', 'bottom']}>
+          <ScreenHeader title="Chat model" onBack={() => setChatPicker(false)} />
+          <ModelPicker
+            models={models}
+            selected={models.selection}
+            savingKey={savingKey}
+            disabled={Boolean(savingKey) || bulkRunning}
+            onSelect={(selection) => {
+              setChatPicker(false);
+              void choose(selection);
+            }}
+            listHeader={null}
+            listFooter={null}
+          />
+        </SafeAreaView>
+      </Modal>
+      <MediaModelChooserSheet
+        visible={mediaKind !== null}
+        kind={mediaKind ?? 'picture'}
+        state={media}
+        onClose={() => setMediaKind(null)}
+      />
     </SafeAreaView>
   );
 }

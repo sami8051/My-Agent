@@ -1571,6 +1571,15 @@ async function playStreamReply(turn, userMessage, options = {}) {
     streamId: options.streamId ? streamId : undefined,
     ...(options.extra || {}),
   });
+  // Messages sent while this turn was running were added to it; answer them here too.
+  for (const added of turn.received || []) {
+    if (added.acknowledged) continue;
+    added.acknowledged = true;
+    addChatMessage(botId, 'assistant', `I got your new message too: ${added.text}`, {
+      turnId,
+      replyToMessageId: added.messageId,
+    });
+  }
   // The agent reacts to the owner's message, changes the reaction, then removes it.
   if (userMessage && userMessage.role === 'user') {
     const react = (reaction) => {
@@ -1928,11 +1937,101 @@ async function playBrowserUsing(turn, userMessage) {
   broadcast({ type: 'refresh' });
 }
 
+// A background job runs for 60 seconds by default, in main chat or a bot chat.
+const BACKGROUND_JOB_MS = Math.max(100, Number(process.env.MOCK_BACKGROUND_JOB_MS || 60_000));
+
+function startBackgroundJob(botId, title) {
+  const steps = ['Starting the job', 'Doing the work', 'Finishing up'];
+  const task = addTask(title, 'The background job is finished.', steps, 'working', {
+    work: 'background',
+    ...(botId ? { botId } : {}),
+  });
+  const bgTurn = addTurn('task', botId);
+  bgTurn.background = true;
+  setTurn(bgTurn.id, { status: 'running' });
+  task.turnId = bgTurn.id;
+  task.stepIndex = 1;
+  task.now = 'Doing the work';
+  task.updatedAt = nowIso();
+  if (botId) {
+    const bot = state.bots.find((entry) => entry.id === botId);
+    if (bot) bot.status = 'working';
+  }
+  const showActivity = () => {
+    activeActivity.set(bgTurn.id, {
+      turnId: bgTurn.id,
+      taskId: task.id,
+      ...(botId ? { botId } : {}),
+      title,
+      step: task.now,
+      site: null,
+      since: nowIso(),
+      doing: 'tool',
+      quietSince: nowIso(),
+      background: true,
+    });
+    broadcast({ type: 'activity', items: [...activeActivity.values()] });
+  };
+  showActivity();
+  broadcast({ type: 'refresh' });
+  const startedAt = Date.now();
+  const tick = setInterval(() => {
+    if (task.status !== 'working') {
+      clearInterval(tick);
+      return;
+    }
+    const elapsed = Date.now() - startedAt;
+    const index = Math.min(steps.length - 1, Math.floor((elapsed / BACKGROUND_JOB_MS) * steps.length));
+    const nextNow = steps[index];
+    if (nextNow !== task.now) {
+      task.now = nextNow;
+      task.stepIndex = Math.min(steps.length, index + 1);
+      task.updatedAt = nowIso();
+      showActivity();
+      broadcast({ type: 'refresh' });
+    }
+  }, 1000);
+  setTimeout(() => {
+    clearInterval(tick);
+    if (task.status !== 'working') return;
+    task.status = 'done';
+    task.result = `Finished: ${title}`;
+    task.now = 'Done.';
+    task.stepIndex = steps.length;
+    task.closedAt = nowIso();
+    task.updatedAt = nowIso();
+    bgTurn.status = 'succeeded';
+    bgTurn.finishedAt = nowIso();
+    activeActivity.delete(bgTurn.id);
+    if (botId) {
+      const bot = state.bots.find((entry) => entry.id === botId);
+      const stillBusy =
+        Boolean(bot) &&
+        state.turns.some(
+          (entry) => entry.botId === botId && (entry.status === 'running' || entry.status === 'queued') && entry.id !== bgTurn.id,
+        );
+      if (bot && !stillBusy) bot.status = 'idle';
+    }
+    broadcast({ type: 'activity', items: [...activeActivity.values()] });
+    broadcast({ type: 'refresh' });
+  }, BACKGROUND_JOB_MS);
+  return task;
+}
+
 function scheduleScenario(turn, userMessage, payload, text) {
   // Starts the scenario in the background.
   (async () => {
     try {
       if (text.includes('no model')) return;
+      if (/background job|background task|long job/i.test(text)) {
+        startBackgroundJob(userMessage?.botId ?? null, 'Background job');
+        await playStreamReply(turn, userMessage, {
+          delay: 15,
+          botId: userMessage?.botId ?? undefined,
+          text: 'I started the background job. I will tell you when it is done.',
+        });
+        return;
+      }
       if (/drop/i.test(text)) {
         await playStreamReply(turn, userMessage, { dropAfter: 20, delay: 30, botId: userMessage?.botId ?? undefined });
       } else if (/slow/i.test(text)) {
@@ -2062,6 +2161,32 @@ async function handleMessage(req, res, client) {
     ...(payload.questionAnswer ? { cardAnswer: true } : {}),
     ...(payload.approvalAnswer ? { cardAnswer: true } : {}),
   });
+  // A message sent while a turn runs in this chat is added to that turn.
+  const activeTurn = state.turns.find(
+    (entry) =>
+      (entry.botId ?? null) === botId &&
+      entry.status === 'running' &&
+      entry.source === 'user' &&
+      !isDecision &&
+      !chatMessages.some(
+        (message) =>
+          message.turnId === entry.id &&
+          (message.approval || message.answerChoices || message.presentation || message.work),
+      ),
+  );
+  if (activeTurn) {
+    userMessage.turnId = activeTurn.id;
+    activeTurn.received = [...(activeTurn.received || []), { messageId: userMessage.id, text: payload.text }];
+    const response = {
+      threadId: state.threadId,
+      turnId: activeTurn.id,
+      messageId: userMessage.id,
+      messageText: payload.text,
+    };
+    state.processed.set(payload.clientMessageId, response);
+    broadcast({ type: 'refresh' });
+    return sendJson(res, 200, response);
+  }
   const turn = addTurn('user', botId);
   userMessage.turnId = turn.id;
   if (botId) {
@@ -3310,6 +3435,20 @@ async function handleMediaMock(req, res, method, parts, requestUrl) {
       return sendJson(res, 200, { job: mediaJobJson(job), revision: myApps.media.revision });
     }
     if (action === 'retry') {
+      const keyFailed =
+        job.status === 'failed' &&
+        /openrouter|no key|key is not set|add.*key/i.test(`${job.failure ?? ''} ${job.note ?? ''}`);
+      if (keyFailed) {
+        if (!myApps.media.key) return sendError(res, 409, 'Add an OpenRouter key in settings first.');
+        job.status = 'queued';
+        job.failure = null;
+        job.note = null;
+        job.updatedAt = now;
+        mockFinishJob(job);
+        myApps.media.revision += 1;
+        myAppsTouch();
+        return sendJson(res, 200, { job: mediaJobJson(job), revision: myApps.media.revision });
+      }
       const retryable =
         job.kind === 'video' &&
         job.status === 'failed' &&
@@ -4700,13 +4839,17 @@ const server = http.createServer(async (req, res) => {
       task.updatedAt = nowIso();
       task.now = 'Stopped by you.';
       for (const turn of state.turns) {
-        if ((turn.status === 'queued' || turn.status === 'running') && task.messageId) {
+        const matchesTaskTurn = task.turnId ? turn.id === task.turnId : Boolean(task.messageId && turn.id === task.messageId);
+        if ((turn.status === 'queued' || turn.status === 'running') && matchesTaskTurn) {
           turn.status = 'cancelled';
           turn.finishedAt = nowIso();
+          turn.error = 'Stopped by you.';
         }
       }
-      setActiveActivity([]);
-      broadcast({ type: 'activity', items: [] });
+      for (const [turnId, item] of [...activeActivity.entries()]) {
+        if (item.taskId === task.id) activeActivity.delete(turnId);
+      }
+      broadcast({ type: 'activity', items: [...activeActivity.values()] });
       broadcast({ type: 'refresh' });
       return sendJson(res, 200, { ok: true });
     }
@@ -5233,7 +5376,16 @@ const server = http.createServer(async (req, res) => {
 // Keep the activity list in sync with the broadcasts that scenarios send.
 const originalBroadcast = broadcast;
 function broadcastWithActivity(event) {
-  if (event.type === 'activity') setActiveActivity(event.items);
+  if (event.type === 'activity') {
+    const incoming = Array.isArray(event.items) ? event.items : [];
+    // A chat reply's own activity clears only itself; background jobs stay.
+    const keptBackground = incoming.some((item) => item?.background === true)
+      ? []
+      : [...activeActivity.values()].filter((item) => item?.background === true);
+    const merged = [...keptBackground, ...incoming];
+    event = { ...event, items: merged };
+    setActiveActivity(merged);
+  }
   originalBroadcast(event);
 }
 // Replace the broadcast binding used by scenarios.

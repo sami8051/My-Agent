@@ -1164,6 +1164,11 @@ export function MyAppPage({ appId, inMenu = false }: { appId: string; inMenu?: b
             ref={webviewRef}
             source={{ html: hostHtml, baseUrl: HOST_BASE_URL }}
             originWhitelist={['*']}
+            // The page gets the real width at every text and display size: the
+            // phone's text size never zooms the page, and rotation, split
+            // screen and the keyboard resize the WebView with its container.
+            textZoom={100}
+            setBuiltInZoomControls={false}
             style={styles.webview}
             containerStyle={inMenu ? [styles.webviewContainer, { paddingBottom: bottomBarClearance(insets.bottom) }] : styles.webviewContainer}
             javaScriptEnabled

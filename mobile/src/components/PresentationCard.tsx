@@ -35,11 +35,10 @@ import {
 import { registerPictureRow } from '../lib/picture-row';
 import { registerVideoRow, videoFromPicture } from '../lib/video-row';
 import type { VideoDescriptor } from '../lib/video';
-import { VideoTile } from './VideoTile';
+import { ChatMedia } from './ChatMedia';
 import { useApp } from '../state/AppProvider';
 import { openServerLink, Button } from './ui';
 import { Markdown } from './Markdown';
-import { PictureImage } from './PictureImage';
 
 function humanizeKey(key: string): string {
   const spaced = key
@@ -272,19 +271,17 @@ function PresentationMedia({
   const resolvedVideo = video ?? (probedVideo ? videoFromPicture({ ...picture, mimeType: 'video/mp4' }) : null);
   if (resolvedVideo) {
     return (
-      <VideoTile
-        video={resolvedVideo}
-        width={width ?? '100%'}
-        height={height ?? 140}
+      <ChatMedia
+        item={{ kind: 'video', video: resolvedVideo }}
+        maxWidth={typeof width === 'number' ? width : undefined}
         onPress={() => onOpenVideo(resolvedVideo)}
       />
     );
   }
   return (
-    <PictureImage
-      picture={picture}
-      {...(width !== undefined ? { width } : {})}
-      height={height ?? 140}
+    <ChatMedia
+      item={{ kind: 'picture', picture }}
+      maxWidth={typeof width === 'number' ? width : undefined}
       onPress={() => onOpenPicture(picture)}
     />
   );
@@ -409,12 +406,10 @@ function ItemsBody({
         return (
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: spacing.xs }}>
             {drawn.map((picture) => (
-              <PictureImage
+              <ChatMedia
                 key={picture.id}
-                picture={picture}
-                width={96}
-                height={96}
-                radius={radii.card}
+                item={{ kind: 'picture', picture }}
+                fixedSize={{ width: 96, height: 96 }}
                 onPress={() => onOpen(picture)}
               />
             ))}

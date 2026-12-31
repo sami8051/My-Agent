@@ -3,7 +3,7 @@ import { ActivityIndicator, AppState, Pressable, ScrollView, Text, View } from '
 import { useLocalSearchParams } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Check, ChevronRight, KeyRound } from 'lucide-react-native';
+import { KeyRound } from 'lucide-react-native';
 
 import {
   Button,
@@ -13,13 +13,17 @@ import {
   Heading,
   OfflineBar,
   ScreenHeader,
-  SearchField,
   Secondary,
   Sheet,
   goBackSafe,
   openServerLink,
 } from '../components/ui';
 import { KeyboardAvoider } from '../components/Keyboard';
+import {
+  MediaModelChooserSheet,
+  MediaModelRow,
+  type MediaModelsState,
+} from '../components/MediaModels';
 import { RequireSession } from '../components/TabScreen';
 import { useApp } from '../state/AppProvider';
 import { useTheme } from '../theme/ThemeProvider';
@@ -264,7 +268,7 @@ function MediaSettingsContent() {
   const modelsForPicker = pickerKind === 'picture' ? pictureModels : videoModels;
   const filteredModels = useMemo(() => filterModelList(modelsForPicker ?? [], modelQuery), [modelsForPicker, modelQuery]);
 
-  const chooseModel = async (kind: MediaKind, model: MediaModel) => {
+  const chooseModel = async (kind: MediaKind, model: MediaModel): Promise<boolean> => {
     setPickerKind(null);
     setModelError(null);
     try {
@@ -277,9 +281,11 @@ function MediaSettingsContent() {
         const next = await api.getMediaSettings();
         applySettings(next);
       }
+      return true;
     } catch (caught) {
       if (isUnavailable(caught)) setModelError(OLDER_SERVER_MESSAGE);
       else setModelError(caught instanceof Error ? caught.message : 'Could not save the model.');
+      return false;
     }
   };
 
@@ -295,6 +301,58 @@ function MediaSettingsContent() {
     const preferred = defaultModelId(kind);
     const fallback = list.find((entry) => entry.id === preferred) ?? list[0];
     if (fallback) void chooseModel(kind, fallback);
+  };
+
+  // Shared rows and chooser from the Models page, built on this screen's loaded data.
+  const sharedMedia: MediaModelsState = {
+    loading: false,
+    error: loadError,
+    keyStatus,
+    settings,
+    pictureModels: pictureModels ?? [],
+    videoModels: videoModels ?? [],
+    connected: Boolean(keyStatus?.set),
+    connecting: connectBusy,
+    connectError: connectError,
+    reload: async () => {
+      await load();
+    },
+    connect: async () => {
+      if (connectBusy || keyBusy) return false;
+      setConnectBusy(true);
+      setConnectError(null);
+      setConnectNotice(null);
+      try {
+        const answer = await api.connectMediaKey();
+        const url = openRouterAuthUrl(answer?.url);
+        if (!url) throw new Error('The service did not send a safe OpenRouter address. Try again.');
+        await WebBrowser.openBrowserAsync(url);
+        const status = await api.getMediaKeyStatus();
+        setKeyStatus(status);
+        if (status.set) {
+          setConnectNotice('connected');
+          setConnectError(null);
+          setKeyError(null);
+          return true;
+        }
+        setConnectNotice('failed');
+        setConnectError('OpenRouter is not connected. Try again.');
+        return false;
+      } catch (caught) {
+        setConnectNotice('failed');
+        setConnectError(caught instanceof Error ? caught.message : 'Could not open OpenRouter. Try again.');
+        return false;
+      } finally {
+        if (mountedRef.current) setConnectBusy(false);
+      }
+    },
+    choose: async (kind, modelId) => {
+      const list = kind === 'picture' ? pictureModels : videoModels;
+      const model = list?.find((entry) => entry.id === modelId);
+      if (!model) return false;
+      return chooseModel(kind, model);
+    },
+    chooseError: modelError,
   };
 
   const saveLimits = async () => {
@@ -458,35 +516,16 @@ function MediaSettingsContent() {
                   const savedId = settings ? (kind === 'picture' ? settings.defaultPictureModel : settings.defaultVideoModel) : undefined;
                   const chosen = modelFor(kind, savedId);
                   const missing = Boolean(savedId && list && list.length > 0 && !chosen && chosenModelMissing(list, savedId));
-                  const priceText = chosen ? modelPriceText(kind, chosen) : '';
                   return (
                     <View key={kind} style={{ gap: spacing.sm }}>
-                      <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{kind === 'picture' ? 'Picture model' : 'Video model'}</Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`${kind === 'picture' ? 'Picture model' : 'Video model'}: ${chosen?.name ?? savedId ?? 'not chosen'}${priceText ? `. ${priceText}` : ''}. Change model`}
+                      <MediaModelRow
+                        kind={kind}
+                        state={sharedMedia}
                         onPress={() => {
                           setModelQuery('');
                           setPickerKind(kind);
                         }}
-                        style={({ pressed }) => ({
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: spacing.sm,
-                          borderWidth: hairline,
-                          borderColor: colors.line,
-                          borderRadius: radii.card,
-                          paddingHorizontal: spacing.md,
-                          minHeight: touchTarget + 8,
-                          opacity: pressed ? 0.75 : 1,
-                        })}
-                      >
-                        <View style={{ flex: 1, gap: 2 }}>
-                          <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{chosen?.name ?? savedId ?? 'Choose a model'}</Text>
-                          {chosen ? <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{modelPriceText(kind, chosen)}</Text> : null}
-                        </View>
-                        <ChevronRight size={22} color={colors.inkMuted} strokeWidth={1.75} />
-                      </Pressable>
+                      />
                       {missing ? (
                         <View style={{ gap: spacing.sm, borderWidth: hairline, borderColor: colors.attention, backgroundColor: colors.attentionSurface, borderRadius: radii.card, padding: spacing.md }}>
                           <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>The model you chose is no longer offered.</Text>
@@ -519,50 +558,12 @@ function MediaSettingsContent() {
         </ScrollView>
       </KeyboardAvoider>
 
-      <Sheet visible={pickerKind !== null} onClose={() => setPickerKind(null)} title={pickerKind === 'video' ? 'Choose a video model' : 'Choose a picture model'} hasField>
-        <View style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.sm, gap: spacing.sm, paddingBottom: spacing.md }}>
-          <SearchField value={modelQuery} onChangeText={setModelQuery} placeholder="Search models" accessibilityLabel="Search models" />
-        </View>
-        <ScrollView style={{ maxHeight: 460 }} contentContainerStyle={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.lg, gap: spacing.sm }}>
-          {filteredModels.length === 0 ? <Secondary>No model matches.</Secondary> : null}
-          {pickerKind
-            ? filteredModels.map((entry) => {
-                const selectedId = settings ? (pickerKind === 'picture' ? settings.defaultPictureModel : settings.defaultVideoModel) : '';
-                const selected = entry.id === selectedId;
-                return (
-                  <Pressable
-                    key={entry.id}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${entry.name}. ${modelPriceText(pickerKind, entry)}. ${modelCapabilities(pickerKind, entry).join('. ')}${entry.new ? '. New.' : ''}`}
-                    accessibilityState={{ selected }}
-                    onPress={() => void chooseModel(pickerKind, entry)}
-                    style={({ pressed }) => ({
-                      borderWidth: hairline,
-                      borderColor: selected ? colors.primary : colors.line,
-                      backgroundColor: selected ? colors.surfaceSage : colors.surface,
-                      borderRadius: radii.card,
-                      padding: spacing.md,
-                      gap: 4,
-                      opacity: pressed ? 0.75 : 1,
-                    })}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                      <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, flex: 1 }}>{entry.name}</Text>
-                      {entry.new ? (
-                        <View style={{ backgroundColor: colors.attentionSurface, borderRadius: radii.pill, paddingHorizontal: 8, paddingVertical: 1 }}>
-                          <Text style={{ ...typeScale.caption, color: colors.attention }}>New</Text>
-                        </View>
-                      ) : null}
-                      {selected ? <Check size={20} color={colors.accent} strokeWidth={1.75} /> : null}
-                    </View>
-                    <Text style={{ ...typeScale.caption, color: colors.ink }}>{modelPriceText(pickerKind, entry)}</Text>
-                    <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{modelCapabilities(pickerKind, entry).join(' · ')}</Text>
-                  </Pressable>
-                );
-              })
-            : null}
-        </ScrollView>
-      </Sheet>
+      <MediaModelChooserSheet
+        visible={pickerKind !== null}
+        kind={pickerKind ?? 'picture'}
+        state={sharedMedia}
+        onClose={() => setPickerKind(null)}
+      />
     </SafeAreaView>
   );
 }

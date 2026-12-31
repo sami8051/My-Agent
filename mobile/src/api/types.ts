@@ -152,6 +152,8 @@ export interface Turn {
   finishedAt?: string | null;
   error?: string | null;
   botId?: string | null;
+  /** True for a turn of a background job or scheduled work, not a chat answer. */
+  background?: boolean;
 }
 
 export interface Activity {

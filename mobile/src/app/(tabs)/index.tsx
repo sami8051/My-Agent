@@ -20,6 +20,7 @@ import { Composer } from '../../components/Composer';
 import { BottomFade } from '../../components/BottomFade';
 import { MessageItem } from '../../components/MessageView';
 import { JobCard } from '../../components/JobCard';
+import { BackgroundJobCard } from '../../components/BackgroundJobCard';
 import { planJobCards } from '../../lib/make';
 import {
   extractAnswerAppLinks,
@@ -61,9 +62,9 @@ import { chatBottomFadeHeight } from '../../lib/bottom-bar';
 import { useApp } from '../../state/AppProvider';
 import { useTheme } from '../../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, touchTarget, type as typeScale } from '../../theme/tokens';
-import type { Activity, Message, ModelsResponse } from '../../api/types';
+import type { Activity, Message, ModelsResponse, Task } from '../../api/types';
 import { isChatModelGone } from '../../lib/chat-avatar';
-import type { Outgoing } from '../../lib/outbox';
+import { showsSendingLabel, type Outgoing } from '../../lib/outbox';
 import {
   activityForChat,
   allMessages,
@@ -83,7 +84,8 @@ type ChatRow =
   | { kind: 'time'; key: string; label: string }
   | { kind: 'message'; key: string; message: Message }
   | { kind: 'outgoing'; key: string; item: Outgoing }
-  | { kind: 'job'; key: string; plan: ReturnType<typeof planJobCards>[number] };
+  | { kind: 'job'; key: string; plan: ReturnType<typeof planJobCards>[number] }
+  | { kind: 'bgjob'; key: string; task: Task };
 
 function OutgoingBubble({ item, entrance = false }: { item: Outgoing; entrance?: boolean }) {
   const { colors, reduceMotion } = useTheme();
@@ -103,14 +105,22 @@ function OutgoingBubble({ item, entrance = false }: { item: Outgoing; entrance?:
     return undefined;
   }, [entrance, reduceMotion, riseIn]);
   const dir = directionStyle(item.displayText);
+  // The bubble looks sent at once; "Sending…" appears only after one second.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (item.status !== 'sending') return undefined;
+    const wait = Math.max(0, 1000 - (Date.now() - item.createdAt));
+    const timer = setTimeout(() => setTick((value) => value + 1), wait + 20);
+    return () => clearTimeout(timer);
+  }, [item.status, item.createdAt]);
   const statusLine =
-    item.status === 'queued'
-      ? 'Queued · waiting for My Agent to finish'
-      : item.status === 'sending'
+    item.status === 'sending'
+      ? showsSendingLabel(item, Date.now())
         ? 'Sending…'
-        : item.status === 'failed'
-          ? `Not sent · ${item.error ?? 'Try again.'}`
-          : '';
+        : ''
+      : item.status === 'failed'
+        ? 'Not sent'
+        : '';
   return (
     <Animated.View
       style={{
@@ -133,7 +143,6 @@ function OutgoingBubble({ item, entrance = false }: { item: Outgoing; entrance?:
           paddingHorizontal: spacing.md,
           paddingVertical: spacing.sm,
           gap: 4,
-          opacity: item.status === 'sending' || item.status === 'queued' ? 0.75 : 1,
         }}
       >
         {item.replyToId ? (
@@ -651,6 +660,12 @@ function ChatContent() {
         result.push({ kind: 'job', key: `j:${plan.job.id}`, plan, at: plan.job.createdAt } as ChatRow & { at: string });
       }
     }
+    // Background jobs show one quiet card in the chat where they started.
+    for (const task of appState?.tasks ?? []) {
+      if (task.work !== 'background') continue;
+      if ((task.botId ?? null) !== activeBotId) continue;
+      result.push({ kind: 'bgjob', key: `bg:${task.id}`, task, at: task.createdAt } as ChatRow & { at: string });
+    }
     for (const item of outgoing) {
       result.push({ kind: 'outgoing', key: `o:${item.clientMessageId}`, item, at: new Date(item.createdAt).toISOString() } as ChatRow & { at?: string });
     }
@@ -661,12 +676,13 @@ function ChatContent() {
       return at - bt;
     });
     return result;
-  }, [messages, outgoing, activeBotId, mediaJobs, composingChat, composingOutgoing]);
+  }, [messages, outgoing, activeBotId, mediaJobs, composingChat, composingOutgoing, appState?.tasks]);
 
   const rowTime = useCallback((row: ChatRow): string | null => {
     if (row.kind === 'message') return row.message.createdAt;
     if (row.kind === 'outgoing') return new Date(row.item.createdAt).toISOString();
     if (row.kind === 'job') return row.plan.job.createdAt;
+    if (row.kind === 'bgjob') return row.task.createdAt;
     return null;
   }, []);
 
@@ -873,6 +889,8 @@ function ChatContent() {
         />
       ) : item.kind === 'job' ? (
         <JobCard plan={item.plan} />
+      ) : item.kind === 'bgjob' ? (
+        <BackgroundJobCard task={item.task} />
       ) : (
         <OutgoingBubble item={item.item} entrance={item.key === entranceKey} />
       ),

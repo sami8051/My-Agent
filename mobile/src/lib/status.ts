@@ -2,7 +2,12 @@
 // its text label from chat, goal and feed data.
 
 import type { Activity, AppState, Bot, Message, Turn } from '../api/types';
-import { hasPendingDecision, type ChatState } from './chat-state.ts';
+import { hasPendingDecision, isChatTurn, type ChatState } from './chat-state.ts';
+
+/** True for activity that is an answer in a chat, not background or scheduled work. */
+function isChatActivity(item: Activity): boolean {
+  return !item.background && !item.scheduleId;
+}
 
 export type RingState = 'working' | 'needs_you' | 'done' | 'failed' | 'waiting';
 
@@ -44,15 +49,12 @@ export function appRingState(input: {
   const working =
     busy ||
     chat.outgoing.some((item) => item.status === 'sending') ||
-    turns.some((turn) => turn.status === 'running') ||
-    (appState?.activity?.length ?? 0) > 0 ||
-    tasks.some((task) => task.status === 'working') ||
-    bots.some((bot) => bot.status === 'working');
+    turns.some((turn) => turn.status === 'running' && isChatTurn(turn)) ||
+    (appState?.activity ?? []).some(isChatActivity);
   if (working) return 'working';
 
   const waiting =
-    chat.queue.length > 0 ||
-    turns.some((turn) => turn.status === 'queued' || turn.status === 'waiting') ||
+    turns.some((turn) => isChatTurn(turn) && (turn.status === 'queued' || turn.status === 'waiting')) ||
     tasks.some((task) => task.status === 'queued' || task.status === 'scheduled' || task.status === 'waiting');
   if (waiting) return 'waiting';
 
@@ -82,7 +84,6 @@ export interface ChatOwnInput {
   turns: Turn[];
   activity: Activity[];
   outgoing: Array<{ status: string }>;
-  queue: string[];
   decisions: Record<string, { status: string }>;
   botId: string | null;
   working?: boolean;
@@ -97,16 +98,16 @@ export function chatOwnRingState(input: ChatOwnInput): RingState {
     hasPendingDecision(input.messages, input.decisions) ||
     Object.entries(input.decisions).some(([messageId, entry]) => entry.status === 'failed' && Boolean(messageId));
   if (pendingDecision) return 'needs_you';
-  const ownTurns = input.turns.filter((turn) => (input.botId ? turn.botId === input.botId : !turn.botId));
+  const ownTurns = input.turns.filter(
+    (turn) => (input.botId ? turn.botId === input.botId : !turn.botId) && isChatTurn(turn),
+  );
+  const chatActivity = input.activity.filter(isChatActivity);
   const working =
     input.working === true ||
     input.outgoing.some((item) => item.status === 'sending') ||
-    input.activity.length > 0 ||
-    ownTurns.some((turn) => turn.status === 'running');
+    chatActivity.length > 0 ||
+    ownTurns.some((turn) => turn.status === 'running' || turn.status === 'queued' || turn.status === 'waiting');
   if (working) return 'working';
-  const waiting =
-    input.queue.length > 0 || ownTurns.some((turn) => turn.status === 'queued' || turn.status === 'waiting');
-  if (waiting) return 'waiting';
   const lastUserTurn = [...ownTurns].filter((turn) => turn.source === 'user').reverse()[0];
   if (lastUserTurn?.status === 'failed') return 'failed';
   return 'done';
@@ -123,13 +124,12 @@ export function mainChatRingState(input: { appState: AppState | null; chat: Chat
   const messages = appState?.messages ?? bucket?.stateMessages ?? [];
   const turns = appState?.turns ?? bucket?.turns ?? [];
   const allActivity = appState?.activity ?? bucket?.activity ?? [];
-  const activity = allActivity.filter((item) => !item.botId && !item.background && !item.scheduleId);
+  const activity = allActivity.filter((item) => !item.botId && isChatActivity(item));
   return chatOwnRingState({
     messages,
     turns,
     activity,
     outgoing: bucket?.outgoing ?? [],
-    queue: bucket?.queue ?? [],
     decisions: bucket?.decisions ?? {},
     botId: null,
     working: (input.busy === true && chat.activeBotId === null) || (bucket?.workingTurnIds.length ?? 0) > 0,
@@ -154,19 +154,20 @@ export function chatEntryRingState(input: {
   const turns = active ? chat.turns : bucket?.turns ?? [];
   const activity = active ? chat.activity : bucket?.activity ?? [];
   if (bot.status === 'needs_you' || bot.question) return 'needs_you';
-  if (bot.status === 'working') return 'working';
+  // bot.status 'working' can come from a background job of the bot; only the
+  // chat's own turns and activity make this row working.
   const own = chatOwnRingState({
     messages,
-    turns,
-    activity,
+    turns: active ? chat.turns : bucket?.turns ?? [],
+    activity: (active ? chat.activity : bucket?.activity ?? []).filter(isChatActivity),
     outgoing: bucket?.outgoing ?? [],
-    queue: bucket?.queue ?? [],
     decisions: bucket?.decisions ?? {},
     botId: bot.id,
-    working: active && busy === true,
+    working: active && (busy === true || (bucket?.workingTurnIds.length ?? 0) > 0),
   });
   if (own !== 'done') return own;
-  return botRingState(bot.status);
+  const fallback = botRingState(bot.status);
+  return fallback === 'working' ? 'done' : fallback;
 }
 
 export function botRingState(status: string): RingState {

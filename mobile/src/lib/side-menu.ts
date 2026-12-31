@@ -88,6 +88,25 @@ export function sortChatsNewestFirst(bots: readonly Bot[]): Bot[] {
     .map((entry) => entry.bot);
 }
 
+/**
+ * Chats shown in the side menu: the newest six, but the chosen chat is always
+ * one of them. With more than six an "All chats (n)" row opens the full list.
+ */
+export function visibleMenuChats(
+  botsNewestFirst: readonly Bot[],
+  chosenBotId: string | null,
+  limit = 6,
+): { visible: Bot[]; total: number; all: boolean } {
+  const total = botsNewestFirst.length;
+  if (total <= limit) return { visible: [...botsNewestFirst], total, all: false };
+  const visible = botsNewestFirst.slice(0, limit);
+  if (chosenBotId && !visible.some((bot) => bot.id === chosenBotId)) {
+    const chosen = botsNewestFirst.find((bot) => bot.id === chosenBotId);
+    if (chosen) visible[visible.length - 1] = chosen;
+  }
+  return { visible, total, all: true };
+}
+
 const CHANNEL_NAMES: Record<string, string> = {
   telegram: 'Telegram',
   whatsapp: 'WhatsApp',

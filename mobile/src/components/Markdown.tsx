@@ -14,7 +14,7 @@ import {
 } from '../lib/markdown';
 import { pictureFromMarkdown, type PictureContext, type PictureDescriptor } from '../lib/picture';
 import { openServerLink } from './ui';
-import { PictureImage } from './PictureImage';
+import { ChatMedia } from './ChatMedia';
 import { useApp } from '../state/AppProvider';
 
 const MONO = Platform.select({ android: 'monospace', ios: 'Menlo', default: 'monospace' });
@@ -156,7 +156,7 @@ function InlineWithPictures({
     if (picture && onPicturePress) {
       pieces.push(
         <View key={`image-${index}`} style={{ marginVertical: spacing.xs }}>
-          <PictureImage picture={picture} height={200} onPress={() => onPicturePress(picture)} />
+          <ChatMedia item={{ kind: 'picture', picture }} onPress={() => onPicturePress(picture)} />
         </View>,
       );
     } else {

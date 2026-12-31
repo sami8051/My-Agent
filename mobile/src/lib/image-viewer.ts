@@ -228,6 +228,80 @@ export function galleryFileName(
   return `${base} (1000).${ext}`;
 }
 
+// Unified picture/video frame rules for chat (TASK-19U 13).
+export const MEDIA_PORTRAIT_WIDTH = 0.62;
+export const MEDIA_SQUARE_WIDTH = 0.72;
+export const MEDIA_LANDSCAPE_WIDTH = 1;
+export const MEDIA_MAX_HEIGHT = 0.55;
+export const MEDIA_MAX_RATIO = 3;
+export const MEDIA_RADIUS = 20;
+export const MEDIA_GRID_GAP = 8;
+
+export interface MediaFrameSize {
+  width: number;
+  height: number;
+  /** True when the media is wider or taller than 1:3 and is cut to 1:3. */
+  clamped: boolean;
+  ratio: number;
+}
+
+/** Ratio from a size or from an aspect text such as "16:9". */
+export function mediaRatio(input: unknown): number | null {
+  if (typeof input === 'string') {
+    const match = /^\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*$/.exec(input);
+    if (!match) return null;
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    return width > 0 && height > 0 ? width / height : null;
+  }
+  if (input && typeof input === 'object') {
+    const value = input as { width?: unknown; height?: unknown; ratio?: unknown };
+    if (typeof value.ratio === 'number' && Number.isFinite(value.ratio) && value.ratio > 0) return value.ratio;
+    if (
+      typeof value.width === 'number' &&
+      typeof value.height === 'number' &&
+      value.width > 0 &&
+      value.height > 0
+    ) {
+      return value.width / value.height;
+    }
+  }
+  if (typeof input === 'number' && Number.isFinite(input) && input > 0) return input;
+  return null;
+}
+
+/**
+ * Frame for one picture or video in chat: portrait 62% of the chat width,
+ * square 72%, landscape 100%. Height is at most 55% of the window; when it is
+ * taller the width shrinks with it. Ratios beyond 1:3 are cut to 1:3.
+ */
+export function mediaFrameSize(input: {
+  ratio?: number | null;
+  chatWidth: number;
+  windowHeight: number;
+}): MediaFrameSize {
+  const chatWidth = Number.isFinite(input.chatWidth) && input.chatWidth > 0 ? input.chatWidth : 0;
+  const windowHeight = Number.isFinite(input.windowHeight) && input.windowHeight > 0 ? input.windowHeight : 0;
+  const raw = typeof input.ratio === 'number' && Number.isFinite(input.ratio) && input.ratio > 0 ? input.ratio : 4 / 3;
+  const clamped = raw > MEDIA_MAX_RATIO || raw < 1 / MEDIA_MAX_RATIO;
+  const ratio = Math.min(MEDIA_MAX_RATIO, Math.max(1 / MEDIA_MAX_RATIO, raw));
+  const square = ratio > 0.9 && ratio < 1.1;
+  const fraction = square ? MEDIA_SQUARE_WIDTH : ratio < 1 ? MEDIA_PORTRAIT_WIDTH : MEDIA_LANDSCAPE_WIDTH;
+  let width = chatWidth * fraction;
+  let height = width / ratio;
+  const maxHeight = windowHeight * MEDIA_MAX_HEIGHT;
+  if (maxHeight > 0 && height > maxHeight) {
+    height = maxHeight;
+    width = height * ratio;
+  }
+  return {
+    width: Math.max(1, Math.round(width)),
+    height: Math.max(1, Math.round(height)),
+    clamped,
+    ratio,
+  };
+}
+
 /** Frame size that has the picture's shape and fits inside maxWidth × maxHeight. */
 export function fitPictureFrame(input: {
   imageWidth: number;

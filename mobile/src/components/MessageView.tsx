@@ -82,7 +82,7 @@ import {
 import { registerPictureRow } from '../lib/picture-row';
 import { registerVideoRow } from '../lib/video-row';
 import { isVideoFile, videoFromArtifact, videosFromMessage, type VideoContext, type VideoDescriptor } from '../lib/video';
-import { VideoTile } from './VideoTile';
+import { ChatMedia, ChatMediaGrid } from './ChatMedia';
 import { useKeyboardHeight } from './Keyboard';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, Caption, MetaLine, openServerLink, Sheet } from './ui';
@@ -227,67 +227,11 @@ function VoicePlayer({ artifact }: { artifact: Artifact }) {
   );
 }
 
-function AttachmentView({
-  artifact,
-  onOpenImage,
-  video,
-  onOpenVideo,
-}: {
-  artifact: Artifact;
-  onOpenImage: (artifact: Artifact) => void;
-  video?: VideoDescriptor | null;
-  onOpenVideo?: (video: VideoDescriptor) => void;
-}) {
+function AttachmentView({ artifact }: { artifact: Artifact }) {
   const { colors } = useTheme();
-  const { makeImageSource, openArtifact, shareArtifact } = useApp();
-  const [failed, setFailed] = useState(false);
-  const isImage = isImageMime(artifact.mimeType, artifact.name);
-  useEffect(() => {
-    setFailed(false);
-  }, [artifact.url]);
+  const { openArtifact, shareArtifact } = useApp();
   if (isAudioFile(artifact.mimeType, artifact.name)) {
     return <VoicePlayer artifact={artifact} />;
-  }
-  if (video && onOpenVideo) {
-    return <VideoTile video={video} onPress={() => onOpenVideo(video)} width={220} height={132} />;
-  }
-  if (isImage) {
-    return (
-      <Pressable
-        accessibilityRole="imagebutton"
-        accessibilityLabel={`Image: ${artifact.name}. Tap to open.`}
-        onPress={() => onOpenImage(artifact)}
-        style={{ borderRadius: radii.card, overflow: 'hidden', borderWidth: hairline, borderColor: colors.line }}
-      >
-        {failed ? (
-          <View
-            style={{
-              width: 220,
-              minHeight: 96,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.md,
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: spacing.sm,
-              backgroundColor: colors.surface,
-            }}
-          >
-            <ImageOff size={24} color={colors.inkMuted} strokeWidth={1.75} />
-            <Text numberOfLines={2} style={{ ...typeScale.caption, color: colors.inkMuted, textAlign: 'center' }}>
-              {artifact.name}
-            </Text>
-          </View>
-        ) : (
-          <Image
-            source={makeImageSource(artifact.url)}
-            style={{ width: 200, height: 160 }}
-            resizeMode="cover"
-            onError={() => setFailed(true)}
-            accessibilityIgnoresInvertColors
-          />
-        )}
-      </Pressable>
-    );
   }
   return (
     <View
@@ -343,7 +287,7 @@ function ApprovalCard({ message }: { message: Message }) {
   const legacyLocked = chat.lockedDecisions[message.id];
   const answerable = canAnswerApproval(message) && !decision && !legacyLocked;
   const stateLabel = decision
-    ? decision.status === 'sending' || decision.status === 'queued'
+    ? decision.status === 'sending'
       ? decision.decision === 'approved'
         ? 'Sending approval…'
         : 'Sending decline…'
@@ -1174,8 +1118,19 @@ export const MessageItem = React.memo(function MessageItem({
   const audioAttachments = (message.attachments ?? []).filter((artifact) =>
     isAudioFile(artifact.mimeType, artifact.name),
   );
-  const otherAttachments = (message.attachments ?? []).filter(
+  const nonAudioAttachments = (message.attachments ?? []).filter(
     (artifact) => !isAudioFile(artifact.mimeType, artifact.name),
+  );
+  const pictureAttachments = nonAudioAttachments
+    .filter((artifact) => isImageMime(artifact.mimeType, artifact.name))
+    .map((artifact) => pictureFromArtifact(artifact, pictureContext))
+    .filter((picture): picture is NonNullable<typeof picture> => Boolean(picture));
+  const videoAttachments = nonAudioAttachments
+    .filter((artifact) => isVideoFile(artifact.mimeType, artifact.name))
+    .map((artifact) => videoFromArtifact(artifact, videoContext))
+    .filter((video): video is NonNullable<typeof video> => Boolean(video));
+  const otherAttachments = nonAudioAttachments.filter(
+    (artifact) => !isImageMime(artifact.mimeType, artifact.name) && !isVideoFile(artifact.mimeType, artifact.name),
   );
   const content = (
     <>
@@ -1223,15 +1178,34 @@ export const MessageItem = React.memo(function MessageItem({
           ))}
         </View>
       ) : null}
+      {pictureAttachments.length ? (
+        <View style={{ marginTop: text ? spacing.sm : 0 }}>
+          {pictureAttachments.length > 1 ? (
+            <ChatMediaGrid
+              pictures={pictureAttachments}
+              onPress={(picture) => openChatPicture(picture)}
+            />
+          ) : (
+            <ChatMedia
+              item={{ kind: 'picture', picture: pictureAttachments[0]! }}
+              onPress={() => openChatPicture(pictureAttachments[0]!)}
+            />
+          )}
+        </View>
+      ) : null}
+      {videoAttachments.length ? (
+        <View style={{ gap: spacing.sm, marginTop: text ? spacing.sm : 0 }}>
+          {videoAttachments.map((video) => (
+            <ChatMedia key={video.id} item={{ kind: 'video', video }} onPress={() => openVideo(video)} />
+          ))}
+        </View>
+      ) : null}
       {otherAttachments.length ? (
-        <View style={{ gap: spacing.sm }}>
+        <View style={{ gap: spacing.sm, marginTop: text ? spacing.sm : 0 }}>
           {otherAttachments.map((artifact) => (
             <AttachmentView
               key={artifact.id}
               artifact={artifact}
-              onOpenImage={openImageArtifact}
-              video={isVideoFile(artifact.mimeType, artifact.name) ? videoFromArtifact(artifact, videoContext) : null}
-              onOpenVideo={openVideo}
             />
           ))}
         </View>
@@ -1242,9 +1216,9 @@ export const MessageItem = React.memo(function MessageItem({
         );
         if (!linkVideos.length) return null;
         return (
-          <View style={{ gap: spacing.sm }}>
+          <View style={{ gap: spacing.sm, marginTop: text ? spacing.sm : 0 }}>
             {linkVideos.map((video) => (
-              <VideoTile key={video.id} video={video} onPress={() => openVideo(video)} width={220} height={132} />
+              <ChatMedia key={video.id} item={{ kind: 'video', video }} onPress={() => openVideo(video)} />
             ))}
           </View>
         );

@@ -69,15 +69,23 @@ import { deleteHtmlStorage } from './html-storage';
 import {
   createApprovalOutgoing,
   createChoiceOutgoing,
+  createOrderedOutbox,
   createOutgoingText,
   deliverOutgoing,
   isPermanentFailure,
+  LEGACY_QUEUE_KEYS,
+  mergeSavedOutbox,
+  restoreSavedOutgoing,
   retryOutgoing,
+  SAVED_OUTBOX_KEY,
+  savedOutgoing,
+  withoutSavedOutgoing,
   type Outgoing,
   type OutgoingText,
   type PostError,
   type PostMessage,
   type PostOutcome,
+  type SavedOutgoing,
 } from '../lib/outbox';
 import { draftKey, moveDraft, updateDraft, type DraftMap } from '../lib/drafts';
 import { buildAudioMessagePayload } from '../lib/payloads';
@@ -219,7 +227,6 @@ interface AppContextValue {
     change: { name?: string; job?: string; instructions?: string; avatar?: string; model?: ModelSelection },
   ) => Promise<Bot>;
   sendText: (input: { text: string; attachmentIds?: string[]; attachments?: Artifact[]; replyToId?: string | null }) => Promise<void>;
-  sendQueuedNow: (clientMessageId: string) => Promise<void>;
   sendVoice: (file: UploadFile, replyToId?: string | null) => Promise<void>;
   retryMessage: (clientMessageId: string) => Promise<void>;
   removeOutgoing: (clientMessageId: string) => void;
@@ -402,7 +409,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [composerPictureFill, setComposerPictureFill] = useState<ComposerPictureFill | null>(null);
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const uploadChatPicturesRef = useRef<(attachments?: Artifact[]) => Promise<void>>(async () => undefined);
-  const pendingChatPicturesRef = useRef(new Map<string, Artifact[]>());
+  const deliveryChainsRef = useRef(createOrderedOutbox());
+  const outboxRef = useRef<SavedOutgoing[]>([]);
+  const outboxLoadedRef = useRef(false);
+  const outboxWrite = useRef<Promise<void>>(Promise.resolve());
   const composerPictureNonce = useRef(0);
   const [catalogLogos, setCatalogLogos] = useState<Record<string, string>>({});
   const catalogLoaded = useRef(false);
@@ -420,7 +430,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheWrite = useRef<Promise<void>>(Promise.resolve());
-  const flushLock = useRef(false);
   const draftsRef = useRef<DraftMap>({});
   const draftsLoaded = useRef(false);
   const draftsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -517,7 +526,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     clearPictureRows();
     clearVideoRows();
     clearVideoStops();
-    pendingChatPicturesRef.current.clear();
+    outboxRef.current = [];
+    deliveryChainsRef.current.clear();
+    try {
+      await SecureStore.deleteItemAsync(SAVED_OUTBOX_KEY);
+    } catch {
+      // Best effort.
+    }
+    for (const key of LEGACY_QUEUE_KEYS) {
+      try {
+        await SecureStore.deleteItemAsync(key);
+      } catch {
+        // Best effort.
+      }
+    }
     setComposerFill(null);
     setComposerPictureFill(null);
     setComposerFocusNonce(0);
@@ -840,6 +862,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (error instanceof ApiError) {
             if (error.kind === 'not_reachable') {
               setOnline(false);
+              dispatchChat({ type: 'working/lost' });
             } else if (error.kind === 'auth') {
               await refuseSavedKey();
             }
@@ -1189,9 +1212,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [api, refuseSavedKey],
   );
 
+  const writeOutbox = useCallback(() => {
+    const snapshot = JSON.stringify(outboxRef.current);
+    outboxWrite.current = outboxWrite.current
+      .catch(() => undefined)
+      .then(() => SecureStore.setItemAsync(SAVED_OUTBOX_KEY, snapshot).catch(() => undefined));
+    return outboxWrite.current;
+  }, []);
+
+  const trackSaved = useCallback(
+    (item: Outgoing) => {
+      if (item.kind !== 'text' || item.audioFile) return;
+      outboxRef.current = [
+        ...outboxRef.current.filter((entry) => entry.clientMessageId !== item.clientMessageId),
+        savedOutgoing(item),
+      ];
+      void writeOutbox();
+    },
+    [writeOutbox],
+  );
+
+  const dropSaved = useCallback(
+    (clientMessageId: string) => {
+      const next = withoutSavedOutgoing(outboxRef.current, clientMessageId);
+      if (next.length === outboxRef.current.length) return;
+      outboxRef.current = next;
+      void writeOutbox();
+    },
+    [writeOutbox],
+  );
+
+  /** One post at a time per chat, in the order the messages were typed. A failure never blocks the next. */
+  const runInOrder = useCallback(
+    (chat: string, work: () => Promise<void>): Promise<void> => deliveryChainsRef.current.enqueue(chat, work),
+    [],
+  );
+
   const finishDelivery = useCallback(
     async (result: Outgoing, chat: string): Promise<Outgoing> => {
       dispatchChat({ type: 'outgoing/update', item: result, chat });
+      dropSaved(result.clientMessageId);
       if (result.kind !== 'text' && result.status === 'failed' && isPermanentFailure(result)) {
         dispatchChat({ type: 'decision/release', messageId: result.replyToId, chat });
       }
@@ -1200,7 +1260,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       return result;
     },
-    [refreshState],
+    [dropSaved, refreshState],
   );
 
   const deliver = useCallback(
@@ -1221,14 +1281,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }, 1200);
     return () => clearTimeout(timer);
   }, [sessionReady, refreshTick, busy]);
-
-  const agentBusyNow = useCallback((current: ChatState): boolean => {
-    return (
-      isAgentWorking(current) ||
-      current.outgoing.some((entry) => entry.status === 'sending') ||
-      sendingRef.current > 0
-    );
-  }, []);
 
   const waitForAttachedPictures = async (attachments: Artifact[] | undefined) => {
     if (!attachments?.length) return;
@@ -1370,6 +1422,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setComposingOutgoingItem(null);
       newChatPendingRef.current = null;
       dispatchChat({ type: 'outgoing/add', item, chat });
+      trackSaved(item);
       sendingRef.current += 1;
       try {
         await waitForAttachedPictures(input.attachments);
@@ -1384,10 +1437,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           runNewChatFlow({ type: 'sendFailed', message: result.error ?? 'The message was not sent.' });
         }
       } finally {
+        dropSaved(item.clientMessageId);
         sendingRef.current = Math.max(0, sendingRef.current - 1);
       }
     },
-    [buildFirstOutgoing, deliver, renameNewChatFromWords, runNewChatFlow, setComposingOutgoingItem],
+    [buildFirstOutgoing, deliver, dropSaved, renameNewChatFromWords, runNewChatFlow, setComposingOutgoingItem, trackSaved],
   );
 
   const createNewChatForFlow = useCallback(
@@ -1512,88 +1566,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         return;
       }
-      if (agentBusyNow(current) || current.queue.length > 0) {
-        if (input.attachments?.length) pendingChatPicturesRef.current.set(item.clientMessageId, input.attachments);
-        const queued: OutgoingText = { ...item, status: 'queued' };
-        dispatchChat({ type: 'outgoing/add', item: queued, chat });
-        dispatchChat({ type: 'outgoing/enqueue', clientMessageId: queued.clientMessageId, chat });
-        return;
-      }
+      // Post at once, busy or not. Messages typed quickly go one after another in typed order.
+      const attachments = input.attachments;
       dispatchChat({ type: 'outgoing/add', item, chat });
-      sendingRef.current += 1;
-      try {
-        await waitForAttachedPictures(input.attachments);
-        await deliver(item, chat);
-      } finally {
-        sendingRef.current = Math.max(0, sendingRef.current - 1);
-      }
+      trackSaved(item);
+      void runInOrder(chat, async () => {
+        sendingRef.current += 1;
+        try {
+          await waitForAttachedPictures(attachments);
+          await deliver(item, chat);
+        } finally {
+          dropSaved(item.clientMessageId);
+          sendingRef.current = Math.max(0, sendingRef.current - 1);
+        }
+      });
     },
-    [agentBusyNow, createNewChatForFlow, deliver, existingBotNames, runNewChatFlow, setComposingOutgoingItem],
+    [createNewChatForFlow, deliver, dropSaved, existingBotNames, runInOrder, runNewChatFlow, setComposingOutgoingItem, trackSaved],
   );
-
-  const sendQueuedNow = useCallback(
-    async (clientMessageId: string) => {
-      const current = chatRef.current;
-      const chat = chatKey(current.activeBotId);
-      const item = current.outgoing.find((entry) => entry.clientMessageId === clientMessageId);
-      if (!item) {
-        dispatchChat({ type: 'outgoing/dequeue', clientMessageId, chat });
-        return;
-      }
-      const owner = item.chat ?? chat;
-      dispatchChat({ type: 'outgoing/dequeue', clientMessageId, chat: owner });
-      const sending: Outgoing = { ...item, status: 'sending' };
-      dispatchChat({ type: 'outgoing/update', item: sending, chat: owner });
-      sendingRef.current += 1;
-      let pictures: Artifact[] | undefined;
-      try {
-        pictures = pendingChatPicturesRef.current.get(clientMessageId);
-        if (pictures?.length) await waitForAttachedPictures(pictures);
-        await deliver(sending, owner);
-      } finally {
-        pendingChatPicturesRef.current.delete(clientMessageId);
-        sendingRef.current = Math.max(0, sendingRef.current - 1);
-      }
-    },
-    [deliver],
-  );
-
-  // Flush the queue when the agent is free.
-  useEffect(() => {
-    if (!sessionReady) return;
-    if (busy) return;
-    if (flushLock.current) return;
-    const nextId = chat.queue[0];
-    if (!nextId) return;
-    flushLock.current = true;
-    void sendQueuedNow(nextId).finally(() => {
-      flushLock.current = false;
-    });
-  }, [busy, chat.queue, sessionReady, sendQueuedNow]);
 
   const sendMainChatMessage = useCallback(
     async (text: string): Promise<boolean> => {
       const threadId = lastStateRef.current?.threadId || chatRef.current.threadId;
       const trimmed = text.trim();
       if (!threadId || !trimmed) return false;
-      const current = chatRef.current;
       const item: OutgoingText = { ...createOutgoingText({ text: trimmed, threadId }), chat: 'main' };
-      if (agentBusyNow(current) || (current.activeBotId === null && current.queue.length > 0)) {
-        const queued: OutgoingText = { ...item, status: 'queued' };
-        dispatchChat({ type: 'outgoing/add', item: queued, chat: 'main' });
-        dispatchChat({ type: 'outgoing/enqueue', clientMessageId: queued.clientMessageId, chat: 'main' });
-        return true;
-      }
       dispatchChat({ type: 'outgoing/add', item, chat: 'main' });
-      sendingRef.current += 1;
-      try {
-        await deliver(item, 'main');
-      } finally {
-        sendingRef.current = Math.max(0, sendingRef.current - 1);
-      }
+      trackSaved(item);
+      void runInOrder('main', async () => {
+        sendingRef.current += 1;
+        try {
+          await deliver(item, 'main');
+        } finally {
+          dropSaved(item.clientMessageId);
+          sendingRef.current = Math.max(0, sendingRef.current - 1);
+        }
+      });
       return true;
     },
-    [agentBusyNow, deliver],
+    [deliver, dropSaved, runInOrder, trackSaved],
   );
 
   const sendVoice = useCallback(
@@ -1644,21 +1654,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         return;
       }
-      if (agentBusyNow(current) || current.queue.length > 0) {
-        const queued: OutgoingText = { ...item, status: 'queued' };
-        dispatchChat({ type: 'outgoing/add', item: queued, chat });
-        dispatchChat({ type: 'outgoing/enqueue', clientMessageId: queued.clientMessageId, chat });
-        return;
-      }
       dispatchChat({ type: 'outgoing/add', item, chat });
-      sendingRef.current += 1;
-      try {
-        await deliver(item, chat);
-      } finally {
-        sendingRef.current = Math.max(0, sendingRef.current - 1);
-      }
+      void runInOrder(chat, async () => {
+        sendingRef.current += 1;
+        try {
+          await deliver(item, chat);
+        } finally {
+          sendingRef.current = Math.max(0, sendingRef.current - 1);
+        }
+      });
     },
-    [agentBusyNow, createNewChatForFlow, deliver, existingBotNames, runNewChatFlow, setComposingOutgoingItem],
+    [createNewChatForFlow, deliver, existingBotNames, runInOrder, runNewChatFlow, setComposingOutgoingItem],
   );
 
   const retryMessage = useCallback(
@@ -1670,28 +1676,75 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!item || item.status !== 'failed') return;
       const owner = item.chat ?? chat;
       retryInFlight.current.add(clientMessageId);
-      try {
-        if (agentBusyNow(current) || current.queue.length > 0) {
-          const queued: Outgoing = { ...item, chat: owner, status: 'queued', error: undefined, errorKind: undefined };
-          dispatchChat({ type: 'outgoing/update', item: queued, chat: owner });
-          dispatchChat({ type: 'outgoing/enqueue', clientMessageId, chat: owner });
-          return;
-        }
-        const sending: Outgoing = { ...item, chat: owner, status: 'sending', error: undefined, errorKind: undefined };
-        dispatchChat({ type: 'outgoing/update', item: sending, chat: owner });
+      const sending: Outgoing = { ...item, chat: owner, status: 'sending', error: undefined, errorKind: undefined };
+      dispatchChat({ type: 'outgoing/update', item: sending, chat: owner });
+      trackSaved(sending);
+      void runInOrder(owner, async () => {
         sendingRef.current += 1;
         try {
           const result = await retryOutgoing(sending, post);
           await finishDelivery(result, owner);
         } finally {
+          dropSaved(clientMessageId);
           sendingRef.current = Math.max(0, sendingRef.current - 1);
+          retryInFlight.current.delete(clientMessageId);
         }
-      } finally {
-        retryInFlight.current.delete(clientMessageId);
-      }
+      });
     },
-    [agentBusyNow, finishDelivery, post],
+    [dropSaved, finishDelivery, post, runInOrder, trackSaved],
   );
+
+  // Saved outgoing messages: messages an older version saved as queued are sent
+  // once after the update, in order, with their old clientMessageId.
+  useEffect(() => {
+    if (!sessionReady || outboxLoadedRef.current) return;
+    outboxLoadedRef.current = true;
+    void (async () => {
+      let legacy: Array<string | null> = [];
+      try {
+        const stored = await SecureStore.getItemAsync(SAVED_OUTBOX_KEY).catch(() => null);
+        legacy = await Promise.all(LEGACY_QUEUE_KEYS.map((key) => SecureStore.getItemAsync(key).catch(() => null)));
+        const saved = mergeSavedOutbox(stored, legacy);
+        outboxRef.current = saved;
+        await writeOutbox();
+        for (const key of LEGACY_QUEUE_KEYS) {
+          if (key !== SAVED_OUTBOX_KEY) void SecureStore.deleteItemAsync(key).catch(() => undefined);
+        }
+        if (!saved.length) return;
+        const activeChat = chatKey(chatRef.current.activeBotId);
+        for (const entry of saved) {
+          const existing = chatRef.current.outgoing.some((item) => item.clientMessageId === entry.clientMessageId);
+          if (existing) continue;
+          const chat = entry.chat === activeChat || chatRef.current.buckets[entry.chat ?? ''] ? (entry.chat ?? activeChat) : activeChat;
+          const item = restoreSavedOutgoing(entry, chat);
+          dispatchChat({ type: 'outgoing/add', item, chat });
+          trackSaved(item);
+          void runInOrder(chat, async () => {
+            sendingRef.current += 1;
+            try {
+              await deliver(item, chat);
+            } finally {
+              dropSaved(item.clientMessageId);
+              sendingRef.current = Math.max(0, sendingRef.current - 1);
+            }
+          });
+        }
+      } catch {
+        // Best effort: a broken saved list never blocks the app.
+      }
+    })();
+  }, [sessionReady, deliver, dropSaved, runInOrder, trackSaved, writeOutbox]);
+
+  // An unknown working turn id ends after 10 seconds; known finished turns go at once.
+  useEffect(() => {
+    const activeKey = chatKey(chat.activeBotId);
+    const ids = chat.activeBotId === null ? chat.workingTurnIds : chat.buckets[activeKey]?.workingTurnIds ?? chat.workingTurnIds;
+    if (!ids.length) return;
+    const timer = setInterval(() => {
+      dispatchChat({ type: 'working/prune', now: Date.now() });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [chat.activeBotId, chat.buckets, chat.workingTurnIds]);
 
   const removeOutgoing = useCallback((clientMessageId: string) => {
     const current = chatRef.current;
@@ -1914,7 +1967,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         : chatRef.current.buckets[chatKey(botId)];
       if (bucket) {
-        for (const item of bucket.outgoing ?? []) pendingChatPicturesRef.current.delete(item.clientMessageId);
+        for (const item of bucket.outgoing ?? []) dropSaved(item.clientMessageId);
         deleteChatFiles([...(bucket.earlierMessages ?? []), ...(bucket.stateMessages ?? [])]);
       }
       const seen = seenRepliesRef.current;
@@ -2059,6 +2112,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       if (epoch === sessionEpoch.current && getSession() !== null && error instanceof ApiError && error.kind === 'not_reachable') {
         setOnline(false);
+        dispatchChat({ type: 'working/lost' });
       }
       throw error;
     }
@@ -2426,7 +2480,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       openChat,
       updateChatBot,
       sendText,
-      sendQueuedNow,
       sendVoice,
       retryMessage,
       removeOutgoing,
@@ -2496,7 +2549,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       openChat,
       updateChatBot,
       sendText,
-      sendQueuedNow,
       sendVoice,
       retryMessage,
       removeOutgoing,

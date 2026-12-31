@@ -38,6 +38,7 @@ import { useTheme } from '../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, touchTarget, type as typeScale } from '../theme/tokens';
 import type { Artifact } from '../api/types';
 import { alert } from '../lib/alert';
+import { connectOpenRouterNow } from '../lib/openrouter-connect';
 import type { Outgoing } from '../lib/outbox';
 import { allMessages, isAgentWorking } from '../lib/chat-state';
 import { replyAttachment } from '../lib/side-menu';
@@ -130,7 +131,7 @@ export function Composer() {
     uploadAttachment,
     retryMessage,
     removeOutgoing,
-    sendQueuedNow,
+    api,
     composingChat,
     composingOutgoing,
     retryNewChat,
@@ -151,6 +152,7 @@ export function Composer() {
   const [attachAnchor, setAttachAnchor] = useState<{ left: number; top: number } | null>(null);
   const composerRowRef = useRef<React.ComponentRef<typeof View>>(null);
   const [error, setError] = useState<string | null>(null);
+  const [connectBusy, setConnectBusy] = useState(false);
   const [cameraSettings, setCameraSettings] = useState(false);
   // Microphone session (TASK-19C 1): a state machine keeps the press alive
   // across re-renders, and the view that owns the touch stays mounted for the
@@ -298,16 +300,6 @@ export function Composer() {
     if (outgoingSaved) return { role: 'user' as const, text: outgoingSaved.displayText, chatName };
     return null;
   }, [chat, bots]);
-
-  const queued = useMemo(
-    () =>
-      composingChat
-        ? []
-        : chat.queue
-            .map((id) => chat.outgoing.find((item) => item.clientMessageId === id))
-            .filter((item): item is Outgoing => Boolean(item)),
-    [chat.queue, chat.outgoing, composingChat],
-  );
 
   const failed = useMemo(() => {
     if (composingChat) {
@@ -966,6 +958,9 @@ export function Composer() {
             gap: spacing.sm,
           }}
         >
+          <Text style={{ ...typeScale.secondaryMedium, color: colors.error, fontFamily: fonts.semibold }}>
+            Not sent
+          </Text>
           <Text style={{ ...typeScale.secondary, color: colors.error }}>
             {failed.error || 'The message was not sent.'}
           </Text>
@@ -981,7 +976,22 @@ export function Composer() {
               <Button label="Open Model" fullWidth={false} onPress={() => router.push('/model')} />
             ) : null}
             {!failed.errorKind && /openrouter|open.?router|no key|key is not set|add.*key/i.test(failed.error ?? '') ? (
-              <Button label="Connect OpenRouter" fullWidth={false} onPress={() => router.push('/media-settings?connect=1')} />
+              <Button
+                label="Connect OpenRouter"
+                fullWidth={false}
+                onPress={() => {
+                  if (connectBusy) return;
+                  setConnectBusy(true);
+                  void connectOpenRouterNow(api)
+                    .then((connected) => {
+                      if (connected) void retryMessage(failed.clientMessageId);
+                    })
+                    .catch((caught: unknown) => {
+                      setError(caught instanceof Error ? caught.message : 'Could not open OpenRouter. Try again.');
+                    })
+                    .finally(() => setConnectBusy(false));
+                }}
+              />
             ) : null}
             <Button
               label="Remove"
@@ -990,52 +1000,6 @@ export function Composer() {
               onPress={() => (composingChat ? clearNewChatFailed() : removeOutgoing(failed.clientMessageId))}
             />
           </View>
-        </View>
-      ) : null}
-
-      {queued.length ? (
-        <View style={{ gap: 4 }}>
-          <Caption>Waiting for My Agent to finish</Caption>
-          {queued.map((item) => {
-            const dir = directionStyle(item.displayText || 'Voice message');
-            return (
-              <View
-                key={item.clientMessageId}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: spacing.sm,
-                  backgroundColor: colors.surfaceSage,
-                  borderRadius: radii.card,
-                  paddingLeft: spacing.md,
-                  minHeight: touchTarget,
-                }}
-              >
-                <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                  <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Queued</Text>
-                  <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>·</Text>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      ...typeScale.secondary,
-                      color: colors.ink,
-                      flexShrink: 1,
-                      fontFamily: isPersianText(item.displayText) ? fonts.persian : fonts.body,
-                      writingDirection: dir.writingDirection,
-                      textAlign: dir.textAlign,
-                    }}
-                  >
-                    {truncate(item.displayText || 'Voice message', 80)}
-                  </Text>
-                </View>
-                <IconButton
-                  label="Remove from queue"
-                  onPress={() => removeOutgoing(item.clientMessageId)}
-                  icon={<X size={22} color={colors.inkMuted} strokeWidth={1.75} />}
-                />
-              </View>
-            );
-          })}
         </View>
       ) : null}
 

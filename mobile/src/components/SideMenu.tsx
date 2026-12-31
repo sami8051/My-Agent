@@ -30,7 +30,6 @@ import {
   MessageCircle,
   Pencil,
   Plus,
-  Puzzle,
   Replace,
   Search,
   Settings,
@@ -47,6 +46,7 @@ import { useApp } from '../state/AppProvider';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, IconButton, SearchField, Secondary, Sheet } from './ui';
 import { Ring } from './Ring';
+import { LivingMark } from './LivingMark';
 import { ChatSettingsForm, MainChatSettings } from './ChatSettings';
 import { FloatingMenu, type FloatingMenuItem } from './FloatingMenu';
 import {
@@ -70,6 +70,7 @@ import {
   sideMenuAnimationMs,
   sideMenuPageStyle,
   sortChatsNewestFirst,
+  visibleMenuChats,
 } from '../lib/side-menu';
 import {
   SEARCH_EMPTY_TEXT,
@@ -90,8 +91,8 @@ import { toast } from '../lib/toast';
 import { alert } from '../lib/alert';
 import { botSeenKey, isBotUnread } from '../lib/chat-state';
 import { directionStyle, isPersianText } from '../lib/direction';
-import { ownerInitial } from '../lib/avatar';
 import { formatRelative } from '../lib/format';
+import { chatEntryRingState } from '../lib/status';
 import type { Bot, ChannelsAnswer, ModelsResponse } from '../api/types';
 
 // ---------------------------------------------------------------------------
@@ -286,6 +287,8 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
   const bulkDeletingRef = useRef(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragDy, setDragDy] = useState(0);
+  const [showAllChats, setShowAllChats] = useState(false);
+  const menuScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   // The side menu shows the tabs in the same order as the bottom bar (TASK-18B 14).
   const orderedLayout = useMemo(() => {
@@ -322,7 +325,16 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
       setSelectedIds([]);
       setDragIndex(null);
       setDragDy(0);
+      setShowAllChats(false);
+      menuScrollRef.current?.scrollTo({ y: 0, animated: false });
+    } else {
+      // The menu always opens scrolled to the top.
+      menuScrollRef.current?.scrollTo({ y: 0, animated: false });
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (open) requestAnimationFrame(() => menuScrollRef.current?.scrollTo({ y: 0, animated: false }));
   }, [open]);
 
   useEffect(() => {
@@ -539,8 +551,9 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
     [dragIndex, tabs.length, myAppsLayout],
   );
 
-  const initial = ownerInitial(appState);
   const ownApps = resolved.menuApps;
+  const menuChats = useMemo(() => visibleMenuChats(sortedBots, currentBotId, 6), [sortedBots, currentBotId]);
+  const shownChats = showAllChats ? sortedBots : menuChats.visible;
 
   return (
     <View
@@ -560,21 +573,8 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
           borderColor: colors.line,
         }}
       >
-        <View
-          style={{
-            width: 32,
-            height: 32,
-            borderRadius: 16,
-            backgroundColor: colors.surfaceSage,
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          {initial ? (
-            <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold }}>{initial}</Text>
-          ) : (
-            <Puzzle size={18} color={colors.ink} strokeWidth={1.75} />
-          )}
+        <View style={{ width: 32, height: 32, alignItems: 'center', justifyContent: 'center' }}>
+          <LivingMark size={28} state="done" active={false} decorative />
         </View>
         <Text accessibilityRole="header" numberOfLines={1} style={{ ...typeScale.heading, color: colors.ink, fontFamily: fonts.semibold, flex: 1 }}>
           My Agent
@@ -719,11 +719,10 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
           </View>
         </View>
       ) : (
-        <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: spacing.md }}>
-          <SectionHeading>Tabs</SectionHeading>
+        <ScrollView ref={menuScrollRef} style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: spacing.md }}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Chat. The main chat"
+            accessibilityLabel="My Agent. Main chat"
             accessibilityState={{ selected: pathname === '/' }}
             onPress={openMainChat}
             style={({ pressed }) => ({
@@ -736,11 +735,97 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
               opacity: pressed ? 0.7 : 1,
             })}
           >
-            <MessageCircle size={22} color={colors.ink} strokeWidth={1.75} />
+            <View style={{ width: 22, alignItems: 'center', justifyContent: 'center' }}>
+              <MessageCircle size={22} color={colors.ink} strokeWidth={1.75} />
+            </View>
             <Text numberOfLines={1} style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium, flex: 1 }}>
-              Chat
+              My Agent
             </Text>
           </Pressable>
+
+          {sortedBots.length > 0 ? (
+            <>
+              <SectionHeading>Chats</SectionHeading>
+              {shownChats.map((bot) => {
+                const ring = chatEntryRingState({ bot, appState, chat, busy: false });
+                const unread = isBotUnread(bot, seenReplies[bot.id] ?? (currentBotId === bot.id ? botSeenKey(bot) : undefined));
+                const nameDir = directionStyle(bot.name);
+                return (
+                  <Pressable
+                    key={bot.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${ownerName(bot.name, 40)}${unread ? '. Unread.' : ''}${currentBotId === bot.id ? '. Open.' : ''}. Hold for actions.`}
+                    accessibilityActions={[{ name: 'openActions', label: 'Chat actions' }]}
+                    onAccessibilityAction={(event) => {
+                      if (event.nativeEvent.actionName === 'openActions') setActionBot(bot);
+                    }}
+                    onPress={() => openBot(bot.id)}
+                    onLongPress={() => setActionBot(bot)}
+                    delayLongPress={350}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.md,
+                      minHeight: 48,
+                      paddingHorizontal: spacing.lg,
+                      backgroundColor: currentBotId === bot.id ? colors.surfaceSage : 'transparent',
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <View style={{ width: 22, alignItems: 'center', justifyContent: 'center' }}>
+                      {ring === 'working' ? (
+                        <Ring state="working" size={20} label={`${ownerName(bot.name, 40)} is working`} />
+                      ) : bot.question ? (
+                        <Text style={{ fontSize: 18, lineHeight: 22, color: colors.attention }}>?</Text>
+                      ) : null}
+                    </View>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        ...typeScale.message,
+                        color: colors.ink,
+                        fontFamily: isPersianText(bot.name) ? fonts.persian : currentBotId === bot.id ? fonts.semibold : fonts.body,
+                        writingDirection: nameDir.writingDirection,
+                        textAlign: 'left',
+                        flex: 1,
+                      }}
+                    >
+                      {ownerName(bot.name, 24)}
+                    </Text>
+                    {unread ? (
+                      <View
+                        accessibilityLabel="Unread"
+                        style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.accent }}
+                      />
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+              {menuChats.all ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={showAllChats ? 'Show fewer chats' : `All chats (${menuChats.total})`}
+                  onPress={() => setShowAllChats((value) => !value)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.md,
+                    minHeight: 48,
+                    paddingHorizontal: spacing.lg,
+                    opacity: pressed ? 0.7 : 1,
+                  })}
+                >
+                  <View style={{ width: 22 }} />
+                  <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, flex: 1 }}>
+                    {showAllChats ? 'Show fewer chats' : `All chats (${menuChats.total})`}
+                  </Text>
+                  <ChevronRight size={20} color={colors.inkMuted} strokeWidth={1.75} />
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
+
+          <SectionHeading>Tabs</SectionHeading>
           <Text style={{ ...typeScale.caption, color: colors.inkMuted, paddingHorizontal: spacing.lg, paddingTop: 2, paddingBottom: spacing.xs }}>
             Press and hold to reorder
           </Text>
@@ -842,7 +927,7 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
             { key: 'goals', label: 'Goals', Icon: ListChecks, href: '/goals' as const },
             { key: 'connectors', label: 'Connectors', Icon: Shapes, href: '/apps' as const },
             { key: 'memory', label: 'Memory', Icon: Brain, href: '/memory' as const },
-            { key: 'model', label: 'Model', Icon: Cpu, href: '/model' as const },
+            { key: 'model', label: 'Models', Icon: Cpu, href: '/model' as const },
             { key: 'activity', label: 'Activity', Icon: ActivityIcon, href: '/activity' as const },
           ].map((row) => (
             <Pressable
@@ -896,74 +981,6 @@ function SideMenuPanel({ open, onClose }: { open: boolean; onClose: () => void }
             </>
           ) : null}
 
-          <SectionHeading>Chats</SectionHeading>
-          {sortedBots.length === 0 ? (
-            <Secondary style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.sm }}>No other chats yet.</Secondary>
-          ) : null}
-          {sortedBots.map((bot) => {
-            const ring = bot.status === 'working' ? 'working' : bot.status === 'needs_you' || bot.question ? 'needs_you' : bot.status === 'failed' ? 'failed' : 'done';
-            const unread = isBotUnread(bot, seenReplies[bot.id] ?? (currentBotId === bot.id ? botSeenKey(bot) : undefined));
-            const nameDir = directionStyle(bot.name);
-            return (
-              <Pressable
-                key={bot.id}
-                accessibilityRole="button"
-                accessibilityLabel={`${ownerName(bot.name, 40)}${unread ? '. Unread.' : ''}${currentBotId === bot.id ? '. Open.' : ''}. Hold for actions.`}
-                accessibilityActions={[{ name: 'openActions', label: 'Chat actions' }]}
-                onAccessibilityAction={(event) => {
-                  if (event.nativeEvent.actionName === 'openActions') setActionBot(bot);
-                }}
-                onPress={() => openBot(bot.id)}
-                onLongPress={() => setActionBot(bot)}
-                delayLongPress={350}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: spacing.sm,
-                  minHeight: 48,
-                  paddingHorizontal: spacing.lg,
-                  backgroundColor: currentBotId === bot.id ? colors.surfaceSage : 'transparent',
-                  opacity: pressed ? 0.7 : 1,
-                })}
-              >
-                {ring === 'working' ? (
-                  <Ring state="working" size={18} label={`${ownerName(bot.name, 40)} is working`} />
-                ) : (
-                  <View style={{ width: 18, height: 18, alignItems: 'center', justifyContent: 'center' }}>
-                    <Text
-                      style={{
-                        fontSize: 18,
-                        lineHeight: 22,
-                        color: bot.question ? colors.attention : colors.inkMuted,
-                        opacity: bot.question ? 1 : 0,
-                      }}
-                    >
-                      ?
-                    </Text>
-                  </View>
-                )}
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    ...typeScale.message,
-                    color: colors.ink,
-                    fontFamily: currentBotId === bot.id ? fonts.semibold : fonts.body,
-                    writingDirection: nameDir.writingDirection,
-                    textAlign: nameDir.textAlign,
-                    flex: 1,
-                  }}
-                >
-                  {ownerName(bot.name, 24)}
-                </Text>
-                {unread ? (
-                  <View
-                    accessibilityLabel="Unread"
-                    style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.accent }}
-                  />
-                ) : null}
-              </Pressable>
-            );
-          })}
         </ScrollView>
       )}
 
