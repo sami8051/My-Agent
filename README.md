@@ -13,6 +13,7 @@
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-29362B">
   <img alt="Android" src="https://img.shields.io/badge/Android-app-7DA35A">
   <img alt="Engine: Nod 0.11.4" src="https://img.shields.io/badge/engine-Nod%200.11.4-1F9D74">
+  <img alt="License: PolyForm Noncommercial" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-29362B">
   <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-E8923A">
 </p>
 
@@ -198,8 +199,26 @@ Keys and passwords belong in `.env` files, which Git ignores. Please never put o
 
 My Agent is in active development and made for one person on one PC. Things change quickly, and the main branch may be
 ahead of what has been tested on real devices. Working now: chat, memory, tasks, connected apps, apps made by the agent,
-reminders and phone access. In progress: speech to text on the phone, free models on your own graphics card and
+reminders, phone access and speech to text on the phone. In progress: free models on your own graphics card and
 video finishing.
+
+## License
+
+Copyright © 2026 sami8051. My Agent is source-available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md). In short, the license text decides:
+
+- **You may** use, change and share it for personal and other noncommercial purposes.
+- **You must name this project.** Whoever gets a copy or a changed version from you must also get the license and this
+  line:
+
+  ```text
+  Required Notice: Copyright (c) 2026 sami8051. Based on My Agent (https://github.com/sami8051/My-Agent)
+  ```
+
+- **You may not** use it commercially without written permission. To ask, open an
+  [issue](https://github.com/sami8051/My-Agent/issues).
+
+Nod and the other parts listed in [NOTICE](NOTICE) keep their own licenses.
 
 ## Credits
 

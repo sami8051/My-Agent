@@ -1,6 +1,10 @@
 My Agent
 
-This project builds on open-source work by others.
+Required Notice: Copyright (c) 2026 sami8051. Based on My Agent (https://github.com/sami8051/My-Agent)
+
+My Agent is licensed under the PolyForm Noncommercial License 1.0.0, see
+LICENSE.md. That licence covers our own work only. The parts by others listed
+below stay under their own licences.
 
 Nod
   https://github.com/n8n-io/nod, version 0.11.4, Apache License 2.0
