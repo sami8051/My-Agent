@@ -21,6 +21,8 @@ export interface ImportantRow {
   line: string;
   at: string | null;
   target: TaskTarget;
+  /** Engine task behind this row, when one exists (TASK-19X). */
+  taskId?: string;
 }
 
 export interface WorkingRow {
@@ -30,6 +32,8 @@ export interface WorkingRow {
   title: string;
   line: string;
   at: string | null;
+  /** Engine task behind this row, when one exists (TASK-19X). */
+  taskId?: string;
 }
 
 export interface SuggestedRow {
@@ -55,6 +59,18 @@ export interface DoneRow {
   at: string | null;
 }
 
+export interface DoneTaskRow {
+  kind: 'done-task';
+  id: string;
+  taskId: string;
+  chatId: string | null;
+  title: string;
+  line: string;
+  status: 'done' | 'failed' | 'cancelled';
+  finishMessageId: string | null;
+  at: string | null;
+}
+
 export interface ScheduledRow {
   kind: 'scheduled';
   id: string;
@@ -67,7 +83,7 @@ export interface ScheduledRow {
   at: string | null;
 }
 
-export type TaskRow = ImportantRow | WorkingRow | SuggestedRow | TodoRow | DoneRow | ScheduledRow;
+export type TaskRow = ImportantRow | WorkingRow | SuggestedRow | TodoRow | DoneRow | DoneTaskRow | ScheduledRow;
 
 export type TaskSectionKey = 'important' | 'working' | 'suggested' | 'todo' | 'done' | 'scheduled';
 
@@ -207,6 +223,7 @@ export function importantItems(input: {
       line: bot.question,
       at: bot.lastMessage?.at ?? bot.latestReply?.at ?? null,
       target: { chatId: bot.id, messageId: questionTask?.questionMessageId ?? null },
+      ...(questionTask ? { taskId: questionTask.id } : {}),
     });
   }
 
@@ -222,6 +239,7 @@ export function importantItems(input: {
         line: task.question,
         at: task.updatedAt,
         target: { chatId: botId, messageId: task.questionMessageId ?? null },
+        taskId: task.id,
       });
     }
     if (task.status === 'done' && task.finishMessageId && !opened.has(task.finishMessageId)) {
@@ -234,6 +252,7 @@ export function importantItems(input: {
         line: task.result || task.now || task.title,
         at: task.closedAt ?? task.updatedAt,
         target: { chatId: botId, messageId: task.finishMessageId },
+        taskId: task.id,
       });
     }
   }
@@ -293,6 +312,7 @@ export function workingItems(input: {
       title: botId ? chatName(botId, input.bots) : 'My Agent',
       line: line || 'Working…',
       at: task.updatedAt,
+      taskId: task.id,
     });
   }
   if (input.mainWorking?.working && !seen.has('main')) {
@@ -399,9 +419,70 @@ export function ownerTaskRows(
   return { todo: open.map((entry) => entry.row), done: done.map((entry) => entry.row) };
 }
 
+/** Engine tasks that are closed: seen done work, failed and cancelled work (TASK-19X). */
+export function doneTaskRows(input: {
+  tasks: readonly Task[];
+  bots: readonly Bot[];
+  openedIds: readonly string[];
+}): DoneTaskRow[] {
+  const opened = new Set(input.openedIds);
+  const rows: DoneTaskRow[] = [];
+  for (const task of input.tasks) {
+    let status: DoneTaskRow['status'] | null = null;
+    if (task.status === 'done') {
+      if (!task.finishMessageId || opened.has(task.finishMessageId)) status = 'done';
+    } else if (task.status === 'failed' || task.status === 'cancelled') {
+      status = task.status;
+    }
+    if (!status) continue;
+    const botId = task.botId ?? null;
+    rows.push({
+      kind: 'done-task',
+      id: `done-task-history:${task.id}`,
+      taskId: task.id,
+      chatId: botId,
+      title: botId ? chatName(botId, input.bots) : task.title || 'My Agent',
+      line: task.result || task.cancelReason || task.now || task.title || '',
+      status,
+      finishMessageId: task.finishMessageId ?? null,
+      at: task.closedAt ?? task.updatedAt ?? null,
+    });
+  }
+  rows.sort((a, b) => timeOf(b.at) - timeOf(a.at));
+  return rows;
+}
+
+/** Every finished owner item, across all dates, newest first (TASK-19X). */
+export function allDoneOwnerRows(todos: readonly FullReminder[], reminders: readonly FullReminder[]): DoneRow[] {
+  const all = joinReminderLists([...todos], [...reminders]);
+  const rows: Array<{ row: DoneRow; at: number }> = [];
+  for (const reminder of all) {
+    if ((reminder.state ?? 'open') !== 'done') continue;
+    const doneAt = reminder.doneAt ?? null;
+    const at = timeOf(doneAt);
+    rows.push({
+      row: { kind: 'done', id: `done:${reminder.id}`, reminder, at: doneAt },
+      at: Number.isFinite(at) ? at : 0,
+    });
+  }
+  rows.sort((a, b) => b.at - a.at);
+  return rows.map((entry) => entry.row);
+}
+
 /** Builds the sections in their fixed order; empty sections are left out. */
 export function buildTaskSections(input: TaskSources): TaskSection[] {
   const { todo, done } = ownerTaskRows(input.todos, input.reminders ?? [], input.now);
+  const todayKey = localDateKey(input.now);
+  const doneTasksToday = doneTaskRows({
+    tasks: input.tasks,
+    bots: input.bots,
+    openedIds: input.openedIds,
+  }).filter((row) => {
+    if (!row.at) return false;
+    const day = localDateKey(new Date(row.at));
+    return day === todayKey;
+  });
+  const doneToday: TaskRow[] = [...done, ...doneTasksToday].sort((a, b) => timeOf(b.at) - timeOf(a.at));
   const important = importantItems(input);
   const working = workingItems({ bots: input.bots, tasks: input.tasks, mainWorking: input.mainWorking });
   const suggested = suggestedItems(input.ideas);
@@ -410,7 +491,7 @@ export function buildTaskSections(input: TaskSources): TaskSection[] {
     working,
     suggested,
     todo,
-    done,
+    done: doneToday,
     scheduled: [],
   };
   const sections: TaskSection[] = [];
@@ -430,10 +511,11 @@ export interface TaskFilter {
   kind?: TaskKindFilter;
 }
 
-export type TaskKindFilter = 'all' | 'suggested' | 'scheduled';
+export type TaskKindFilter = 'all' | 'done' | 'suggested' | 'scheduled';
 
 export const TASK_KIND_FILTERS: ReadonlyArray<{ id: TaskKindFilter; label: string }> = [
   { id: 'all', label: 'All' },
+  { id: 'done', label: 'Done' },
   { id: 'suggested', label: 'Suggested' },
   { id: 'scheduled', label: 'Scheduled' },
 ];
@@ -464,6 +546,69 @@ export function buildScheduledSection(schedules: readonly Schedule[] | null | un
   const items = scheduledTaskRows(schedules);
   if (!items.length) return [];
   return [{ key: 'scheduled', title: 'Scheduled', items }];
+}
+
+/** Section for the Done filter: every finished owner item and engine task, all dates (TASK-19X). */
+export function buildDoneSection(input: TaskSources): TaskSection[] {
+  const owner = allDoneOwnerRows(input.todos, input.reminders ?? []);
+  const engine = doneTaskRows({ tasks: input.tasks, bots: input.bots, openedIds: input.openedIds });
+  const items: TaskRow[] = [...owner, ...engine].sort((a, b) => timeOf(b.at) - timeOf(a.at));
+  if (!items.length) return [];
+  return [{ key: 'done', title: 'Done', items }];
+}
+
+export type TaskDetailState = 'needs' | 'ready' | 'working' | 'done-task';
+export type TaskActionId = 'open-chat' | 'mark-seen' | 'keep-important' | 'stop';
+
+/** Which explicit actions the task details sheet offers for each row state (TASK-19X). */
+export function taskDetailActions(input: {
+  state: TaskDetailState;
+  hasMessageId?: boolean;
+  hasFinishMessageId?: boolean;
+  isOpened?: boolean;
+  canStop?: boolean;
+}): TaskActionId[] {
+  const actions: TaskActionId[] = [];
+  if (input.state === 'needs') {
+    actions.push('open-chat');
+    if (input.canStop) actions.push('stop');
+    return actions;
+  }
+  if (input.state === 'ready') {
+    actions.push('open-chat');
+    if (input.hasMessageId) actions.push('mark-seen');
+    return actions;
+  }
+  if (input.state === 'working') {
+    actions.push('open-chat');
+    if (input.canStop) actions.push('stop');
+    return actions;
+  }
+  actions.push('open-chat');
+  if (input.hasFinishMessageId && input.isOpened) actions.push('keep-important');
+  return actions;
+}
+
+/** Pill text of a task or row status (TASK-19X). */
+export function taskStatusLabel(status: Task['status'] | 'ready' | 'needs'): string {
+  if (status === 'needs' || status === 'needs_you') return 'Needs you';
+  if (status === 'ready') return 'Ready';
+  if (status === 'done') return 'Done';
+  if (status === 'failed') return 'Failed';
+  if (status === 'cancelled') return 'Stopped';
+  return 'Working';
+}
+
+/** Adds an opened message id, keeping the last 500 (TASK-19X). */
+export function addOpenedId(ids: readonly string[], messageId: string | null | undefined): string[] {
+  if (!messageId || ids.includes(messageId)) return [...ids];
+  return [...ids, messageId].slice(-500);
+}
+
+/** Removes an opened message id so a task can go back to Important (TASK-19X). */
+export function removeOpenedId(ids: readonly string[], messageId: string | null | undefined): string[] {
+  if (!messageId || !ids.includes(messageId)) return [...ids];
+  return ids.filter((id) => id !== messageId);
 }
 
 export const ALL_CHATS_FILTER = 'all';
@@ -502,6 +647,10 @@ export function applyTaskFilter(sections: readonly TaskSection[], filter: TaskFi
       if (item.kind === 'todo' || item.kind === 'done') {
         return matchesQuery(`${item.reminder.text} ${item.reminder.note ?? ''}`, query);
       }
+      if (item.kind === 'done-task') {
+        if (!matchesChat(item.chatId, filter.chat)) return false;
+        return matchesQuery(`${item.title} ${item.line}`, query);
+      }
       if (item.kind === 'scheduled') {
         return matchesQuery(`${item.title} ${item.lastResult}`, query);
       }
@@ -512,9 +661,12 @@ export function applyTaskFilter(sections: readonly TaskSection[], filter: TaskFi
   return result;
 }
 
-/** Applies the All / Suggested / Scheduled filter under the Tasks title. */
+/** Applies the All / Done / Suggested / Scheduled filter under the Tasks title. */
 export function applyKindFilter(sections: readonly TaskSection[], kind: TaskKindFilter): TaskSection[] {
   if (kind === 'all') return [...sections];
+  if (kind === 'done') {
+    return sections.filter((section) => section.key === 'done').map((section) => ({ ...section, items: section.items.slice() }));
+  }
   if (kind === 'suggested') {
     return sections.filter((section) => section.key === 'suggested').map((section) => ({ ...section, items: section.items.slice() }));
   }

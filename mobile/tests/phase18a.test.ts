@@ -136,7 +136,16 @@ test('Important: open questions, pending approvals, goal needing owner and finis
 
 test('sections and their order; empty sections are left out', () => {
   const bots = [bot({ id: 'bot-work', name: 'Photo helper', status: 'working', lastMessage: { from: 'bot', text: 'Sorting pictures now.', at: '2026-12-31T11:50:00Z' } })];
-  const tasks = [task({ id: 't1', title: 'Book a table', status: 'done', finishMessageId: 'f1', result: 'Booked.' })];
+  const tasks = [
+    task({
+      id: 't1',
+      title: 'Book a table',
+      status: 'done',
+      finishMessageId: 'f1',
+      result: 'Booked.',
+      closedAt: new Date(2026, 11, 31, 10, 0, 0).toISOString(),
+    }),
+  ];
   const ideas: ScheduleIdea[] = [{ title: 'Plan my week', when: 'Every Monday at 8:00', app: 'Google Calendar' }];
   const todos: FullReminder[] = [
     { id: 'td-open', text: 'Buy milk', kind: 'todo', state: 'open', due: '2026-12-31' },
@@ -160,6 +169,10 @@ test('sections and their order; empty sections are left out', () => {
   assert.equal(sections[2]?.items.length, 1);
   assert.deepEqual((sections[3]?.items[0] as { reminder: FullReminder }).reminder.id, 'td-open');
   assert.deepEqual((sections[4]?.items[0] as { reminder: FullReminder }).reminder.id, 'td-done');
+  // Done today also holds seen/closed engine tasks from today (TASK-19X).
+  assert.ok(
+    sections[4]?.items.some((item) => item.kind === 'done-task' && item.id === 'done-task-history:t1'),
+  );
 
   // Without ideas there is no Suggested section at all: none is invented.
   const noIdeas = buildTaskSections({

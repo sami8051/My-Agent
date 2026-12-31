@@ -4,6 +4,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { File, Paths } from 'expo-file-system';
+import { addOpenedId, removeOpenedId } from '../lib/tasks';
 
 const FILE = 'tasks-opened.json';
 
@@ -74,7 +75,15 @@ export function subscribeOpened(listener: () => void): () => void {
 /** Marks a message as opened; the change is saved on the phone. */
 export function markTaskOpened(messageId: string | null | undefined): void {
   if (!messageId || opened.includes(messageId)) return;
-  opened = [...opened, messageId].slice(-500);
+  opened = addOpenedId(opened, messageId);
+  emit();
+  void persist(opened);
+}
+
+/** Removes the opened mark again so the task goes back to Important (TASK-19X). */
+export function unmarkTaskOpened(messageId: string | null | undefined): void {
+  if (!messageId || !opened.includes(messageId)) return;
+  opened = removeOpenedId(opened, messageId);
   emit();
   void persist(opened);
 }

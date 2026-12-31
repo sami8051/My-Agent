@@ -2,10 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Animated,
   Keyboard,
-  PanResponder,
   Pressable,
   RefreshControl,
   SectionList,
+  ScrollView,
   Text,
   TextInput,
   View,
@@ -61,7 +61,7 @@ import {
   type FullReminder,
 } from '../../lib/reminders-plan';
 import { Alert } from 'react-native';
-import type { Schedule, ScheduleIdea } from '../../api/types';
+import type { Schedule, ScheduleIdea, Task } from '../../api/types';
 import { useSyncExternalStore } from 'react';
 import {
   getHiddenSuggestionIds,
@@ -74,9 +74,14 @@ import { BACKGROUND_PAUSED_LINE, readPause, resumeBackgroundWork } from '../../l
 import { pauseStore } from '../../state/owner-storage';
 import {
   applyKindFilter,
+  buildDoneSection,
   buildScheduledSection,
   TASK_KIND_FILTERS,
+  taskDetailActions,
+  taskStatusLabel,
   type ScheduledRow,
+  type TaskActionId,
+  type TaskDetailState,
   type TaskKindFilter,
 } from '../../lib/tasks';
 import {
@@ -93,6 +98,7 @@ import {
   MAIN_CHAT_FILTER,
   unhideSuggestion,
   type DoneRow,
+  type DoneTaskRow,
   type ImportantRow,
   type SuggestedRow,
   type TaskRow,
@@ -102,7 +108,7 @@ import {
   type WorkingRow,
 } from '../../lib/tasks';
 import { CHIPS_FADE_HEIGHT, CHIPS_FADE_STEPS, bottomFadeOpacities, fieldAboveBarBottom } from '../../lib/bottom-bar';
-import { useOpenedIds, markTaskOpened } from '../../state/tasks-store';
+import { useOpenedIds, markTaskOpened, unmarkTaskOpened } from '../../state/tasks-store';
 import { taskChatName } from '../../lib/new-chat-name';
 import { applyAudioMode } from '../../lib/audio-mode';
 
@@ -128,6 +134,11 @@ const DAILY_CHOICES: Array<{ label: string; value: string | null }> = [
   { label: '18:00', value: '18:00' },
   { label: '20:00', value: '20:00' },
 ];
+
+type TaskDetailSelection =
+  | { kind: 'important'; row: ImportantRow }
+  | { kind: 'working'; row: WorkingRow }
+  | { kind: 'done-task'; row: DoneTaskRow };
 
 interface Draft {
   id: string | null;
@@ -214,15 +225,15 @@ function SwipeRow({
   queued,
   onPress,
   onFinish,
+  onReopen,
 }: {
   reminder: FullReminder;
   queued?: boolean;
   onPress: () => void;
   onFinish: () => void;
+  onReopen: () => void;
 }) {
   const { colors, reduceMotion } = useTheme();
-  const translateX = useRef(new Animated.Value(0)).current;
-  const fired = useRef(false);
   const [ticking, setTicking] = useState(false);
   const tickScale = useRef(new Animated.Value(0)).current;
   const tickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -232,28 +243,6 @@ function SwipeRow({
     },
     [],
   );
-  const pan = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponder: (_event, gesture) =>
-        Math.abs(gesture.dx) > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5,
-      onPanResponderMove: (_event, gesture) => {
-        const dx = Math.min(0, gesture.dx);
-        translateX.setValue(dx);
-      },
-      onPanResponderRelease: (_event, gesture) => {
-        if (gesture.dx < -80 && !fired.current) {
-          fired.current = true;
-          onFinish();
-        }
-        Animated.timing(translateX, { toValue: 0, duration: 120, useNativeDriver: true }).start(() => {
-          fired.current = false;
-        });
-      },
-      onPanResponderTerminate: () => {
-        Animated.timing(translateX, { toValue: 0, duration: 120, useNativeDriver: true }).start();
-      },
-    }),
-  ).current;
   const done = reminder.state === 'done';
   const when = describeRow(reminder);
   const owner = ownerTextStyle(reminder.text, 'medium');
@@ -274,7 +263,7 @@ function SwipeRow({
     }, TICK_HOLD_MS);
   };
   return (
-    <Animated.View style={{ transform: [{ translateX }], backgroundColor: colors.background }}>
+    <View style={{ backgroundColor: colors.background }}>
       <View
         style={{
           flexDirection: 'row',
@@ -287,9 +276,38 @@ function SwipeRow({
           borderColor: colors.line,
           minHeight: touchTarget + 12,
         }}
-        {...pan.panHandlers}
       >
-        {done ? null : (
+        {done ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Reopen ${reminder.text}`}
+            accessibilityHint="Marks this as open again."
+            onPress={onReopen}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              width: touchTarget,
+              height: touchTarget,
+              alignItems: 'center',
+              justifyContent: 'center',
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <View
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: 12,
+                borderWidth: 1.5,
+                borderColor: colors.accent,
+                backgroundColor: colors.surfaceSage,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Check size={16} color={colors.accent} strokeWidth={2.25} />
+            </View>
+          </Pressable>
+        ) : (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`Finish ${reminder.text}`}
@@ -333,7 +351,6 @@ function SwipeRow({
             minHeight: touchTarget,
             justifyContent: 'center',
             gap: 2,
-            paddingLeft: done ? spacing.sm : 0,
             opacity: pressed ? 0.7 : 1,
           })}
         >
@@ -368,9 +385,8 @@ function SwipeRow({
             </Text>
           ) : null}
         </Pressable>
-        {done ? <Check size={20} color={colors.inkMuted} strokeWidth={1.75} /> : null}
       </View>
-    </Animated.View>
+    </View>
   );
 }
 
@@ -451,6 +467,16 @@ function TodoContent() {
   const [editing, setEditing] = useState<Draft | null>(null);
   const [undo, setUndo] = useState<{ id: string; text: string; kind: 'todo' | 'timed'; doneDate: string | null; previous: FullReminder[]; previousReminders: FullReminder[] } | null>(null);
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [seenUndo, setSeenUndo] = useState<{ messageId: string; label: string } | null>(null);
+  const seenUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [reopenUndo, setReopenUndo] = useState<{ reminder: FullReminder } | null>(null);
+  const reopenUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [taskDetail, setTaskDetail] = useState<TaskDetailSelection | null>(null);
+  const [detailTask, setDetailTask] = useState<Task | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const detailToken = useRef(0);
+  const [suggestionPreview, setSuggestionPreview] = useState<SuggestedRow | null>(null);
   const mounted = useRef(true);
 
   // Voice field of the add bar.
@@ -464,6 +490,8 @@ function TodoContent() {
     () => () => {
       mounted.current = false;
       if (undoTimer.current) clearTimeout(undoTimer.current);
+      if (seenUndoTimer.current) clearTimeout(seenUndoTimer.current);
+      if (reopenUndoTimer.current) clearTimeout(reopenUndoTimer.current);
       if (suggestionUndoTimer.current) clearTimeout(suggestionUndoTimer.current);
       if (recordingRef.current) {
         try {
@@ -565,10 +593,7 @@ function TodoContent() {
 
   // All task sections from the real sources (TASK-18A 2).
   const allSections = useMemo<TaskSection[]>(() => {
-    if (kindFilter === 'scheduled') {
-      return applyKindFilter(buildScheduledSection(schedules), 'scheduled');
-    }
-    const built = buildTaskSections({
+    const sources = {
       messages: appState?.messages ?? [],
       bots,
       tasks: appState?.tasks ?? [],
@@ -577,7 +602,14 @@ function TodoContent() {
       reminders,
       openedIds,
       now,
-    });
+    };
+    if (kindFilter === 'scheduled') {
+      return applyKindFilter(buildScheduledSection(schedules), 'scheduled');
+    }
+    if (kindFilter === 'done') {
+      return applyTaskFilter(buildDoneSection(sources), { chat: filterChat, query });
+    }
+    const built = buildTaskSections(sources);
     const visible = built
       .map((section) =>
         section.key === 'suggested'
@@ -853,6 +885,9 @@ function TodoContent() {
       setReminders((current) => current.map((item) => (item.id === reminder.id ? completed.next : item)));
     }
     const meta = { clientId: uuidv4(), at: at.toISOString() };
+    setFolded((current) => ({ ...current, done: false }));
+    setSeenUndo(null);
+    setReopenUndo(null);
     if (undoTimer.current) clearTimeout(undoTimer.current);
     setUndo({
       id: reminder.id,
@@ -905,6 +940,149 @@ function TodoContent() {
     } catch (caught) {
       if (mounted.current) setError(caught instanceof Error ? caught.message : 'Try again.');
     }
+  };
+
+  const reopenItem = async (reminder: FullReminder) => {
+    const kind = (reminder.kind ?? 'timed') === 'todo' ? 'todo' : 'timed';
+    const before = todos;
+    const beforeReminders = reminders;
+    const optimistic: FullReminder = { ...reminder, state: 'open' };
+    if (kind === 'todo') {
+      setTodos((current) => current.map((item) => (item.id === reminder.id ? optimistic : item)));
+    } else {
+      setReminders((current) => current.map((item) => (item.id === reminder.id ? optimistic : item)));
+    }
+    const meta = { clientId: uuidv4(), at: new Date().toISOString() };
+    setUndo(null);
+    setSeenUndo(null);
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    if (reopenUndoTimer.current) clearTimeout(reopenUndoTimer.current);
+    setReopenUndo({ reminder });
+    reopenUndoTimer.current = setTimeout(() => {
+      if (mounted.current) setReopenUndo(null);
+    }, 6000);
+    try {
+      if (kind === 'todo') await api.doneMyAppsTodo(reminder.id, meta, true);
+      else await api.doneMyAppReminder(reminder.id, meta, true);
+      await load(false);
+      void syncNotifications();
+    } catch (caught) {
+      if (!mounted.current) return;
+      setTodos(before);
+      setReminders(beforeReminders);
+      setError(caught instanceof Error ? caught.message : 'Try again.');
+    }
+  };
+
+  const undoReopen = () => {
+    if (!reopenUndo) return;
+    const reminder = reopenUndo.reminder;
+    setReopenUndo(null);
+    if (reopenUndoTimer.current) clearTimeout(reopenUndoTimer.current);
+    void finishItem(reminder);
+  };
+
+  const markTaskSeen = (messageId: string | null) => {
+    if (!messageId) return;
+    markTaskOpened(messageId);
+    setFolded((current) => ({ ...current, done: false }));
+    closeTaskDetail();
+    setUndo(null);
+    setReopenUndo(null);
+    if (seenUndoTimer.current) clearTimeout(seenUndoTimer.current);
+    setSeenUndo({ messageId, label: 'Task marked as seen' });
+    seenUndoTimer.current = setTimeout(() => {
+      if (mounted.current) setSeenUndo(null);
+    }, 6000);
+  };
+
+  const undoMarkSeen = () => {
+    if (!seenUndo) return;
+    const messageId = seenUndo.messageId;
+    setSeenUndo(null);
+    if (seenUndoTimer.current) clearTimeout(seenUndoTimer.current);
+    unmarkTaskOpened(messageId);
+  };
+
+  const keepInImportant = (finishMessageId: string | null) => {
+    if (!finishMessageId) return;
+    unmarkTaskOpened(finishMessageId);
+    closeTaskDetail();
+  };
+
+  const closeTaskDetail = () => {
+    detailToken.current += 1;
+    setTaskDetail(null);
+    setDetailLoading(false);
+    setDetailError(null);
+  };
+
+  const openTaskDetail = (selection: TaskDetailSelection) => {
+    const taskId = selection.kind === 'done-task' ? selection.row.taskId : selection.row.taskId ?? null;
+    setTaskDetail(selection);
+    setDetailError(null);
+    const live = taskId ? (appState?.tasks ?? []).find((task) => task.id === taskId) ?? null : null;
+    setDetailTask(live);
+    const token = detailToken.current + 1;
+    detailToken.current = token;
+    if (!taskId) {
+      setDetailLoading(false);
+      return;
+    }
+    setDetailLoading(true);
+    void api.getTask(taskId)
+      .then((answer) => {
+        if (detailToken.current !== token) return;
+        if (answer?.task) setDetailTask(answer.task);
+      })
+      .catch(() => {
+        if (detailToken.current !== token) return;
+        setDetailError('Could not refresh details. Showing the last known data.');
+      })
+      .finally(() => {
+        if (detailToken.current === token) setDetailLoading(false);
+      });
+  };
+
+  const openDetailInChat = async (selection: TaskDetailSelection) => {
+    const ready = selection.kind === 'important' && selection.row.state === 'ready';
+    const chatId =
+      selection.kind === 'important'
+        ? selection.row.target.chatId
+        : selection.kind === 'working'
+          ? selection.row.chatId
+          : selection.row.chatId;
+    const messageId =
+      selection.kind === 'important'
+        ? selection.row.target.messageId
+        : selection.kind === 'done-task'
+          ? selection.row.finishMessageId
+          : null;
+    if (ready) setFolded((current) => ({ ...current, done: false }));
+    closeTaskDetail();
+    await openTaskTarget(chatId, messageId, ready);
+  };
+
+  const confirmStopTask = (taskId: string) => {
+    Alert.alert('Stop this task?', 'My Agent will stop working on it.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Stop',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            try {
+              await api.stopTask(taskId);
+              await refreshNow();
+              await load(false);
+              closeTaskDetail();
+            } catch (caught) {
+              setError(caught instanceof Error ? caught.message : 'Try again.');
+            }
+          })();
+        },
+      },
+    ]);
   };
 
   const saveEdit = async () => {
@@ -1021,6 +1199,18 @@ function TodoContent() {
     }
   };
 
+  const confirmDeleteEdit = () => {
+    if (!editing || !editing.id || saving) return;
+    Alert.alert('Delete this task?', `“${editing.text}” will be removed. This cannot be undone.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => void deleteEdit(),
+      },
+    ]);
+  };
+
   const stopKeep = async (reminder: FullReminder) => {
     const meta = { clientId: uuidv4(), at: new Date().toISOString() };
     try {
@@ -1098,6 +1288,55 @@ function TodoContent() {
   const askKeepList = all.filter(
     (item) => (item.state ?? 'open') !== 'done' && Boolean(item.againEvery) && Boolean(item.createdAt) && now.getTime() - Date.parse(item.createdAt as string) >= 7 * 86_400_000,
   );
+
+  const editingReminder = editing?.id ? all.find((item) => item.id === editing.id) ?? null : null;
+
+  const detailState: TaskDetailState | null = taskDetail
+    ? taskDetail.kind === 'important'
+      ? taskDetail.row.state
+      : taskDetail.kind === 'working'
+        ? 'working'
+        : 'done-task'
+    : null;
+  const detailTaskId = taskDetail
+    ? taskDetail.kind === 'done-task'
+      ? taskDetail.row.taskId
+      : taskDetail.row.taskId ?? null
+    : null;
+  const detailLiveTask = detailTaskId
+    ? detailTask ?? (appState?.tasks ?? []).find((task) => task.id === detailTaskId) ?? null
+    : null;
+  const detailStatus = detailLiveTask?.status ?? (taskDetail?.kind === 'done-task' ? taskDetail.row.status : null);
+  const detailCanStop = Boolean(
+    detailTaskId && detailStatus && ['working', 'queued', 'waiting', 'needs_you'].includes(detailStatus),
+  );
+  const detailHasMessageId = taskDetail
+    ? taskDetail.kind === 'important'
+      ? Boolean(taskDetail.row.target.messageId)
+      : taskDetail.kind === 'done-task'
+        ? Boolean(taskDetail.row.finishMessageId)
+        : false
+    : false;
+  const detailFinishMessageId = taskDetail?.kind === 'done-task' ? taskDetail.row.finishMessageId : null;
+  const detailIsOpened = Boolean(detailFinishMessageId && openedIds.includes(detailFinishMessageId));
+  const detailActions: TaskActionId[] =
+    detailState !== null
+      ? taskDetailActions({
+          state: detailState,
+          hasMessageId: detailHasMessageId,
+          hasFinishMessageId: Boolean(detailFinishMessageId),
+          isOpened: detailIsOpened,
+          canStop: detailCanStop,
+        })
+      : [];
+  const detailChatId = taskDetail
+    ? taskDetail.kind === 'important'
+      ? taskDetail.row.target.chatId
+      : taskDetail.kind === 'working'
+        ? taskDetail.row.chatId
+        : taskDetail.row.chatId
+    : null;
+  const detailChatLabel = detailChatId ? bots.find((bot) => bot.id === detailChatId)?.name ?? 'Chat' : 'My Agent';
 
   const filterOptions = useMemo(() => chatFilterOptions(bots), [bots]);
   const filterTitle = chatFilterLabel(filterChat, bots);
@@ -1311,12 +1550,15 @@ function TodoContent() {
     );
   }
 
-  const sections = allSections.map((section) => ({
-    key: section.key,
-    title: section.title,
-    count: section.items.length,
-    data: folded[section.key] ? [] : section.items,
-  }));
+  const sections = allSections.map((section) => {
+    const isFolded = kindFilter === 'done' ? false : folded[section.key];
+    return {
+      key: section.key,
+      title: section.title,
+      count: section.items.length,
+      data: isFolded ? [] : section.items,
+    };
+  });
 
   if (error && !allSections.length) {
     return (
@@ -1366,16 +1608,22 @@ function TodoContent() {
     if (row.kind === 'important') {
       return (
         <View style={row.state === 'needs' ? { borderLeftWidth: 3, borderLeftColor: colors.attention } : undefined}>
-          <ImportantRowView row={row} onOpen={() => void openTaskTarget(row.target.chatId, row.target.messageId, row.state === 'ready')} />
+          <ImportantRowView row={row} onOpen={() => openTaskDetail({ kind: 'important', row })} />
         </View>
       );
     }
-    if (row.kind === 'working') return <WorkingRowView row={row} onOpen={() => void openTaskTarget(row.chatId, null)} />;
+    if (row.kind === 'working') {
+      return <WorkingRowView row={row} onOpen={() => openTaskDetail({ kind: 'working', row })} />;
+    }
+    if (row.kind === 'done-task') {
+      return <DoneTaskRowView row={row} onOpen={() => openTaskDetail({ kind: 'done-task', row })} />;
+    }
     if (row.kind === 'suggested') {
       return (
         <SuggestedRowView
           row={row}
           onStart={() => void startSuggestion(row)}
+          onPreview={() => setSuggestionPreview(row)}
           onMenu={() => setSuggestionMenu(row)}
           onHide={() => hideSuggested(row)}
         />
@@ -1389,11 +1637,19 @@ function TodoContent() {
           queued={queuedIds.includes(reminder.id)}
           onPress={() => openReminderSheet(reminder)}
           onFinish={() => void finishItem(reminder)}
+          onReopen={() => void reopenItem(reminder)}
         />
       );
     }
     const reminder = (row as DoneRow).reminder;
-    return <SwipeRow reminder={reminder} onPress={() => openReminderSheet(reminder)} onFinish={() => undefined} />;
+    return (
+      <SwipeRow
+        reminder={reminder}
+        onPress={() => openReminderSheet(reminder)}
+        onFinish={() => void finishItem(reminder)}
+        onReopen={() => void reopenItem(reminder)}
+      />
+    );
   };
 
   return (
@@ -1406,13 +1662,25 @@ function TodoContent() {
         ListHeaderComponent={header}
         ListEmptyComponent={
           <EmptyState
-            title={query ? 'Nothing matches' : 'All clear'}
-            body={query ? 'Try other words or another chat filter.' : 'Add a task below or wait for My Agent. Things that need you appear here.'}
+            title={
+              kindFilter === 'done' && !query
+                ? 'No finished tasks yet'
+                : query
+                  ? 'Nothing matches'
+                  : 'All clear'
+            }
+            body={
+              kindFilter === 'done' && !query
+                ? 'Completed to-dos and finished work from My Agent stay here.'
+                : query
+                  ? 'Try other words or another chat filter.'
+                  : 'Add a task below or wait for My Agent. Things that need you appear here.'
+            }
           />
         }
         renderSectionHeader={({ section }) => {
           const key = section.key as TaskSectionKey;
-          const isFolded = folded[key];
+          const isFolded = kindFilter === 'done' ? false : folded[key];
           return (
             <Pressable
               accessibilityRole="button"
@@ -1728,6 +1996,59 @@ function TodoContent() {
         </View>
       ) : null}
 
+      {seenUndo ? (
+        <View
+          style={{
+            position: 'absolute',
+            left: spacing.lg,
+            right: spacing.lg,
+            bottom: addFieldBottom + 72,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: spacing.sm,
+            backgroundColor: colors.ink,
+            borderRadius: radii.card,
+            paddingLeft: spacing.md,
+            paddingRight: spacing.xs,
+            minHeight: touchTarget + 8,
+          }}
+        >
+          <Undo2 size={20} color={colors.background} strokeWidth={1.75} />
+          <Text numberOfLines={1} style={{ ...typeScale.secondary, color: colors.background, flex: 1 }}>
+            {seenUndo.label}
+          </Text>
+          <Button label="Undo" variant="ghost" fullWidth={false} onPress={undoMarkSeen} />
+        </View>
+      ) : null}
+
+      {reopenUndo ? (
+        <View
+          style={{
+            position: 'absolute',
+            left: spacing.lg,
+            right: spacing.lg,
+            bottom: addFieldBottom + 72,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: spacing.sm,
+            backgroundColor: colors.ink,
+            borderRadius: radii.card,
+            paddingLeft: spacing.md,
+            paddingRight: spacing.xs,
+            minHeight: touchTarget + 8,
+          }}
+        >
+          <Undo2 size={20} color={colors.background} strokeWidth={1.75} />
+          <Text
+            numberOfLines={1}
+            style={{ ...typeScale.secondary, color: colors.background, flex: 1, ...ownerTextStyle(reopenUndo.reminder.text, 'regular') }}
+          >
+            Reopened: {reopenUndo.reminder.text}
+          </Text>
+          <Button label="Undo" variant="ghost" fullWidth={false} onPress={undoReopen} />
+        </View>
+      ) : null}
+
       {/* Add chips: date, time, repeat, keep reminding, daily line */}
       <Sheet
         visible={chipSheet !== null}
@@ -1960,15 +2281,270 @@ function TodoContent() {
                 ) : null}
                 {formError ? <Text style={{ ...typeScale.caption, color: colors.error }}>{formError}</Text> : null}
                 <Button label={editing.id ? 'Save' : 'Add'} loading={saving} onPress={() => void saveEdit()} />
-                {editing.id ? <Button label="Delete" variant="outline" disabled={saving} onPress={() => void deleteEdit()} /> : null}
+                {editing.id && editingReminder ? (
+                  editingReminder.state === 'done' ? (
+                    <Button
+                      label="Reopen"
+                      variant="outline"
+                      disabled={saving}
+                      onPress={() => {
+                        const reminder = editingReminder;
+                        setEditing(null);
+                        void reopenItem(reminder);
+                      }}
+                    />
+                  ) : (
+                    <Button
+                      label="Mark done"
+                      variant="outline"
+                      disabled={saving}
+                      onPress={() => {
+                        const reminder = editingReminder;
+                        setEditing(null);
+                        void finishItem(reminder);
+                      }}
+                    />
+                  )
+                ) : null}
+                {editing.id ? <Button label="Delete" variant="outline" disabled={saving} onPress={confirmDeleteEdit} /> : null}
                 <Button label="Cancel" variant="ghost" disabled={saving} onPress={() => setEditing(null)} />
               </View>
             )}
           />
         ) : null}
       </Sheet>
+
+      {/* Task details: open from any AI task row; actions are explicit buttons (TASK-19X). */}
+      <Sheet visible={taskDetail !== null} onClose={closeTaskDetail} title="Task details">
+        {taskDetail ? (
+          <ScrollView contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}>
+            <TaskDetailBody
+              selection={taskDetail}
+              task={detailLiveTask}
+              chatLabel={detailChatLabel}
+              loading={detailLoading}
+              error={detailError}
+            />
+            <View style={{ gap: spacing.sm }}>
+              {detailActions.includes('open-chat') ? (
+                <Button
+                  label={
+                    taskDetail.kind === 'important' && taskDetail.row.state === 'needs'
+                      ? taskDetail.row.id.startsWith('approval:')
+                        ? 'Review in chat'
+                        : 'Answer in chat'
+                      : 'Open in chat'
+                  }
+                  onPress={() => void openDetailInChat(taskDetail)}
+                />
+              ) : null}
+              {detailActions.includes('mark-seen') && taskDetail.kind === 'important' ? (
+                <Button
+                  label="Mark as seen"
+                  variant="outline"
+                  onPress={() => markTaskSeen(taskDetail.row.target.messageId)}
+                />
+              ) : null}
+              {detailActions.includes('keep-important') && taskDetail.kind === 'done-task' ? (
+                <Button
+                  label="Keep in Important"
+                  variant="outline"
+                  onPress={() => keepInImportant(taskDetail.row.finishMessageId)}
+                />
+              ) : null}
+              {detailActions.includes('stop') && detailTaskId ? (
+                <Button label="Stop" variant="outline" onPress={() => confirmStopTask(detailTaskId)} />
+              ) : null}
+              <Button label="Close" variant="ghost" onPress={closeTaskDetail} />
+            </View>
+          </ScrollView>
+        ) : null}
+      </Sheet>
+
+      {/* Suggestion preview: a row tap never starts a chat by accident (TASK-19X). */}
+      <Sheet visible={suggestionPreview !== null} onClose={() => setSuggestionPreview(null)} title="Suggestion">
+        {suggestionPreview ? (
+          <View style={{ padding: spacing.lg, gap: spacing.md }}>
+            <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, ...ownerTextStyle(suggestionPreview.title, 'medium') }}>
+              {suggestionPreview.title}
+            </Text>
+            <Text style={{ ...typeScale.secondary, color: colors.inkMuted, ...ownerTextStyle(suggestionPreview.when, 'regular') }}>
+              {suggestionPreview.when}
+            </Text>
+            {suggestionPreview.app ? (
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted, ...ownerTextStyle(suggestionPreview.app, 'regular') }}>
+                {suggestionPreview.app}
+              </Text>
+            ) : null}
+            <Button
+              label="Start"
+              onPress={() => {
+                const row = suggestionPreview;
+                setSuggestionPreview(null);
+                void startSuggestion(row);
+              }}
+            />
+            <Button
+              label="Hide"
+              variant="outline"
+              onPress={() => {
+                const row = suggestionPreview;
+                setSuggestionPreview(null);
+                hideSuggested(row);
+              }}
+            />
+            <Button label="Close" variant="ghost" onPress={() => setSuggestionPreview(null)} />
+          </View>
+        ) : null}
+      </Sheet>
       </View>
     </TabScreen>
+  );
+}
+
+function TaskDetailBody({
+  selection,
+  task,
+  chatLabel,
+  loading,
+  error,
+}: {
+  selection: TaskDetailSelection;
+  task: Task | null;
+  chatLabel: string;
+  loading: boolean;
+  error: string | null;
+}) {
+  const { colors } = useTheme();
+  const rowTitle = selection.row.title;
+  const rowLine = selection.row.line;
+  const rowAt = selection.row.at;
+  const stateLabel =
+    selection.kind === 'important'
+      ? taskStatusLabel(selection.row.state)
+      : selection.kind === 'working'
+        ? taskStatusLabel('working')
+        : taskStatusLabel(selection.row.status);
+  const title = task?.title || rowTitle;
+  const pill = task ? taskStatusLabel(task.status) : stateLabel;
+  const at = task?.closedAt ?? task?.updatedAt ?? rowAt;
+  const steps = task?.steps ?? [];
+  const currentStep = task?.stepIndex ?? 0;
+  const lines: Array<{ label: string; value: string }> = [];
+  if (task?.doneWhen) lines.push({ label: 'Done when', value: task.doneWhen });
+  if (task?.now) lines.push({ label: 'Now', value: task.now });
+  if (task?.question) lines.push({ label: 'Question', value: task.question });
+  if (task?.result) lines.push({ label: 'Result', value: task.result });
+  if (task?.cancelReason) lines.push({ label: 'Stopped because', value: task.cancelReason });
+  return (
+    <View style={{ gap: spacing.sm }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
+        <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold, flexShrink: 1 }}>
+          {ownerName(title, 60)}
+        </Text>
+        <View style={{ backgroundColor: colors.surfaceSage, borderRadius: radii.pill, paddingHorizontal: 8, paddingVertical: 1 }}>
+          <Text style={{ ...typeScale.caption, color: colors.accent, fontFamily: fonts.semibold }}>{pill}</Text>
+        </View>
+      </View>
+      <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+        {chatLabel}
+        {at ? ` · ${formatRelative(at)}` : ''}
+      </Text>
+      {!task && rowLine ? (
+        <Text style={{ ...typeScale.secondary, color: colors.ink, ...ownerTextStyle(rowLine, 'regular') }}>{rowLine}</Text>
+      ) : null}
+      {lines.map((entry) => (
+        <View key={entry.label} style={{ gap: 2 }}>
+          <Text style={{ ...typeScale.caption, color: colors.inkMuted, fontFamily: fonts.semibold }}>{entry.label}</Text>
+          <Text style={{ ...typeScale.secondary, color: colors.ink, ...ownerTextStyle(entry.value, 'regular') }}>
+            {entry.value}
+          </Text>
+        </View>
+      ))}
+      {steps.length > 0 ? (
+        <View style={{ gap: 4 }}>
+          <Text style={{ ...typeScale.caption, color: colors.inkMuted, fontFamily: fonts.semibold }}>Steps</Text>
+          {steps.map((step, index) => {
+            const stepDone = index < currentStep;
+            const stepActive = index === currentStep && !stepDone && task?.status === 'working';
+            return (
+              <View key={`${index}:${step}`} style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                <View
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: stepDone ? colors.accent : stepActive ? colors.attention : colors.line,
+                  }}
+                />
+                <Text
+                  style={{
+                    ...typeScale.secondary,
+                    color: stepDone ? colors.inkMuted : colors.ink,
+                    flex: 1,
+                    ...ownerTextStyle(step, 'regular'),
+                  }}
+                >
+                  {step}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+      {loading ? <Caption>Loading details…</Caption> : null}
+      {error ? <Caption>{error}</Caption> : null}
+    </View>
+  );
+}
+
+function DoneTaskRowView({ row, onOpen }: { row: DoneTaskRow; onOpen: () => void }) {
+  const { colors } = useTheme();
+  const pill = taskStatusLabel(row.status);
+  const lineDir = directionStyle(row.line);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${pill}. ${ownerName(row.title, 40)}. ${truncate(row.line, 120)}. ${formatRelative(row.at)}. Opens details.`}
+      onPress={onOpen}
+      style={({ pressed }) => ({
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: spacing.sm,
+        paddingHorizontal: spacing.lg,
+        paddingVertical: spacing.sm,
+        minHeight: 64,
+        borderTopWidth: hairline,
+        borderColor: colors.line,
+        opacity: pressed ? 0.7 : 1,
+      })}
+    >
+      <View style={{ paddingTop: 3 }}>
+        <Check size={18} color={row.status === 'done' ? colors.accent : colors.inkMuted} strokeWidth={2} />
+      </View>
+      <View style={{ flex: 1, gap: 2 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+          <Text numberOfLines={1} style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold, flexShrink: 1 }}>
+            {row.title}
+          </Text>
+          <Text style={{ ...typeScale.caption, color: row.status === 'done' ? colors.accent : colors.attention }}>{pill}</Text>
+          <View style={{ flex: 1 }} />
+          <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{formatRelative(row.at)}</Text>
+        </View>
+        <Text
+          numberOfLines={2}
+          style={{
+            ...typeScale.secondary,
+            color: colors.inkMuted,
+            fontFamily: isPersianText(row.line) ? fonts.persian : fonts.body,
+            writingDirection: lineDir.writingDirection,
+            textAlign: lineDir.textAlign,
+          }}
+        >
+          {row.line}
+        </Text>
+      </View>
+    </Pressable>
   );
 }
 
@@ -1979,7 +2555,7 @@ function ImportantRowView({ row, onOpen }: { row: ImportantRow; onOpen: () => vo
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${stateText}. ${ownerName(row.title, 40)}. ${truncate(row.line, 120)}. ${formatRelative(row.at)}. Opens the chat at that message.`}
+      accessibilityLabel={`${stateText}. ${ownerName(row.title, 40)}. ${truncate(row.line, 120)}. ${formatRelative(row.at)}. Opens details.`}
       onPress={onOpen}
       style={({ pressed }) => ({
         flexDirection: 'row',
@@ -2030,7 +2606,7 @@ function WorkingRowView({ row, onOpen }: { row: WorkingRow; onOpen: () => void }
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${ownerName(row.title, 40)}. Working. ${truncate(row.line, 100)}. Opens the chat.`}
+      accessibilityLabel={`${ownerName(row.title, 40)}. Working. ${truncate(row.line, 100)}. Opens details.`}
       onPress={onOpen}
       style={({ pressed }) => ({
         flexDirection: 'row',
@@ -2069,11 +2645,13 @@ function WorkingRowView({ row, onOpen }: { row: WorkingRow; onOpen: () => void }
 function SuggestedRowView({
   row,
   onStart,
+  onPreview,
   onMenu,
   onHide,
 }: {
   row: SuggestedRow;
   onStart: () => void;
+  onPreview: () => void;
   onMenu: () => void;
   onHide: () => void;
 }) {
@@ -2097,8 +2675,8 @@ function SuggestedRowView({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${ownerName(row.title, 40)}. ${row.when}${row.app ? `, ${ownerName(row.app, 30)}` : ''}`}
-        accessibilityHint="Hold for Hide"
-        onPress={onStart}
+        accessibilityHint="Opens the suggestion preview. Hold for Hide."
+        onPress={onPreview}
         onLongPress={onHide}
         delayLongPress={400}
         style={({ pressed }) => ({ flex: 1, minHeight: touchTarget, justifyContent: 'center', gap: 2, opacity: pressed ? 0.7 : 1 })}

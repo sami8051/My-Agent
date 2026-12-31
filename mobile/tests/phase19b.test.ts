@@ -333,14 +333,16 @@ test('approval result line folds to a result with time; failure and uncertain st
 
 // --- 4. Tasks ---------------------------------------------------------------
 
-test('tasks have three filters: All, Suggested, Scheduled; schedules show what, next, last result', () => {
-  assert.deepEqual(TASK_KIND_FILTERS.map((filter) => filter.label), ['All', 'Suggested', 'Scheduled']);
+test('tasks have four filters: All, Done, Suggested, Scheduled; schedules show what, next, last result', () => {
+  assert.deepEqual(TASK_KIND_FILTERS.map((filter) => filter.label), ['All', 'Done', 'Suggested', 'Scheduled']);
   const sections = [
     { key: 'important' as const, title: 'Important', items: [] as never[] },
+    { key: 'done' as const, title: 'Done', items: [{ kind: 'done-task' as const, id: 'done-task-history:t1', taskId: 't1', chatId: null, title: 'Done work', line: 'Finished.', status: 'done' as const, finishMessageId: 'f1', at: '2026-01-01T00:00:00.000Z' }] },
     { key: 'suggested' as const, title: 'Suggested', items: [{ kind: 'suggested' as const, id: 'a', title: 'Plan my week', when: 'Mon' }] },
     { key: 'scheduled' as const, title: 'Scheduled', items: scheduledTaskRows([schedule({ id: 's1', title: 'Morning inbox check', nextRun: '2026-01-01T07:00:00.000Z' })]) },
   ];
-  assert.equal(applyKindFilter(sections, 'all').length, 3);
+  assert.equal(applyKindFilter(sections, 'all').length, 4);
+  assert.deepEqual(applyKindFilter(sections, 'done').map((s) => s.key), ['done']);
   assert.deepEqual(applyKindFilter(sections, 'suggested').map((s) => s.key), ['suggested']);
   assert.deepEqual(applyKindFilter(sections, 'scheduled').map((s) => s.key), ['scheduled']);
   const rows = scheduledTaskRows([
