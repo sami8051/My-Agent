@@ -27,9 +27,12 @@ import type {
   Connection,
   ConnectResponse,
   ArtifactVersion,
+  AddedSkillPreview,
+  LocalSkill,
   MemoryArea,
   MemoryUpdate,
   MemoryView,
+  SkillHistory,
   Message,
   MessageHistoryPage,
   ModelSelection,
@@ -813,6 +816,149 @@ export class ApiClient {
 
   addNote(area: MemoryArea, text: string): Promise<MemoryUpdate> {
     return this.request<MemoryUpdate>('/api/memory/notes', { method: 'POST', body: { area, text } });
+  }
+
+  /**
+   * GET /api/memory/export: Markdown backup of memory. The access key goes only
+   * in the Authorization header to the owner's server origin, never in the URL.
+   */
+  async getMemoryExport(signal?: AbortSignal): Promise<{ text: string; filename: string | null }> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, '/api/memory/export');
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'GET',
+        headers: this.authHeaders({ Accept: 'text/markdown' }),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    const text = await response.text();
+    return { text, filename: response.headers.get('Content-Disposition') };
+  }
+
+  /** POST /api/memory/import: imports checked notes into memory. */
+  importMemory(notes: Array<{ area: MemoryArea; text: string }>): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/import', { method: 'POST', body: { notes } });
+  }
+
+  /** POST /api/memory/notes/:area/:slug/archive: moves a note to the archive. */
+  archiveNote(area: MemoryArea, slug: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(
+      `/api/memory/notes/${encodeURIComponent(area)}/${encodeURIComponent(slug)}/archive`,
+      { method: 'POST', body: {} },
+    );
+  }
+
+  /** POST /api/memory/archive/restore: brings an archived note back. */
+  restoreArchivedNote(path: string, archived: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/archive/restore', {
+      method: 'POST',
+      body: { path, archived },
+    });
+  }
+
+  /** POST /api/memory/archive/forget: permanently removes one archived note. */
+  forgetArchivedNote(path: string, archived: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/archive/forget', {
+      method: 'POST',
+      body: { path, archived },
+    });
+  }
+
+  /** POST /api/memory/skills: creates a learned skill from owner input. */
+  createSkill(input: { title: string; description: string; body: string }): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/skills', { method: 'POST', body: input });
+  }
+
+  /** PATCH /api/memory/skills/:name: edits the description or body of a skill. */
+  editSkill(name: string, change: { description?: string; body?: string }): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(`/api/memory/skills/${encodeURIComponent(name)}`, {
+      method: 'PATCH',
+      body: change,
+    });
+  }
+
+  /** DELETE /api/memory/skills/:name: removes a learned skill. */
+  deleteSkill(name: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(`/api/memory/skills/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** GET /api/memory/skills/:name/history: older versions of one skill. */
+  getSkillHistory(name: string): Promise<SkillHistory> {
+    return this.request<SkillHistory>(`/api/memory/skills/${encodeURIComponent(name)}/history`);
+  }
+
+  /** POST /api/memory/skills/:name/restore: brings back an older version of a skill. */
+  restoreSkillVersion(name: string, version: number): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(`/api/memory/skills/${encodeURIComponent(name)}/restore`, {
+      method: 'POST',
+      body: { version },
+    });
+  }
+
+  /** POST /api/memory/skill-archive/restore: brings back an archived learned skill. */
+  restoreArchivedSkill(name: string, archived: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/skill-archive/restore', {
+      method: 'POST',
+      body: { name, archived },
+    });
+  }
+
+  /** POST /api/memory/skill-archive/forget: permanently removes an archived skill. */
+  forgetArchivedSkill(name: string, archived: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/skill-archive/forget', {
+      method: 'POST',
+      body: { name, archived },
+    });
+  }
+
+  /** GET /api/memory/added-skills/local: skill files found on the PC. */
+  getLocalAddedSkills(): Promise<LocalSkill[]> {
+    return this.request<LocalSkill[]>('/api/memory/added-skills/local');
+  }
+
+  /** POST /api/memory/added-skills/preview: checks a skill before it can be added. */
+  previewAddedSkill(
+    input: { text: string } | { url: string } | { path: string } | { name: string },
+  ): Promise<AddedSkillPreview> {
+    return this.request<AddedSkillPreview>('/api/memory/added-skills/preview', {
+      method: 'POST',
+      body: input,
+    });
+  }
+
+  /** POST /api/memory/added-skills: adds a skill that was previewed with the same hash. */
+  addAddedSkill(
+    input: ({ text: string } | { url: string } | { path: string } | { name: string }) & { hash: string },
+  ): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>('/api/memory/added-skills', { method: 'POST', body: input });
+  }
+
+  /** POST /api/memory/added-skills/:name/confirm: confirms an added skill after an outside change. */
+  confirmAddedSkill(name: string, hash: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(
+      `/api/memory/added-skills/${encodeURIComponent(name)}/confirm`,
+      { method: 'POST', body: { hash } },
+    );
+  }
+
+  /** DELETE /api/memory/added-skills/:name: removes one added skill. */
+  removeAddedSkill(name: string): Promise<MemoryUpdate> {
+    return this.request<MemoryUpdate>(`/api/memory/added-skills/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    });
   }
 
   // Model

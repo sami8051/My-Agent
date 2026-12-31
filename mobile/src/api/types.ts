@@ -533,18 +533,99 @@ export interface MemoryArchived {
   sources: MemorySource[];
 }
 
+export interface LearnedSkillVersion {
+  version: number;
+  description: string;
+  body: string;
+  updated: string;
+}
+
+export interface LearnedSkill {
+  name: string;
+  description: string;
+  body: string;
+  learned: string;
+  updated: string;
+  edited: string | null;
+  task?: string | null;
+  overlayFor?: string | null;
+  version?: number;
+  stale?: boolean;
+  history?: LearnedSkillVersion[];
+}
+
+export interface ArchivedLearnedSkill {
+  name: string;
+  description: string;
+  body: string;
+  archived: string;
+}
+
+export interface AddedSkill {
+  name: string;
+  description: string;
+  body: string;
+  source: string;
+  added: string;
+  inUse: boolean;
+  hash: string;
+}
+
+export interface AddedSkillReplaces {
+  description: string;
+  body: string;
+  source: string;
+  added: string;
+}
+
+export interface AddedSkillPreview {
+  name: string;
+  description: string;
+  body: string;
+  source: string;
+  leftOut: string[];
+  notes: string[];
+  warnings: string[];
+  hash: string;
+  replaces?: AddedSkillReplaces;
+}
+
+export interface LocalSkill {
+  path: string;
+  name?: string;
+  added?: boolean;
+  changed?: boolean;
+  replaces?: boolean;
+  problem?: string;
+}
+
+export interface SkillHistory {
+  name: string;
+  version: number;
+  stale: boolean;
+  overlayFor: string | null;
+  history: LearnedSkillVersion[];
+}
+
+export interface MemoryImported {
+  added: number;
+  existing: number;
+  skipped: number;
+}
+
 export interface MemoryView {
   saving: boolean;
   sensitive: boolean;
   notes: MemoryNote[];
   archive: MemoryArchived[];
-  skills: unknown[];
-  skillArchive: unknown[];
-  addedSkills: unknown[];
+  skills: LearnedSkill[];
+  skillArchive: ArchivedLearnedSkill[];
+  addedSkills: AddedSkill[];
 }
 
 export interface MemoryUpdate extends MemoryView {
   path?: string;
+  imported?: MemoryImported;
 }
 
 // Models (reference/nod/models.ts)

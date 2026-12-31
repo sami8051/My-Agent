@@ -560,16 +560,16 @@ test('new screens keep KeyboardAvoider out of Sheets, confirm removals and mask 
   assert.ok(read('src/app/_layout.tsx').includes('paymentRequestIdFromLink'));
 });
 
-test('version is 1.8.3 (versionCode 33) in package.json, app.json, build.gradle and the pinned tests', () => {
+test('version is 1.8.4 (versionCode 34) in package.json, app.json, build.gradle and the pinned tests', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string; dependencies: Record<string, string> };
-  assert.equal(pkg.version, '1.8.3');
+  assert.equal(pkg.version, '1.8.4');
   assert.equal('expo-clipboard' in pkg.dependencies, true);
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.8.3');
-  assert.equal(appJson.expo.android.versionCode, 33);
+  assert.equal(appJson.expo.version, '1.8.4');
+  assert.equal(appJson.expo.android.versionCode, 34);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 33'));
-  assert.ok(gradle.includes('versionName "1.8.3"'));
+  assert.ok(gradle.includes('versionCode 34'));
+  assert.ok(gradle.includes('versionName "1.8.4"'));
   for (const file of [
     'tests/phase19t.test.ts',
     'tests/phase19w.test.ts',
@@ -577,8 +577,8 @@ test('version is 1.8.3 (versionCode 33) in package.json, app.json, build.gradle 
     'tests/phase18_account.test.ts',
   ]) {
     const source = read(file);
-    assert.ok(source.includes('1.8.3'), `${file} pins version 1.8.3`);
-    assert.ok(source.includes('33'), `${file} pins versionCode 33`);
+    assert.ok(source.includes('1.8.4'), `${file} pins version 1.8.4`);
+    assert.ok(source.includes('34'), `${file} pins versionCode 34`);
   }
 });
 

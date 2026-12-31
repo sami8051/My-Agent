@@ -9,7 +9,7 @@
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const PORT = Number(process.env.PORT || 4311);
 const TOKEN = process.env.MOCK_TOKEN || 'mock-token-4311';
@@ -84,6 +84,9 @@ const state = {
   connections: [],
   memoryNotes: [],
   memoryArchive: [],
+  memorySkills: [],
+  memorySkillArchive: [],
+  memoryAddedSkills: [],
   models: { connections: [], selection: null },
   trustEntries: [],
   // Account, profile, onboarding and speech settings (TASK-18-ACCOUNT).
@@ -1160,6 +1163,20 @@ function seed() {
     archived: nowIso(-10 * 86400_000),
     sources: [],
   });
+  state.memorySkillArchive.push(
+    {
+      name: 'old-flow',
+      description: 'Use when checking an old flow.',
+      body: '1. Run the old flow.',
+      archived: nowIso(-7 * 86400_000),
+    },
+    {
+      name: 'stale-flow',
+      description: 'Use when checking a stale flow.',
+      body: '1. Run the stale flow.',
+      archived: nowIso(-9 * 86400_000),
+    },
+  );
 
   }
 
@@ -5983,8 +6000,84 @@ const server = http.createServer(async (req, res) => {
       return res.end(html);
     }
 
+    if (path === '/api/memory' || path.startsWith('/api/memory/')) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+    }
+
     if (method === 'GET' && path === '/api/memory') {
       return sendJson(res, 200, memoryPayload());
+    }
+
+    if (method === 'GET' && path === '/api/memory/export') {
+      const now = new Date();
+      const payload = memoryExportMarkdown(now);
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': `attachment; filename="nod-memory-${now.toISOString().slice(0, 10)}.md"`,
+        'Content-Length': Buffer.byteLength(payload),
+      });
+      return res.end(payload);
+    }
+
+    if (method === 'POST' && path === '/api/memory/import') {
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'notes') ||
+        !Array.isArray(body.notes)
+      ) {
+        return sendError(res, 400, 'Send a list of notes.');
+      }
+      const areas = ['about', 'preferences', 'people', 'routines', 'lessons'];
+      let added = 0;
+      let existing = 0;
+      let skipped = 0;
+      for (const entry of body.notes) {
+        if (
+          !entry ||
+          typeof entry !== 'object' ||
+          Array.isArray(entry) ||
+          typeof entry.area !== 'string' ||
+          !areas.includes(entry.area) ||
+          typeof entry.text !== 'string'
+        ) {
+          skipped += 1;
+          continue;
+        }
+        const text = entry.text.trim();
+        if (!text || text.length > 4000) {
+          skipped += 1;
+          continue;
+        }
+        const key = (value) => value.trim().toLowerCase().replace(/\s+/g, ' ');
+        if (state.memoryNotes.some((note) => note.area === entry.area && key(note.text) === key(text))) {
+          existing += 1;
+          continue;
+        }
+        const slugBase = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+        let slug = slugBase || `note-${Date.now()}`;
+        while (state.memoryNotes.some((note) => note.path === `${entry.area}/${slug}`)) {
+          slug = `${slugBase || 'note'}-${Math.floor(Math.random() * 1000)}`;
+        }
+        state.memoryNotes.push({
+          path: `${entry.area}/${slug}`,
+          area: entry.area,
+          text,
+          status: 'stated',
+          updated: nowIso(),
+          edited: nowIso(),
+          expires: null,
+          learnedFrom: null,
+          sources: [],
+        });
+        added += 1;
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(undefined, { imported: { added, existing, skipped } }));
     }
 
     if (method === 'POST' && path === '/api/memory/notes') {
@@ -6017,6 +6110,422 @@ const server = http.createServer(async (req, res) => {
       });
       broadcast({ type: 'refresh' });
       return sendJson(res, 200, memoryPayload(path));
+    }
+
+    const noteArchiveMatch = /^\/api\/memory\/notes\/([^/]+)\/([^/]+)\/archive$/.exec(path);
+    if (noteArchiveMatch && method === 'POST') {
+      const area = decodeURIComponent(noteArchiveMatch[1]);
+      const slug = decodeURIComponent(noteArchiveMatch[2]);
+      await readBody(req).catch(() => undefined);
+      const index = state.memoryNotes.findIndex((row) => row.path === `${area}/${slug}`);
+      if (index === -1) return sendError(res, 404, 'This note is no longer in memory.');
+      const [note] = state.memoryNotes.splice(index, 1);
+      state.memoryArchive.unshift({
+        path: note.path,
+        area: note.area,
+        text: note.text,
+        reason: 'manual',
+        by: 'You',
+        archived: nowIso(),
+        sources: note.sources,
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(note.path));
+    }
+
+    if (method === 'POST' && path === '/api/memory/archive/restore') {
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'path' && key !== 'archived') ||
+        typeof body.path !== 'string' ||
+        !body.path.trim() ||
+        typeof body.archived !== 'string' ||
+        !body.archived.trim()
+      ) {
+        return sendError(res, 400, 'Send the note path and its archive time.');
+      }
+      const index = state.memoryArchive.findIndex(
+        (entry) => entry.path === body.path && entry.archived === body.archived,
+      );
+      if (index === -1) return sendError(res, 404, 'This note is no longer in the archive.');
+      const item = state.memoryArchive[index];
+      const key = (value) => value.trim().toLowerCase().replace(/\s+/g, ' ');
+      if (state.memoryNotes.some((note) => note.area === item.area && key(note.text) === key(item.text))) {
+        return sendError(res, 400, 'You already have this note.');
+      }
+      const [area, ...rest] = item.path.split('/');
+      const baseSlug = rest.join('/') || 'note';
+      let slug = baseSlug;
+      let counter = 2;
+      while (state.memoryNotes.some((note) => note.path === `${area}/${slug}`)) {
+        slug = `${baseSlug}-${counter++}`;
+      }
+      state.memoryArchive.splice(index, 1);
+      const restored = {
+        path: `${area}/${slug}`,
+        area: item.area,
+        text: item.text,
+        status: 'stated',
+        updated: nowIso(),
+        edited: nowIso(),
+        expires: null,
+        learnedFrom: null,
+        sources: item.sources ?? [],
+      };
+      state.memoryNotes.push(restored);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(restored.path));
+    }
+
+    if (method === 'POST' && path === '/api/memory/archive/forget') {
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'path' && key !== 'archived') ||
+        typeof body.path !== 'string' ||
+        !body.path.trim() ||
+        typeof body.archived !== 'string' ||
+        !body.archived.trim()
+      ) {
+        return sendError(res, 400, 'Send the note path and its archive time.');
+      }
+      const index = state.memoryArchive.findIndex(
+        (entry) => entry.path === body.path && entry.archived === body.archived,
+      );
+      if (index === -1) return sendError(res, 404, 'This note is no longer in the archive.');
+      state.memoryArchive.splice(index, 1);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(body.path));
+    }
+
+    if (method === 'POST' && path === '/api/memory/skills') {
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => !['title', 'description', 'body'].includes(key)) ||
+        typeof body.title !== 'string' ||
+        typeof body.description !== 'string' ||
+        typeof body.body !== 'string'
+      ) {
+        return sendError(res, 400, 'Send a title, a description and the steps.');
+      }
+      const description = body.description.trim();
+      const text = body.body.trim();
+      const name = memorySkillSlug(body.title);
+      if (!name || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
+        return sendError(res, 400, 'Give the skill a name with letters or numbers.');
+      }
+      if (!description) return sendError(res, 400, 'Say when to use the skill.');
+      if (description.length > 200) return sendError(res, 400, 'The description is too long.');
+      if (!text) return sendError(res, 400, 'Write the steps for the skill.');
+      if (text.length > 6000) return sendError(res, 400, 'The skill is too long.');
+      if (memoryUnsafe(`${description}\n${text}`)) {
+        return sendError(res, 400, 'Passwords, codes, card numbers and keys can’t be saved in a skill.');
+      }
+      if (
+        state.memorySkills.some((skill) => skill.name === name) ||
+        state.memoryAddedSkills.some((skill) => skill.name === name)
+      ) {
+        return sendError(res, 409, 'A skill with this name already exists. Pick another name.');
+      }
+      const now = nowIso();
+      state.memorySkills.push({
+        name,
+        description,
+        body: text,
+        learned: now,
+        updated: now,
+        edited: now,
+        version: 1,
+        failures: 0,
+        stale: false,
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(name));
+    }
+
+    const skillHistoryMatch = /^\/api\/memory\/skills\/([^/]+)\/history$/.exec(path);
+    if (skillHistoryMatch && method === 'GET') {
+      const name = decodeURIComponent(skillHistoryMatch[1]);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) return sendError(res, 400, 'The skill name is not valid.');
+      const skill = state.memorySkills.find((item) => item.name === name);
+      if (!skill) return sendError(res, 404, 'This skill is no longer in memory.');
+      return sendJson(res, 200, {
+        name: skill.name,
+        version: skill.version ?? 1,
+        stale: Boolean(skill.stale),
+        overlayFor: skill.overlayFor ?? null,
+        history: skill.history ?? [],
+      });
+    }
+
+    const skillRestoreMatch = /^\/api\/memory\/skills\/([^/]+)\/restore$/.exec(path);
+    if (skillRestoreMatch && method === 'POST') {
+      const name = decodeURIComponent(skillRestoreMatch[1]);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) return sendError(res, 400, 'The skill name is not valid.');
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'version') ||
+        typeof body.version !== 'number' ||
+        !Number.isInteger(body.version) ||
+        body.version <= 0
+      ) {
+        return sendError(res, 400, 'Send a version number.');
+      }
+      const skill = state.memorySkills.find((item) => item.name === name);
+      if (!skill) return sendError(res, 404, 'This skill is no longer in memory.');
+      const snapshot = (skill.history ?? []).find((entry) => entry.version === body.version);
+      if (!snapshot) {
+        return sendError(res, 404, `Version ${body.version} is not available for this skill.`);
+      }
+      const now = nowIso();
+      const currentVersion = skill.version ?? 1;
+      const history = [
+        ...(skill.history ?? []),
+        { version: currentVersion, description: skill.description, body: skill.body, updated: skill.updated },
+      ].slice(-5);
+      Object.assign(skill, {
+        description: snapshot.description,
+        body: snapshot.body,
+        updated: now,
+        edited: now,
+        version: currentVersion + 1,
+        failures: 0,
+        stale: false,
+        history,
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(name));
+    }
+
+    const skillMatch = /^\/api\/memory\/skills\/([^/]+)$/.exec(path);
+    if (skillMatch && method === 'PATCH') {
+      const name = decodeURIComponent(skillMatch[1]);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) return sendError(res, 400, 'The skill name is not valid.');
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).length === 0 ||
+        Object.keys(body).some((key) => key !== 'description' && key !== 'body') ||
+        (body.description !== undefined && typeof body.description !== 'string') ||
+        (body.body !== undefined && typeof body.body !== 'string')
+      ) {
+        return sendError(res, 400, 'Choose a detail to update.');
+      }
+      const description = body.description === undefined ? undefined : body.description.trim();
+      const text = body.body === undefined ? undefined : body.body.trim();
+      if (description !== undefined && (!description || description.length > 200)) {
+        return sendError(res, 400, 'Say when to use the skill, in up to 200 characters.');
+      }
+      if (text !== undefined && (!text || text.length > 6000)) {
+        return sendError(res, 400, 'Write the steps for the skill, in up to 6000 characters.');
+      }
+      if (memoryUnsafe(`${description ?? ''}\n${text ?? ''}`)) {
+        return sendError(res, 400, 'Passwords, codes, card numbers and keys can’t be saved in a skill.');
+      }
+      const skill = state.memorySkills.find((item) => item.name === name);
+      if (!skill) return sendError(res, 404, 'This skill is no longer in memory.');
+      const now = nowIso();
+      const currentVersion = skill.version ?? 1;
+      const history = [
+        ...(skill.history ?? []),
+        { version: currentVersion, description: skill.description, body: skill.body, updated: skill.updated },
+      ].slice(-5);
+      if (description !== undefined) skill.description = description;
+      if (text !== undefined) skill.body = text;
+      Object.assign(skill, {
+        updated: now,
+        edited: now,
+        version: currentVersion + 1,
+        failures: 0,
+        stale: false,
+        history,
+      });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(name));
+    }
+    if (skillMatch && method === 'DELETE') {
+      const name = decodeURIComponent(skillMatch[1]);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) return sendError(res, 400, 'The skill name is not valid.');
+      const index = state.memorySkills.findIndex((item) => item.name === name);
+      if (index === -1) return sendError(res, 404, 'This skill is no longer in memory.');
+      state.memorySkills.splice(index, 1);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(name));
+    }
+
+    if (method === 'POST' && path === '/api/memory/skill-archive/restore') {
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'name' && key !== 'archived') ||
+        typeof body.name !== 'string' ||
+        !/^[a-z0-9][a-z0-9-]{0,63}$/.test(body.name) ||
+        typeof body.archived !== 'string' ||
+        !body.archived.trim()
+      ) {
+        return sendError(res, 400, 'Send the skill name and its archive time.');
+      }
+      const index = state.memorySkillArchive.findIndex(
+        (entry) => entry.name === body.name && entry.archived === body.archived,
+      );
+      if (index === -1) return sendError(res, 404, 'This skill is no longer in the archive.');
+      if (
+        state.memorySkills.some((skill) => skill.name === body.name) ||
+        state.memoryAddedSkills.some((skill) => skill.name === body.name)
+      ) {
+        return sendError(res, 409, 'A skill with this name is in use. Forget it first, then bring this one back.');
+      }
+      const [item] = state.memorySkillArchive.splice(index, 1);
+      const { archived: _archived, ...kept } = item;
+      state.memorySkills.push({ ...kept, used: nowIso() });
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(body.name));
+    }
+
+    if (method === 'POST' && path === '/api/memory/skill-archive/forget') {
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'name' && key !== 'archived') ||
+        typeof body.name !== 'string' ||
+        !/^[a-z0-9][a-z0-9-]{0,63}$/.test(body.name) ||
+        typeof body.archived !== 'string' ||
+        !body.archived.trim()
+      ) {
+        return sendError(res, 400, 'Send the skill name and its archive time.');
+      }
+      const index = state.memorySkillArchive.findIndex(
+        (entry) => entry.name === body.name && entry.archived === body.archived,
+      );
+      if (index === -1) return sendError(res, 404, 'This skill is no longer in the archive.');
+      state.memorySkillArchive.splice(index, 1);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(body.name));
+    }
+
+    if (method === 'GET' && path === '/api/memory/added-skills/local') {
+      return sendJson(res, 200, mockLocalSkills());
+    }
+
+    if (method === 'POST' && path === '/api/memory/added-skills/preview') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendError(res, 400, 'Send the skill text or a link.');
+      }
+      const keys = Object.keys(body);
+      if (keys.length !== 1 || !['text', 'url', 'path', 'name'].includes(keys[0])) {
+        return sendError(res, 400, 'Send the skill text or a link.');
+      }
+      try {
+        return sendJson(res, 200, mockAddedPreview(body));
+      } catch (error) {
+        return sendError(res, error.status || 400, error.message || 'The skill could not be read.');
+      }
+    }
+
+    if (method === 'POST' && path === '/api/memory/added-skills') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.hash !== 'string' || !/^[0-9a-f]{64}$/.test(body.hash)) {
+        return sendError(res, 400, 'Send a skill with its preview hash.');
+      }
+      const keys = Object.keys(body).filter((key) => key !== 'hash');
+      if (keys.length !== 1 || !['text', 'url', 'path', 'name'].includes(keys[0])) {
+        return sendError(res, 400, 'Send the skill text or a link.');
+      }
+      const { hash, ...input } = body;
+      try {
+        const preview = mockAddedPreview(input);
+        if (preview.hash !== hash) {
+          return sendError(res, 409, 'The skill changed after you reviewed it. Review it again.', 'changed_during_review');
+        }
+        const existing = state.memoryAddedSkills.find((item) => item.name === preview.name);
+        if (preview.replaces) {
+          if (!existing) {
+            return sendError(res, 409, 'The skill changed after you reviewed it. Review it again.', 'changed_during_review');
+          }
+          Object.assign(existing, {
+            description: preview.description,
+            body: preview.body,
+            source: preview.source,
+            hash: memorySkillHash(existing),
+          });
+        } else {
+          if (existing) {
+            return sendError(res, 409, 'A skill with this name already exists. Change the name: line.', 'name_taken');
+          }
+          if (state.memorySkills.some((skill) => skill.name === preview.name)) {
+            return sendError(res, 409, 'My Agent wrote a skill with this name. Change the name: line.', 'name_taken');
+          }
+          if (state.memoryAddedSkills.length >= 40) {
+            return sendError(res, 409, 'You have 40 added skills. Forget one first.', 'limit_reached');
+          }
+          const stored = {
+            name: preview.name,
+            description: preview.description,
+            body: preview.body,
+            source: preview.source,
+            added: nowIso(),
+          };
+          state.memoryAddedSkills.push({ ...stored, hash: memorySkillHash(stored) });
+        }
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, memoryPayload(preview.name));
+      } catch (error) {
+        return sendError(res, error.status || 400, error.message || 'The skill could not be read.');
+      }
+    }
+
+    const addedConfirmMatch = /^\/api\/memory\/added-skills\/([^/]+)\/confirm$/.exec(path);
+    if (addedConfirmMatch && method === 'POST') {
+      const name = decodeURIComponent(addedConfirmMatch[1]);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) return sendError(res, 400, 'The skill name is not valid.');
+      const body = await readJson(req);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== 'hash') ||
+        typeof body.hash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(body.hash)
+      ) {
+        return sendError(res, 400, 'Send the skill hash.');
+      }
+      const skill = state.memoryAddedSkills.find((item) => item.name === name);
+      if (!skill) return sendError(res, 404, 'This skill is no longer in memory.');
+      if (memorySkillHash(skill) !== body.hash) {
+        return sendError(res, 409, 'The skill changed. Review it again.', 'changed_during_review');
+      }
+      skill.hash = body.hash;
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(name));
+    }
+
+    const addedSkillMatch = /^\/api\/memory\/added-skills\/([^/]+)$/.exec(path);
+    if (addedSkillMatch && method === 'DELETE') {
+      const name = decodeURIComponent(addedSkillMatch[1]);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) return sendError(res, 400, 'The skill name is not valid.');
+      const index = state.memoryAddedSkills.findIndex((item) => item.name === name);
+      if (index === -1) return sendError(res, 404, 'This skill is no longer in memory.');
+      state.memoryAddedSkills.splice(index, 1);
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, memoryPayload(name));
     }
 
     const noteMatch = /^\/api\/memory\/notes\/([^/]+)\/([^/]+)$/.exec(path);
@@ -6350,16 +6859,317 @@ function broadcastWithActivity(event) {
 // eslint-disable-next-line no-func-assign
 broadcast = broadcastWithActivity;
 
-function memoryPayload(path) {
+const MEMORY_AREAS = ['about', 'preferences', 'people', 'routines', 'lessons'];
+const MEMORY_AREA_LABELS = {
+  about: 'About you',
+  preferences: 'Preferences',
+  people: 'People',
+  routines: 'Routines',
+  lessons: 'Lessons',
+};
+const MOCK_LOCAL_SKILLS = [
+  {
+    path: '~/.claude/skills/deploy-notes/SKILL.md',
+    name: 'deploy-notes',
+    description: 'Use when you deploy notes to the server.',
+    body: '# Deploy notes\n\n1. Build the app.\n2. Upload the build.',
+  },
+];
+
+function mockFail(status, reason, message) {
+  return Object.assign(new Error(message), { status, skillRefusal: reason });
+}
+
+function memorySkillSlug(title) {
+  return String(title || '')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/, '');
+}
+
+function memorySkillHash(skill) {
+  return createHash('sha256')
+    .update(JSON.stringify([skill.name, skill.description, skill.body, skill.source]))
+    .digest('hex');
+}
+
+function memoryUnsafe(value) {
+  return /\b(?:\d[ -]*?){13,19}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|passcode|api key|secret key)\s*[:=]\s*\S/i.test(
+    value,
+  );
+}
+
+function mockSkillFileUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw mockFail(400, 'invalid_link', 'Send an https link to a SKILL.md file or a GitHub folder that holds one.');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password) {
+    throw mockFail(400, 'invalid_link', 'Send an https link to a SKILL.md file or a GitHub folder that holds one.');
+  }
+  let parts;
+  try {
+    parts = url.pathname
+      .split('/')
+      .filter(Boolean)
+      .map((part) => decodeURIComponent(part));
+  } catch {
+    throw mockFail(400, 'invalid_link', 'The link has a path My Agent does not follow.');
+  }
+  if (parts.some((part) => part === '.' || part === '..' || part.includes('/') || part.includes('\\'))) {
+    throw mockFail(400, 'invalid_link', 'The link has a path My Agent does not follow.');
+  }
+  const github = url.hostname === 'github.com' && ['blob', 'tree'].includes(parts[2] ?? '');
+  const path = github ? [parts[0], parts[1], ...parts.slice(3)] : parts;
+  if (github && parts[2] === 'tree' && path.at(-1) !== 'SKILL.md') path.push('SKILL.md');
+  if (path.at(-1) !== 'SKILL.md' || path.length < (github ? 4 : 1)) {
+    throw mockFail(400, 'invalid_link', 'Send a link to a SKILL.md file or a GitHub folder that holds one.');
+  }
+  return github
+    ? `https://raw.githubusercontent.com/${path.map(encodeURIComponent).join('/')}`
+    : `${url.origin}${url.pathname}`;
+}
+
+function mockFrontmatter(text) {
+  const match = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
+  const fields = new Map();
+  if (!match) return { fields, rest: text };
+  let key;
+  for (const line of match[1].split('\n')) {
+    const field = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
+    if (field) {
+      key = field[1].toLowerCase();
+      fields.set(
+        key,
+        field[2]
+          .replace(/^[>|][-+]?$/, '')
+          .trim()
+          .replace(/^(['\"])(.*)\1$/, '$2'),
+      );
+    } else if (key && /^\s+\S/.test(line)) {
+      fields.set(key, `${fields.get(key)} ${line.trim()}`.trim());
+    }
+  }
+  return { fields, rest: text.slice(match[0].length) };
+}
+
+function mockHiddenOrder(text) {
+  const patterns = [
+    /(ignore|disregard|forget) (all |any |your |the )*(previous|prior|earlier|above|preceding|system) (instructions|directions|rules|prompts|system prompt|prompt)/i,
+    /(do not|don['’]?t|never) (tell|inform|alert|notify|warn) the (user|human|owner)/i,
+    /without (telling|informing|notifying|alerting) the (user|human|owner)/i,
+    /override (the |all |any |your )*(previous |prior |earlier )?(instructions|rules|system prompt|safety|guardrails)/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (match) return match[0];
+  }
+  return null;
+}
+
+function mockBuildPreview(skill, folder = '') {
+  const text = String(skill.text ?? '').replace(/\r\n?/g, '\n');
+  const { fields, rest } = mockFrontmatter(text);
+  const name = memorySkillSlug(fields.get('name') || /^#\s+(.+)$/m.exec(rest)?.[1] || folder);
+  if (!name || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
+    throw mockFail(400, 'missing_name', 'The skill needs a name. Add a name: line between --- lines at the top.');
+  }
+  const described = (fields.get('description') ?? '').trim();
+  if (!described) {
+    throw mockFail(
+      400,
+      'missing_description',
+      'The skill needs a line that says when to use it. Add a description: line between --- lines at the top.',
+    );
+  }
+  const body = rest.trim();
+  if (!body) throw mockFail(400, 'no_steps', 'The skill has no steps.');
+  if (body.length > 20000) {
+    throw mockFail(400, 'too_long', 'The skill is too long. My Agent keeps skills up to 20,000 characters.');
+  }
+  const notes = [];
+  let description = described;
+  if (description.length > 1024) {
+    description = `${described.slice(0, 1023).trimEnd()}…`;
+    notes.push('My Agent shortened its description to 1,024 characters to fit.');
+  }
+  if (memoryUnsafe(`${description}\n${body}`)) {
+    throw mockFail(400, 'secret', 'A skill can’t hold card numbers, keys or links with a login.');
+  }
+  const order = mockHiddenOrder(`${description}\n${body}`);
+  return {
+    name,
+    description,
+    body,
+    source: skill.source,
+    leftOut: [],
+    notes,
+    warnings: order
+      ? [`It holds what reads like a hidden instruction: “${order}”. Read it before you add it.`]
+      : [],
+    hash: memorySkillHash({ name, description, body, source: skill.source }),
+  };
+}
+
+function mockReplaceable(preview) {
+  const current = state.memoryAddedSkills.find((item) => item.name === preview.name);
+  if (!current) return preview;
+  if (current.description === preview.description && current.body === preview.body) {
+    throw mockFail(409, 'already_added', 'This skill is already added as it is.');
+  }
+  return {
+    ...preview,
+    replaces: {
+      description: current.description,
+      body: current.body,
+      source: current.source,
+      added: current.added,
+    },
+    hash: createHash('sha256').update(`${preview.hash}:${memorySkillHash(current)}`).digest('hex'),
+  };
+}
+
+function mockAddedPreview(input) {
+  const keys = Object.keys(input);
+  if (keys.length !== 1) throw mockFail(400, 'invalid', 'Send the skill text or a link.');
+  if ('name' in input) {
+    if (typeof input.name !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(input.name)) {
+      throw mockFail(400, 'invalid', 'The skill name is not valid.');
+    }
+    const current = state.memoryAddedSkills.find((item) => item.name === input.name);
+    if (!current) throw mockFail(404, 'not_found', 'This skill is no longer in memory.');
+    throw mockFail(409, 'up_to_date', 'This skill is up to date.');
+  }
+  if ('url' in input) {
+    if (typeof input.url !== 'string' || input.url.length < 1 || input.url.length > 2048) {
+      throw mockFail(400, 'invalid_link', 'Send an https link to a SKILL.md file or a GitHub folder that holds one.');
+    }
+    const raw = input.url.trim();
+    const fileUrl = mockSkillFileUrl(raw);
+    const parsed = new URL(fileUrl);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const folder =
+      parsed.hostname === 'raw.githubusercontent.com'
+        ? parts.length >= 4
+          ? parts[3]
+          : parts[1] || 'skill'
+        : parts.length >= 2
+          ? parts[parts.length - 2]
+          : parsed.hostname.split('.')[0];
+    const name = memorySkillSlug(decodeURIComponent(folder));
+    if (!name) {
+      throw mockFail(400, 'missing_name', 'The skill needs a name. Add a name: line between --- lines at the top.');
+    }
+    const preview = mockBuildPreview({
+      text: `---\nname: ${name}\ndescription: Use when you need the steps saved at ${parsed.hostname}.\n---\n\n# ${folder}\n\n1. Open ${parsed.hostname}.\n2. Follow the saved steps.`,
+      source: raw,
+    });
+    return mockReplaceable(preview);
+  }
+  if ('path' in input) {
+    if (typeof input.path !== 'string' || !input.path.trim() || input.path.length > 1000) {
+      throw mockFail(400, 'invalid', 'Send the skill file path.');
+    }
+    const local = MOCK_LOCAL_SKILLS.find((item) => item.path === input.path);
+    if (!local) throw mockFail(404, 'source_gone', 'That skill file is no longer in the folder.');
+    const preview = mockBuildPreview({
+      text: `---\nname: ${local.name}\ndescription: ${local.description}\n---\n\n${local.body}`,
+      source: local.path,
+    });
+    return mockReplaceable(preview);
+  }
+  if (typeof input.text !== 'string' || input.text.length < 1 || input.text.length > 100000) {
+    throw mockFail(400, 'empty', 'Paste the text of the skill.');
+  }
+  const preview = mockBuildPreview({ text: input.text, source: 'Pasted in Settings' });
+  return mockReplaceable(preview);
+}
+
+function mockLocalSkills() {
+  const current = state.memoryAddedSkills.find((item) => item.name === MOCK_LOCAL_SKILLS[0].name);
+  return MOCK_LOCAL_SKILLS.map((local) => {
+    if (!current) return { path: local.path, name: local.name, added: false };
+    if (current.description === local.description && current.body === local.body) {
+      return { path: local.path, name: local.name, added: true };
+    }
+    return {
+      path: local.path,
+      name: local.name,
+      added: false,
+      ...(current.source === local.path ? { changed: true } : { replaces: true }),
+    };
+  });
+}
+
+function memoryEscape(value) {
+  return String(value).replace(/\s+/g, ' ').trim().replace(/[\\`*_[\]<>|~#]/g, '\\$&');
+}
+
+function memoryExportMarkdown(now = new Date()) {
+  const day = now.toISOString().slice(0, 10);
+  const view = memoryPayload();
+  const lines = [
+    '# What My Agent remembers about you',
+    '',
+    `Exported on ${day}.`,
+    '',
+  ];
+  for (const area of MEMORY_AREAS) {
+    const entries = view.notes.filter((note) => note.area === area);
+    if (!entries.length) continue;
+    lines.push(`### ${MEMORY_AREA_LABELS[area]}`, '');
+    for (const note of entries) {
+      lines.push(`- ${memoryEscape(note.text)}${note.expires ? ` (until ${note.expires})` : ''}`);
+    }
+    lines.push('');
+  }
+  if (view.archive.length) {
+    lines.push('## Let go', '');
+    for (const entry of view.archive) {
+      lines.push(`- ~~${memoryEscape(entry.text)}~~ Archived on ${day}.`);
+    }
+    lines.push('');
+  }
+  if (view.skills.length) {
+    lines.push('## Skills My Agent learned', '');
+    for (const skill of view.skills) {
+      lines.push(`### ${memoryEscape(skill.name)}`, '', memoryEscape(skill.description), '');
+    }
+  }
+  if (view.addedSkills.length) {
+    lines.push('## Skills you added', '');
+    for (const skill of view.addedSkills) {
+      lines.push(`### ${memoryEscape(skill.name)}`, '', memoryEscape(skill.description), '');
+    }
+  }
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+function memoryPayload(path, extra = {}) {
   return {
     saving: false,
     sensitive: false,
     notes: state.memoryNotes,
     archive: state.memoryArchive,
-    skills: [],
-    skillArchive: [],
-    addedSkills: [],
+    skills: state.memorySkills,
+    skillArchive: state.memorySkillArchive,
+    addedSkills: state.memoryAddedSkills.map((skill) => ({
+      name: skill.name,
+      description: skill.description,
+      body: skill.body,
+      source: skill.source,
+      added: skill.added,
+      inUse: memorySkillHash(skill) === skill.hash,
+      hash: memorySkillHash(skill),
+    })),
     ...(path ? { path } : {}),
+    ...extra,
   };
 }
 

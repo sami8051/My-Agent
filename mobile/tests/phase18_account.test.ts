@@ -402,21 +402,21 @@ test('user-facing text says My Agent and isolates typed names', () => {
   assert.equal(/(?<![A-Za-z])Nod(?![A-Za-z])/.test(voice), false);
 });
 
-test('version is 1.8.3 (versionCode 33) in package.json, app.json, build.gradle and the tests', () => {
+test('version is 1.8.4 (versionCode 34) in package.json, app.json, build.gradle and the tests', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.8.3');
+  assert.equal(pkg.version, '1.8.4');
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.8.3');
-  assert.equal(appJson.expo.android.versionCode, 33);
+  assert.equal(appJson.expo.version, '1.8.4');
+  assert.equal(appJson.expo.android.versionCode, 34);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 33'));
-  assert.ok(gradle.includes('versionName "1.8.3"'));
+  assert.ok(gradle.includes('versionCode 34'));
+  assert.ok(gradle.includes('versionName "1.8.4"'));
   const phase19t = read('tests/phase19t.test.ts');
-  assert.ok(phase19t.includes("appJson.expo.version, '1.8.3'"));
-  assert.ok(phase19t.includes('appJson.expo.android.versionCode, 33'));
+  assert.ok(phase19t.includes("appJson.expo.version, '1.8.4'"));
+  assert.ok(phase19t.includes('appJson.expo.android.versionCode, 34'));
   const phase19w = read('tests/phase19w.test.ts');
-  assert.ok(phase19w.includes("pkg.version, '1.8.3'"));
-  assert.ok(phase19w.includes('appJson.expo.android.versionCode, 33'));
+  assert.ok(phase19w.includes("pkg.version, '1.8.4'"));
+  assert.ok(phase19w.includes('appJson.expo.android.versionCode, 34'));
 });
 
 // ---------------------------------------------------------------------------
