@@ -215,6 +215,7 @@ const licenceFiles = [
   join(engine, 'desktop', 'licenses', 'postgresql.md'),
   join(engine, 'desktop', 'licenses', 'speech.md'),
   join(engine, 'desktop', 'licenses', 'workspace-tools.md'),
+  join(engine, 'desktop', 'licenses', 'studio-tools.md'),
 ];
 for (const file of licenceFiles) {
   const path = relative(nodDir, file).replaceAll('\\', '/');
@@ -259,6 +260,89 @@ if (!(await existing(electronLicense))) {
     join(nodDir, 'src', 'providers', 'docker', 'duckdb-query.py'),
     join(nodDir, 'src', 'providers', 'docker', 'workspace-tools.in'),
     join(nodDir, 'desktop', 'licenses', 'workspace-tools.md'),
+  ]) {
+    await checkFile(file);
+  }
+}
+
+// The studio image and its fixed tools, fonts, models and licence texts must ship.
+// U-2-Net replaces BiRefNet because the BiRefNet model needs more memory than the
+// studio container limit; no BiRefNet file or name is shipped.
+{
+  const studioDockerfile = join(nodDir, 'Dockerfile.studio');
+  const studioDockerText = await readFile(studioDockerfile, 'utf8').catch(() => '');
+  for (const needed of [
+    'studio-tools.txt',
+    'studio-licenses/',
+    '/opt/studio-tools',
+    '/opt/studio-models/u2net.onnx',
+    '8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491',
+    '/opt/studio-models/whisper',
+    'faster-whisper-small',
+  ]) {
+    if (!studioDockerText.includes(needed))
+      fail(`Dockerfile.studio is missing: ${needed}`);
+  }
+  for (const needed of [
+    '/opt/hyperframes',
+    'hyperframes',
+    'chromium',
+    'Vazirmatn',
+    'NotoNastaliqUrdu',
+    'FONTCONFIG_FILE=/opt/studio-fonts.conf',
+    'studio-join',
+    'studio-caption',
+    'studio-text',
+    'studio-cutout',
+    'studio-enlarge',
+    'studio-check',
+    'hyperframes-studio',
+  ]) {
+    if (!studioDockerText.includes(needed))
+      fail(`Dockerfile.studio is missing: ${needed}`);
+  }
+  if (/birefnet/i.test(studioDockerText))
+    fail('Dockerfile.studio still mentions BiRefNet');
+  const studioTools = join(nodDir, 'src', 'providers', 'docker', 'studio-tools.txt');
+  const studioToolsText = await readFile(studioTools, 'utf8').catch(() => '');
+  for (const needed of ['pillow==13.0.0', 'rembg==2.0.100', 'faster-whisper==1.2.1', 'scenedetect==0.7.4']) {
+    if (!studioToolsText.includes(needed)) fail(`studio-tools.txt is missing: ${needed}`);
+  }
+  if (!studioToolsText.includes('--hash=sha256:')) fail('studio-tools.txt has no file hashes');
+  const studioHyperframes = join(nodDir, 'src', 'providers', 'docker', 'studio-hyperframes-npm', 'package.json');
+  const studioHyperframesText = await readFile(studioHyperframes, 'utf8').catch(() => '{}');
+  let studioHyperframesVersion = '';
+  try {
+    studioHyperframesVersion = JSON.parse(studioHyperframesText)?.dependencies?.hyperframes || '';
+  } catch {
+    studioHyperframesVersion = '';
+  }
+  if (studioHyperframesVersion !== '0.10.84')
+    fail('studio-hyperframes-npm/package.json does not pin HyperFrames 0.10.84');
+  const studioLicenceFiles = [
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'STUDIO-NOTES.md'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'rembg.txt'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'faster-whisper.txt'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'whisper.txt'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'scenedetect.txt'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'vazirmatn-OFL.txt'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'noto-nastaliq-OFL.txt'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'u2net-LICENSE'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-licenses', 'hyperframes-LICENSE'),
+  ];
+  for (const file of [
+    studioDockerfile,
+    join(nodDir, 'src', 'providers', 'docker', 'studio-common.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-join.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-caption.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-text.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-cutout.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-enlarge.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-check.py'),
+    join(nodDir, 'src', 'providers', 'docker', 'studio-hyperframes'),
+    studioTools,
+    ...studioLicenceFiles,
+    join(nodDir, 'desktop', 'licenses', 'studio-tools.md'),
   ]) {
     await checkFile(file);
   }

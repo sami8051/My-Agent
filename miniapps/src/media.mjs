@@ -7,6 +7,7 @@ import { mediaSetupMethods } from './media-setup.mjs';
 import { mediaJobsMethods } from './media-jobs.mjs';
 import { mediaPictureMethods } from './media-picture.mjs';
 import { mediaWorkerMethods } from './media-worker.mjs';
+import { StudioService } from './studio.mjs';
 
 export { zonedDayMonth } from './media-common.mjs';
 import fs from 'node:fs';
@@ -52,6 +53,12 @@ export class MediaService {
     /** @type {Set<() => void>} */
     this.anyListeners = new Set();
     this.started = false;
+    this.studio = new StudioService(this, {
+      image: settings.studioImage,
+      runner: settings.studioRunner,
+      workRoot: settings.studioWorkRoot,
+      dockerPath: settings.studioDockerPath,
+    });
   }
 
   // ---------- lifecycle ----------
@@ -108,6 +115,7 @@ export class MediaService {
 
   close() {
     this.stopping = true;
+    this.studio.close();
     this.connectStates.clear();
     for (const timer of this.pollTimers.values()) clearTimeout(timer);
     this.pollTimers.clear();

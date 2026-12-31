@@ -90,7 +90,7 @@ export const mediaJobsMethods = {
       confirmedAt: row.confirmed_at ?? null,
       startedAt: row.started_at ?? null,
       finishedAt: row.finished_at ?? null,
-      canStop: row.status === 'waiting' || row.status === 'queued' || (row.status === 'running' && row.kind === 'picture'),
+      canStop: row.status === 'waiting' || row.status === 'queued' || (row.status === 'running' && (row.kind === 'picture' || row.kind === 'studio')),
       canConfirm: row.status === 'waiting' && row.wait_reason !== 'connect',
     };
   },
@@ -453,6 +453,11 @@ export const mediaJobsMethods = {
     this.expireWaiting();
     const row = this.getJobRow(id);
     if (!row) throw new AppError(404, 'Job not found.');
+    if (row.kind === 'studio') {
+      const stopped = this.studio ? await this.studio.stopJob(id) : false;
+      if (!stopped) throw new AppError(409, 'This job is already finished.');
+      return { job: this.jobJson(id), revision: this.store.revision() };
+    }
     if (row.status === 'waiting' || row.status === 'queued') {
       const outcome = moneyOutcome({ sent: false });
       this.updateJobNotice(id, {

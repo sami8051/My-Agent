@@ -440,6 +440,118 @@ export const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
+    name: 'studio_join',
+    description: 'Join 2 to 8 videos in order, with their sound, into one MP4. Fixed local studio tool, free, no network. The first clip sets the picture size (at most 1920 x 1080); other clips fit with black bars; a clip without sound gets silence. Returns the new video file id, width, height and length. Use media_get with the id to send the video.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clips: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 8,
+          items: { type: 'string' },
+          description: '2 to 8 video ids in the order they must play. Video ids come from media_status or an earlier studio result.',
+        },
+      },
+      required: ['clips'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'studio_caption',
+    description: 'Burn Persian or other captions into a video at the bottom or top. Fixed local studio tool with ffmpeg and libass, free, no network. Write Persian text exactly as the owner wrote it; letters join and right-to-left order is automatic. Give a list of timed captions, or one text for the whole video. style nastaliq uses Noto Nastaliq Urdu, style vazirmatn uses Vazirmatn. Caption text must not have braces or backslashes. Returns the new video file id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        video: { type: 'string', description: 'Video id from media_status or an earlier studio result.' },
+        text: { type: 'string', minLength: 1, maxLength: 2000, description: 'One caption shown for the whole video. Do not use with captions.' },
+        captions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 200,
+          description: 'Timed captions. Do not use with text.',
+          items: {
+            type: 'object',
+            properties: {
+              start: { type: 'number', minimum: 0, description: 'Start time in seconds.' },
+              end: { type: 'number', exclusiveMinimum: 0, description: 'End time in seconds.' },
+              text: { type: 'string', minLength: 1, maxLength: 500, description: 'Caption text, Persian written normally.' },
+            },
+            required: ['start', 'end', 'text'],
+            additionalProperties: false,
+          },
+        },
+        style: { type: 'string', enum: ['vazirmatn', 'nastaliq'], description: 'Font: vazirmatn (default) or nastaliq.' },
+        position: { type: 'string', enum: ['bottom', 'top'], description: 'Where the captions sit. Default bottom.' },
+        fontSize: { type: 'integer', minimum: 12, maximum: 200, description: 'Optional font size in pixels; default follows the video height.' },
+      },
+      required: ['video'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'studio_text_on_picture',
+    description: 'Write text on a picture in Persian or another right-to-left language with joined letters and correct order. Fixed local studio tool with Pillow and libraqm, free, no network. font nastaliq (Noto Nastaliq Urdu) is for calligraphy such as greetings; font vazirmatn (default) is clean text and numbers. Write the text exactly as the owner wrote it, including the half space. The text shrinks to fit. Returns the new picture file id and the picture itself.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        picture: { type: 'string', description: 'Picture upload id or our media file id.' },
+        text: { type: 'string', minLength: 1, maxLength: 500, description: 'The text to set on the picture. Use a new line for a second line.' },
+        font: { type: 'string', enum: ['vazirmatn', 'nastaliq'], description: 'vazirmatn (default) or nastaliq.' },
+        position: { type: 'string', enum: ['top', 'center', 'bottom'], description: 'Where the text sits. Default bottom.' },
+        color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$', description: 'Text colour as #rrggbb. Default #ffffff.' },
+        size: { type: 'integer', minimum: 8, maximum: 400, description: 'Optional font size in pixels; default fits the picture height.' },
+      },
+      required: ['picture', 'text'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'studio_cutout',
+    description: 'Cut the main subject out of a picture and give it a transparent background with rembg and the U-2-Net model. Fixed local studio tool, free, no network. Good for a person or product photo; the subject stays as it is. Returns the new PNG file id and the picture.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        picture: { type: 'string', description: 'Picture upload id or our media file id.' },
+      },
+      required: ['picture'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'studio_enlarge',
+    description: 'Make a picture larger, 2 to 4 times, with Pillow LANCZOS and a light sharpening. Fixed local studio tool, free, no network. This is a smooth simple enlargement; the result stays at most 4096 pixels a side. Returns the new picture file id and the picture.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        picture: { type: 'string', description: 'Picture upload id or our media file id.' },
+        scale: { type: 'integer', minimum: 2, maximum: 4, description: 'How many times larger. 2 to 4. Default 2.' },
+      },
+      required: ['picture'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'studio_check_video',
+    description: 'Check a finished video: find scene cuts, take one frame per second, make a contact sheet and write a transcript with faster-whisper small on this PC. Fixed local studio tool, free, no network. When expectText is given, the result says which expected words were not heard and the ratio found. Returns the contact sheet picture id and the numbers, cuts and transcript. language is auto, fa or en.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        video: { type: 'string', description: 'Video id from media_status or an earlier studio result.' },
+        language: { type: 'string', enum: ['auto', 'fa', 'en'], description: 'Spoken language: auto (default), fa or en.' },
+        expectText: { type: 'string', maxLength: 500, description: 'Optional words or sentence that should be heard in the video.' },
+      },
+      required: ['video'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
     name: 'media_status',
     description: 'Read one picture or video job by id: status, status waiting for the owner\'s yes, price, cost, files and a plain sentence on failure. With wait, waits up to 240 seconds and ends early when done or when the owner must confirm. Read only.',
     inputSchema: {
@@ -559,6 +671,50 @@ export function createMcp({ store, signal, media }) {
       .replace(/[\u0000-\u001f\u007f]/g, ' ');
     return `Put this link on its own line at the end of your answer, as [${safeName}](${app.link}); the owner sees it as a card.`;
   };
+  /** @param {any} finished */
+  const studioResponse = (finished) => {
+    const MAX_TOGETHER = 40 * 1024 * 1024;
+    const content = [];
+    const skipped = [];
+    let total = 0;
+    for (const file of finished.job.files) {
+      if (file.kind !== 'picture') continue;
+      let bytes;
+      try {
+        const filePath = media.filePath(file.id);
+        const size = fs.statSync(filePath).size;
+        if (size > MAX_TOGETHER || total + size > MAX_TOGETHER) {
+          skipped.push(file.id);
+          continue;
+        }
+        bytes = fs.readFileSync(filePath);
+      } catch {
+        skipped.push(file.id);
+        continue;
+      }
+      total += bytes.length;
+      content.push({ type: 'image', data: bytes.toString('base64'), mimeType: file.type });
+    }
+    const summary = {
+      jobId: finished.jobId,
+      ids: finished.job.files.map((file) => file.id),
+      files: finished.job.files.map((file) => ({
+        id: file.id,
+        kind: file.kind,
+        type: file.type,
+        size: file.size,
+        name: file.name,
+        width: file.width,
+        height: file.height,
+      })),
+      info: finished.info,
+      omitted: skipped,
+      message: skipped.length > 0 ? 'Some pictures are too large to send here; get them with media_get.' : 'Done.',
+    };
+    return { mcpContent: [{ type: 'text', text: JSON.stringify(summary) }, ...content] };
+  };
+  /** @param {string} tool @param {Record<string, any>} args */
+  const runStudio = (tool, args) => media.studio.runTool(tool, args).then(studioResponse);
   const handlers = {
     apps_list(args) {
       rejectUnknown(args, []);
@@ -967,6 +1123,30 @@ export function createMcp({ store, signal, media }) {
             : 'Waiting for the owner to confirm on the phone. Show the price in one short sentence and say that Yes is on the card, with the job id. Do not ask the owner again and again.',
         }),
       }] };
+    },
+
+    studio_join(args) {
+      return runStudio('studio_join', args);
+    },
+
+    studio_caption(args) {
+      return runStudio('studio_caption', args);
+    },
+
+    studio_text_on_picture(args) {
+      return runStudio('studio_text_on_picture', args);
+    },
+
+    studio_cutout(args) {
+      return runStudio('studio_cutout', args);
+    },
+
+    studio_enlarge(args) {
+      return runStudio('studio_enlarge', args);
+    },
+
+    studio_check_video(args) {
+      return runStudio('studio_check_video', args);
     },
 
     async media_status(args) {
