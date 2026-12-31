@@ -1,0 +1,1391 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index ee84c31..f0f2b04 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -97,6 +97,14 @@ import { createPhoneAccess } from './myagent/phone-access.mjs';
+ import { readAbout, startUpdateCheck, restartChoice } from './myagent/about.mjs';
+ import { mediaRequest, isSafeConnectUrl, SERVICE_OFF_MESSAGE } from './myagent/media.mjs';
+ import { todosRequest } from './myagent/todos.mjs';
++import {
++  createBackup,
++  verifyBackup,
++  restoreBackup,
++  listBackups,
++  readBackupConfig,
++  saveBackupConfig,
++} from './myagent/backup.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -2979,6 +2987,17 @@ async function myAgentAboutInfo() {
+   };
+ }
+ 
++function backupConfigPath() {
++  return join(app.getPath('userData'), 'backup-config.json');
++}
++
++function backupOwnerSources() {
++  return [
++    { name: 'profile', path: profileRoot },
++    { name: 'phone-access', path: join(app.getPath('userData'), 'phone-access') },
++  ];
++}
++
+ const myAgentAboutActions = {
+   read: myAgentAboutInfo,
+   update: () => startUpdateCheck({ appData: app.getPath('appData'), testInstall, env: process.env }),
+@@ -5871,6 +5890,155 @@ else {
+           safePayload,
+         );
+       });
++      ipcMain.handle('myagent:backup:status', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const config = readBackupConfig(backupConfigPath());
++        return {
++          ok: true,
++          config,
++          backups: config.folder ? listBackups(config.folder).slice(0, config.keepCount) : [],
++        };
++      });
++      ipcMain.handle('myagent:backup:choose-folder', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const parent = engineWindow && !engineWindow.isDestroyed() ? engineWindow : undefined;
++        const options = {
++          title: 'Choose a folder for My Agent backups',
++          buttonLabel: 'Use this folder',
++          properties: ['openDirectory', 'createDirectory'],
++        };
++        const picked = parent
++          ? await dialog.showOpenDialog(parent, options)
++          : await dialog.showOpenDialog(options);
++        if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true };
++        return { ok: true, folder: resolve(picked.filePaths[0]) };
++      });
++      ipcMain.handle('myagent:backup:choose-file', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const parent = engineWindow && !engineWindow.isDestroyed() ? engineWindow : undefined;
++        const options = {
++          title: 'Choose a My Agent backup',
++          buttonLabel: 'Use this backup',
++          properties: ['openFile'],
++          filters: [{ name: 'My Agent backup', extensions: ['myagent-backup'] }],
++        };
++        const picked = parent
++          ? await dialog.showOpenDialog(parent, options)
++          : await dialog.showOpenDialog(options);
++        if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true };
++        const file = resolve(picked.filePaths[0]);
++        if (!file.toLowerCase().endsWith('.myagent-backup')) {
++          return { ok: false, message: 'Choose a My Agent backup file.' };
++        }
++        return { ok: true, file };
++      });
++      ipcMain.handle('myagent:backup:save-config', async (event, patch) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
++          return { ok: false, message: 'The backup setting is not valid.' };
++        }
++        const allowed = ['folder', 'nightlyEnabled', 'keepCount'];
++        if (Object.keys(patch).some((key) => !allowed.includes(key))) {
++          return { ok: false, message: 'One backup setting is not allowed.' };
++        }
++        const next = {};
++        if (patch.folder !== undefined) next.folder = patch.folder;
++        if (patch.nightlyEnabled !== undefined) next.nightlyEnabled = patch.nightlyEnabled;
++        if (patch.keepCount !== undefined) next.keepCount = patch.keepCount;
++        return saveBackupConfig(backupConfigPath(), next);
++      });
++      ipcMain.handle('myagent:backup:run', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++          return { ok: false, message: 'The backup request is not valid.' };
++        }
++        if (Object.keys(payload).some((key) => !['password', 'confirmPassword'].includes(key))) {
++          return { ok: false, message: 'The backup request is not valid.' };
++        }
++        let password = typeof payload.password === 'string' ? payload.password : '';
++        try {
++          if (payload.confirmPassword !== undefined && payload.confirmPassword !== password) {
++            return { ok: false, message: 'The two passwords do not match.' };
++          }
++          const config = readBackupConfig(backupConfigPath());
++          if (!config.folder) return { ok: false, message: 'Choose a backup folder first.' };
++          const result = createBackup({
++            sources: backupOwnerSources(),
++            destDir: config.folder,
++            password,
++            keepCount: config.keepCount,
++            appVersion: app.getVersion(),
++          });
++          if (!result.ok) {
++            saveBackupConfig(backupConfigPath(), { lastError: result.message });
++            return { ok: false, message: result.message };
++          }
++          saveBackupConfig(backupConfigPath(), {
++            lastVerifiedAt: result.verifiedAt,
++            lastFile: result.file,
++            lastError: null,
++          });
++          return { ok: true, ...result };
++        } finally {
++          password = '';
++        }
++      });
++      ipcMain.handle('myagent:backup:verify', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++          return { ok: false, message: 'The backup request is not valid.' };
++        }
++        if (Object.keys(payload).some((key) => !['filePath', 'password'].includes(key))) {
++          return { ok: false, message: 'The backup request is not valid.' };
++        }
++        let password = typeof payload.password === 'string' ? payload.password : '';
++        try {
++          if (typeof payload.filePath !== 'string' || !payload.filePath.trim()) {
++            return { ok: false, message: 'Choose a backup file.' };
++          }
++          const result = verifyBackup(resolve(payload.filePath), password);
++          if (!result.ok) return result;
++          return { ok: true, ...result, filePath: resolve(payload.filePath) };
++        } finally {
++          password = '';
++        }
++      });
++      ipcMain.handle('myagent:backup:restore', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++          return { ok: false, message: 'The restore request is not valid.' };
++        }
++        if (
++          Object.keys(payload).some((key) => !['filePath', 'password', 'confirmed'].includes(key))
++        ) {
++          return { ok: false, message: 'The restore request is not valid.' };
++        }
++        let password = typeof payload.password === 'string' ? payload.password : '';
++        try {
++          if (payload.confirmed !== true) {
++            return { ok: false, message: 'Confirm that you want to restore this backup.' };
++          }
++          if (typeof payload.filePath !== 'string' || !payload.filePath.trim()) {
++            return { ok: false, message: 'Choose a backup file.' };
++          }
++          const result = restoreBackup({
++            filePath: resolve(payload.filePath),
++            password,
++            targets: backupOwnerSources(),
++            backupAsideDir: join(app.getPath('userData'), 'backup-aside'),
++          });
++          if (!result.ok) return result;
++          return {
++            ok: true,
++            restoredFiles: result.restoredFiles,
++            restoredCount: result.restoredCount,
++            asideDir: result.asideDir,
++            needsRestart: true,
++          };
++        } finally {
++          password = '';
++        }
++      });
+       ipcMain.handle('myagent:apps:list', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         if (!phoneAccess) return { ok: false, error: 'My apps is starting. Try again in a moment.' };
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 1b28a47..02f8b79 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -164,6 +164,15 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   jobs: {
+     onChanged: (listener) => subscribe('myagent:media:jobs:changed', listener),
+   },
++  backup: {
++    status: () => invoke('myagent:backup:status'),
++    chooseFolder: () => invoke('myagent:backup:choose-folder'),
++    chooseFile: () => invoke('myagent:backup:choose-file'),
++    saveConfig: (patch) => invoke('myagent:backup:save-config', patch),
++    run: (payload) => invoke('myagent:backup:run', payload),
++    verify: (payload) => invoke('myagent:backup:verify', payload),
++    restore: (payload) => invoke('myagent:backup:restore', payload),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index 469098f..db26d7b 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -20,6 +20,7 @@
+   "/settings/computer-use": "Settings > Computer use",
+   "/settings/phones": "Settings > Phones",
+   "/settings/privacy": "Settings > Privacy & data",
++  "/settings/backup": "Settings > Backup & restore",
+   "/onboarding": "Onboarding",
+   "/you": "You",
+   "/memory": "Memory",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index 0ee1b80..25051d0 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -10,6 +10,7 @@
+     "/settings/computer-use",
+     "/settings/phones",
+     "/settings/privacy",
++    "/settings/backup",
+     "/usage",
+     "/vault"
+   ],
+@@ -33,6 +34,7 @@
+     "/settings/computer-use",
+     "/settings/phones",
+     "/settings/privacy",
++    "/settings/backup",
+     "/usage",
+     "/vault",
+     "/onboarding",
+diff --git a/src/web/components/account-menu.tsx b/src/web/components/account-menu.tsx
+index 0caad84..47f3b64 100644
+--- a/src/web/components/account-menu.tsx
++++ b/src/web/components/account-menu.tsx
+@@ -9,6 +9,7 @@ export type AccountTab =
+   | 'Skills'
+   | 'Computer use'
+   | 'Privacy & data'
++  | 'Backup & restore'
+   | 'Usage'
+   | 'Vault'
+   | 'Phones';
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+index dfdc785..a27698b 100644
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -21,6 +21,7 @@ import { ChromeBrowserSettings } from './chrome-browser-settings';
+ import { Phones } from '../pages/phones';
+ import { ComputerUseSettings } from './computer-use-settings';
+ import { ModelSettings } from './models';
++import { BackupSettings } from '../pages/backup';
+ import { VoiceSettings } from './voice-settings';
+ import { Memory, type MemoryNavigationState } from '../pages/memory';
+ import { GeneralPreferences, QuietHours } from './settings-preferences';
+@@ -448,6 +449,16 @@ export function AccountSettings({
+                     ))}
+                   </Suspense>
+                 )}
++                <section
++                  className="settings-category settings-page"
++                  aria-labelledby={`${id}-backup`}
++                  hidden={section !== 'backup'}
++                >
++                  <h2 id={`${id}-backup`} tabIndex={-1}>
++                    Backup & restore
++                  </h2>
++                  <BackupSettings />
++                </section>
+                 <section
+                   className="settings-category settings-privacy"
+                   aria-labelledby={`${id}-privacy`}
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index 35dd7c8..77accf7 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -5,6 +5,7 @@ import './page-title.css';
+ const subtitles: Record<string, string> = {
+   '/tasks': 'Every schedule in one place.',
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
++  '/settings/backup': 'Back up, verify and restore My Agent data.',
+ };
+ 
+ export const pagesWithOwnHeader = new Set(['/library', '/apps', '/channels', '/phones']);
+diff --git a/src/web/components/settings-nav.tsx b/src/web/components/settings-nav.tsx
+index 80500dc..4c1fb53 100644
+--- a/src/web/components/settings-nav.tsx
++++ b/src/web/components/settings-nav.tsx
+@@ -4,6 +4,7 @@ import type { AccountTab } from './account-menu';
+ import {
+   Bell,
+   Brain,
++  FileArchive,
+   Gauge,
+   KeyRound,
+   ListChecks,
+@@ -31,6 +32,7 @@ const sectionIcons = {
+   computer: Monitor,
+   phones: Smartphone,
+   privacy: ShieldCheck,
++  backup: FileArchive,
+   usage: Gauge,
+   vault: Vault,
+ };
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 04100d2..efcabec 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -107,6 +107,19 @@ export type MyAgentDesktopBridge = {
+   jobs?: {
+     onChanged(listener: (value: { revision?: number }) => void): () => void;
+   };
++  backup?: {
++    status(): Promise<MyAgentBackupStatus>;
++    chooseFolder(): Promise<MyAgentBackupFolderAnswer>;
++    chooseFile(): Promise<MyAgentBackupFileAnswer>;
++    saveConfig(patch: Record<string, unknown>): Promise<MyAgentBackupConfigAnswer>;
++    run(payload: { password: string; confirmPassword?: string }): Promise<MyAgentBackupResult>;
++    verify(payload: { filePath: string; password: string }): Promise<MyAgentBackupResult>;
++    restore(payload: {
++      filePath: string;
++      password: string;
++      confirmed: boolean;
++    }): Promise<MyAgentBackupResult>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -157,6 +170,68 @@ export type MyAgentTodosAnswer = {
+   status?: number;
+ };
+ 
++export type MyAgentBackupConfig = {
++  folder: string;
++  nightlyEnabled: boolean;
++  keepCount: number;
++  lastVerifiedAt: string | null;
++  lastFile: string | null;
++  lastError: string | null;
++};
++
++export type MyAgentBackupItem = {
++  name: string;
++  path: string;
++  size: number;
++  createdAt: string;
++  verified: boolean;
++  verifiedAt: string | null;
++};
++
++export type MyAgentBackupStatus = {
++  ok: boolean;
++  config?: MyAgentBackupConfig;
++  backups?: MyAgentBackupItem[];
++  message?: string;
++};
++
++export type MyAgentBackupFolderAnswer = {
++  ok: boolean;
++  folder?: string;
++  canceled?: boolean;
++  message?: string;
++};
++
++export type MyAgentBackupFileAnswer = {
++  ok: boolean;
++  file?: string;
++  canceled?: boolean;
++  message?: string;
++};
++
++export type MyAgentBackupConfigAnswer = {
++  ok: boolean;
++  config?: MyAgentBackupConfig;
++  message?: string;
++};
++
++export type MyAgentBackupResult = {
++  ok: boolean;
++  message?: string;
++  file?: string;
++  path?: string;
++  size?: number;
++  fileCount?: number;
++  totalBytes?: number;
++  createdAt?: string;
++  verifiedAt?: string;
++  sources?: string[];
++  restoredFiles?: string[];
++  restoredCount?: number;
++  asideDir?: string;
++  needsRestart?: boolean;
++};
++
+ export async function myAgentAbout(): Promise<MyAgentAbout | null> {
+   const bridge = (window as unknown as { myAgentDesktop?: { about?: () => Promise<MyAgentAbout> } })
+     .myAgentDesktop;
+@@ -341,6 +416,151 @@ export async function myAgentRestartChoice(
+   }
+ }
+ 
++type BackupBridge = NonNullable<MyAgentDesktopBridge['backup']>;
++
++function backupBridge(): BackupBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { backup?: BackupBridge } }).myAgentDesktop;
++  return bridge?.backup ?? null;
++}
++
++export async function myAgentBackupStatus(): Promise<MyAgentBackupStatus> {
++  const bridge = backupBridge();
++  if (typeof bridge?.status !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.status();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The backup settings could not be read.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The backup settings could not be read.',
++    };
++  }
++}
++
++export async function myAgentBackupChooseFolder(): Promise<MyAgentBackupFolderAnswer> {
++  const bridge = backupBridge();
++  if (typeof bridge?.chooseFolder !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.chooseFolder();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The backup folder could not be chosen.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The backup folder could not be chosen.',
++    };
++  }
++}
++
++export async function myAgentBackupChooseFile(): Promise<MyAgentBackupFileAnswer> {
++  const bridge = backupBridge();
++  if (typeof bridge?.chooseFile !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.chooseFile();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The backup file could not be chosen.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The backup file could not be chosen.',
++    };
++  }
++}
++
++export async function myAgentBackupSaveConfig(
++  patch: Record<string, unknown>,
++): Promise<MyAgentBackupConfigAnswer> {
++  const bridge = backupBridge();
++  if (typeof bridge?.saveConfig !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.saveConfig(patch);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The backup setting could not be saved.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The backup setting could not be saved.',
++    };
++  }
++}
++
++export async function myAgentBackupRun(payload: {
++  password: string;
++  confirmPassword?: string;
++}): Promise<MyAgentBackupResult> {
++  const bridge = backupBridge();
++  if (typeof bridge?.run !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.run(payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The backup could not be made.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The backup could not be made.',
++    };
++  }
++}
++
++export async function myAgentBackupVerify(payload: {
++  filePath: string;
++  password: string;
++}): Promise<MyAgentBackupResult> {
++  const bridge = backupBridge();
++  if (typeof bridge?.verify !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.verify(payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The backup could not be checked.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The backup could not be checked.',
++    };
++  }
++}
++
++export async function myAgentBackupRestore(payload: {
++  filePath: string;
++  password: string;
++  confirmed: boolean;
++}): Promise<MyAgentBackupResult> {
++  const bridge = backupBridge();
++  if (typeof bridge?.restore !== 'function') {
++    return { ok: false, message: 'Backup is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.restore(payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The restore did not finish.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : 'The restore did not finish.',
++    };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index 451f634..3494e62 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -11,6 +11,7 @@ const sidebarKeys: Record<string, string> = {
+   '/channels': '4',
+   '/usage': '5',
+   '/vault': '6',
++  '/settings/backup': '0',
+ };
+ 
+ export const sidebarItems = (sidebarRoutes.sidebar as string[]).map((path) => {
+diff --git a/src/web/lib/settings-sections.ts b/src/web/lib/settings-sections.ts
+index 85973b3..33225a3 100644
+--- a/src/web/lib/settings-sections.ts
++++ b/src/web/lib/settings-sections.ts
+@@ -12,6 +12,7 @@ const sectionIds: Record<string, string> = {
+   '/settings/computer-use': 'computer',
+   '/settings/phones': 'phones',
+   '/settings/privacy': 'privacy',
++  '/settings/backup': 'backup',
+   '/usage': 'usage',
+   '/vault': 'vault',
+ };
+diff --git a/src/web/pages/backup.css b/src/web/pages/backup.css
+new file mode 100644
+index 0000000..54d319f
+--- /dev/null
++++ b/src/web/pages/backup.css
+@@ -0,0 +1,186 @@
++.backup-settings {
++  display: flex;
++  flex-direction: column;
++  gap: 18px;
++  max-width: 880px;
++  padding-bottom: 32px;
++}
++
++.bk-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++
++.bk-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.bk-section h2 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.bk-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.bk-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 16px;
++}
++
++.bk-copy {
++  display: flex;
++  flex: 1 1 260px;
++  flex-direction: column;
++  gap: 3px;
++  min-width: 0;
++}
++
++.bk-label {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++}
++
++.bk-path {
++  margin: 0;
++  overflow-wrap: anywhere;
++  color: var(--color-text);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.bk-form {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++}
++
++.bk-field {
++  display: flex;
++  flex: 0 1 220px;
++  flex-direction: column;
++  gap: 4px;
++  min-width: 160px;
++}
++
++.bk-field > span {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++}
++
++.bk-field select {
++  min-height: 32px;
++  padding: 0 8px;
++  border: 1px solid var(--input-border, var(--color-border));
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: var(--text-control);
++}
++
++.bk-field select:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++
++.bk-actions {
++  display: flex;
++  flex: 1 1 100%;
++  flex-wrap: wrap;
++  gap: 8px;
++  justify-content: flex-end;
++}
++
++.bk-confirm {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding: 12px 14px;
++  border: 1px solid var(--error);
++  border-radius: 10px;
++  background: var(--error-soft);
++}
++
++.bk-confirm p {
++  margin: 0;
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.bk-list {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.bk-item {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 12px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.bk-item-name {
++  flex: 1 1 220px;
++  min-width: 0;
++  overflow-wrap: anywhere;
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.bk-item-meta {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.bk-badge {
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--success-soft);
++  color: var(--success);
++  font-size: 12px;
++}
++
++@media (max-width: 640px) {
++  .backup-settings {
++    padding-bottom: 24px;
++  }
++  .bk-section {
++    padding: 14px;
++  }
++  .bk-field {
++    flex: 1 1 160px;
++  }
++}
+diff --git a/src/web/pages/backup.tsx b/src/web/pages/backup.tsx
+new file mode 100644
+index 0000000..2ede133
+--- /dev/null
++++ b/src/web/pages/backup.tsx
+@@ -0,0 +1,584 @@
++// TASK-2Q: Settings > Backup & restore.
++// One encrypted file with the owner's password. A backup counts only after
++// My Agent opens, decrypts and verifies everything in it.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import { Switch } from '../ui/check-controls';
++import {
++  myAgentBackupChooseFile,
++  myAgentBackupChooseFolder,
++  myAgentBackupRestore,
++  myAgentBackupRun,
++  myAgentBackupSaveConfig,
++  myAgentBackupStatus,
++  myAgentBackupVerify,
++  type MyAgentBackupConfig,
++  type MyAgentBackupItem,
++} from '../lib/myagent-desktop';
++import './backup.css';
++
++const DEFAULT_CONFIG: MyAgentBackupConfig = {
++  folder: '',
++  nightlyEnabled: false,
++  keepCount: 7,
++  lastVerifiedAt: null,
++  lastFile: null,
++  lastError: null,
++};
++
++const KEEP_CHOICES = Array.from({ length: 30 }, (_, index) => index + 1);
++
++function formatBytes(bytes: number): string {
++  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
++  if (bytes < 1024) return `${bytes} B`;
++  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
++  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
++  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
++}
++
++function formatWhen(value: string | null): string {
++  if (!value) return 'Date not known';
++  const date = new Date(value);
++  if (Number.isNaN(date.getTime())) return value;
++  return date.toLocaleString(undefined, {
++    year: 'numeric',
++    month: 'short',
++    day: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++  });
++}
++
++export function BackupSettings() {
++  const [loaded, setLoaded] = useState(false);
++  const [config, setConfig] = useState<MyAgentBackupConfig>(DEFAULT_CONFIG);
++  const [backups, setBackups] = useState<MyAgentBackupItem[]>([]);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [verifyError, setVerifyError] = useState('');
++  const [verifyMessage, setVerifyMessage] = useState('');
++  const [restoreError, setRestoreError] = useState('');
++  const [restoreMessage, setRestoreMessage] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [backupPassword, setBackupPassword] = useState('');
++  const [backupConfirm, setBackupConfirm] = useState('');
++  const [verifyFile, setVerifyFile] = useState('');
++  const [verifyPassword, setVerifyPassword] = useState('');
++  const [restoreFile, setRestoreFile] = useState('');
++  const [restorePassword, setRestorePassword] = useState('');
++  const [confirmRestore, setConfirmRestore] = useState(false);
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const load = useCallback(async () => {
++    const answer = await myAgentBackupStatus();
++    if (!mounted.current) return;
++    if (!answer.ok) {
++      setError(answer.message || 'The backup settings could not be read.');
++      setLoaded(true);
++      return;
++    }
++    setConfig(answer.config ?? DEFAULT_CONFIG);
++    setBackups(Array.isArray(answer.backups) ? answer.backups : []);
++    setLoaded(true);
++  }, []);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  async function chooseFolder() {
++    if (busy) return;
++    setBusy('folder');
++    setError('');
++    setNotice('');
++    const picked = await myAgentBackupChooseFolder();
++    if (!mounted.current) return;
++    if (!picked.ok) {
++      if (!picked.canceled) setError(picked.message || 'The backup folder could not be chosen.');
++      setBusy(null);
++      return;
++    }
++    const folder = picked.folder || '';
++    const saved = await myAgentBackupSaveConfig({ folder });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!saved.ok) {
++      setError(saved.message || 'The backup folder could not be saved.');
++      return;
++    }
++    if (saved.config) setConfig(saved.config);
++    setNotice('Backup folder saved.');
++    await load();
++  }
++
++  async function changeNightly(enabled: boolean) {
++    if (busy) return;
++    setBusy('nightly');
++    setError('');
++    setNotice('');
++    const saved = await myAgentBackupSaveConfig({ nightlyEnabled: enabled });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!saved.ok) {
++      setError(saved.message || 'The nightly backup setting could not be saved.');
++      return;
++    }
++    if (saved.config) setConfig(saved.config);
++    setNotice(enabled ? 'Nightly backup is on.' : 'Nightly backup is off.');
++  }
++
++  async function changeKeepCount(value: string) {
++    if (busy) return;
++    const count = Number(value);
++    if (!Number.isInteger(count) || count < 1 || count > 30) return;
++    setBusy('keep');
++    setError('');
++    setNotice('');
++    const saved = await myAgentBackupSaveConfig({ keepCount: count });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!saved.ok) {
++      setError(saved.message || 'The number of backups to keep could not be saved.');
++      return;
++    }
++    if (saved.config) setConfig(saved.config);
++    await load();
++  }
++
++  async function backUpNow() {
++    if (busy) return;
++    setError('');
++    setNotice('');
++    if (!config.folder) {
++      setError('Choose a backup folder first.');
++      return;
++    }
++    if (backupPassword.length < 8) {
++      setError('The backup password must be at least 8 characters.');
++      return;
++    }
++    if (backupPassword !== backupConfirm) {
++      setError('The two passwords do not match.');
++      return;
++    }
++    setBusy('backup');
++    const answer = await myAgentBackupRun({
++      password: backupPassword,
++      confirmPassword: backupConfirm,
++    });
++    if (!mounted.current) return;
++    setBackupPassword('');
++    setBackupConfirm('');
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The backup could not be made.');
++      await load();
++      return;
++    }
++    setNotice(
++      `Backup made and verified: ${answer.file || 'new backup'} (${answer.fileCount ?? 0} files, ${formatBytes(answer.size ?? 0)}).`,
++    );
++    await load();
++  }
++
++  async function chooseVerifyFile() {
++    if (busy) return;
++    setBusy('verify-file');
++    setVerifyError('');
++    setVerifyMessage('');
++    const picked = await myAgentBackupChooseFile();
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!picked.ok) {
++      if (!picked.canceled) setVerifyError(picked.message || 'The backup file could not be chosen.');
++      return;
++    }
++    setVerifyFile(picked.file || '');
++  }
++
++  async function verifyNow() {
++    if (busy) return;
++    setVerifyError('');
++    setVerifyMessage('');
++    if (!verifyFile) {
++      setVerifyError('Choose a backup file first.');
++      return;
++    }
++    if (!verifyPassword) {
++      setVerifyError('Enter the backup password.');
++      return;
++    }
++    setBusy('verify');
++    const answer = await myAgentBackupVerify({ filePath: verifyFile, password: verifyPassword });
++    if (!mounted.current) return;
++    setVerifyPassword('');
++    setBusy(null);
++    if (!answer.ok) {
++      setVerifyError(answer.message || 'The backup could not be checked.');
++      return;
++    }
++    setVerifyMessage(
++      `Backup verified: ${answer.fileCount ?? 0} files, ${formatBytes(answer.totalBytes ?? 0)}, made ${formatWhen(answer.createdAt ?? null)}.`,
++    );
++  }
++
++  async function chooseRestoreFile() {
++    if (busy) return;
++    setBusy('restore-file');
++    setRestoreError('');
++    setRestoreMessage('');
++    setConfirmRestore(false);
++    const picked = await myAgentBackupChooseFile();
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!picked.ok) {
++      if (!picked.canceled) setRestoreError(picked.message || 'The backup file could not be chosen.');
++      return;
++    }
++    setRestoreFile(picked.file || '');
++  }
++
++  function askRestore() {
++    if (busy) return;
++    setRestoreError('');
++    setRestoreMessage('');
++    if (!restoreFile) {
++      setRestoreError('Choose a backup file first.');
++      return;
++    }
++    if (!restorePassword) {
++      setRestoreError('Enter the backup password.');
++      return;
++    }
++    setConfirmRestore(true);
++  }
++
++  async function doRestore() {
++    if (busy) return;
++    setBusy('restore');
++    setRestoreError('');
++    setRestoreMessage('');
++    const answer = await myAgentBackupRestore({
++      filePath: restoreFile,
++      password: restorePassword,
++      confirmed: true,
++    });
++    if (!mounted.current) return;
++    setRestorePassword('');
++    setConfirmRestore(false);
++    setBusy(null);
++    if (!answer.ok) {
++      setRestoreError(answer.message || 'The restore did not finish.');
++      return;
++    }
++    setRestoreMessage(
++      `Restored ${answer.restoredFiles?.length ?? 0} files. Your earlier data is kept in ${answer.asideDir || 'the aside folder'}. My Agent will restart.`,
++    );
++    await load();
++  }
++
++  const verifiedBackups = backups.filter((item) => item.verified).slice(0, Math.min(7, config.keepCount));
++
++  return (
++    <section className="backup-settings" aria-label="Backup and restore">
++      <p className="bk-intro">
++        Keep your chats, memory, files, settings and My apps in one encrypted file with your
++        password. A backup counts only after My Agent opens, decrypts and checks every file in it.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && <Notice kind="success">{notice}</Notice>}
++
++      <section className="bk-section" aria-labelledby="bk-folder-heading">
++        <h2 id="bk-folder-heading">Backup folder</h2>
++        <p className="bk-note">
++          My Agent keeps your newest verified backups in this folder. It never deletes an older
++          backup until a new one is verified.
++        </p>
++        <div className="bk-row">
++          <div className="bk-copy">
++            <span className="bk-label">Folder</span>
++            <p className="bk-path" dir="auto">
++              {config.folder || 'No folder chosen yet.'}
++            </p>
++          </div>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            disabled={busy !== null}
++            onClick={() => void chooseFolder()}
++          >
++            {busy === 'folder' ? 'Choosing...' : 'Choose folder'}
++          </Button>
++        </div>
++        <div className="bk-row">
++          <div className="bk-copy">
++            <span className="bk-label">Nightly backup</span>
++            <p className="bk-note">
++              Make one backup each night while My Agent is running, and a status check before an
++              update. Your password is never saved in the backup settings.
++            </p>
++          </div>
++          <Switch
++            checked={config.nightlyEnabled}
++            disabled={busy !== null}
++            aria-label="Nightly backup"
++            onCheckedChange={(enabled) => void changeNightly(enabled)}
++          />
++        </div>
++        <div className="bk-row">
++          <label className="bk-field">
++            <span>Backups to keep</span>
++            <select
++              aria-label="Backups to keep"
++              value={String(config.keepCount)}
++              disabled={busy !== null}
++              onChange={(event) => void changeKeepCount(event.target.value)}
++            >
++              {KEEP_CHOICES.map((count) => (
++                <option key={count} value={count}>
++                  {count}
++                </option>
++              ))}
++            </select>
++          </label>
++        </div>
++      </section>
++
++      <section className="bk-section" aria-labelledby="bk-now-heading">
++        <h2 id="bk-now-heading">Back up now</h2>
++        <p className="bk-note">
++          Make one encrypted backup in your folder with your password. Use at least 8 characters.
++          Keep this password safe: My Agent cannot open the backup without it.
++        </p>
++        <form
++          className="bk-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void backUpNow();
++          }}
++        >
++          <label className="bk-field">
++            <span>Password</span>
++            <Input
++              type="password"
++              aria-label="Backup password"
++              autoComplete="new-password"
++              minLength={8}
++              maxLength={512}
++              disabled={busy !== null}
++              value={backupPassword}
++              onChange={(event) => setBackupPassword(event.target.value)}
++            />
++          </label>
++          <label className="bk-field">
++            <span>Confirm password</span>
++            <Input
++              type="password"
++              aria-label="Confirm backup password"
++              autoComplete="new-password"
++              minLength={8}
++              maxLength={512}
++              disabled={busy !== null}
++              value={backupConfirm}
++              onChange={(event) => setBackupConfirm(event.target.value)}
++            />
++          </label>
++          <div className="bk-actions">
++            <Button
++              type="submit"
++              variant="outline"
++              size="sm"
++              disabled={
++                busy !== null ||
++                !config.folder ||
++                backupPassword.length < 8 ||
++                backupPassword !== backupConfirm
++              }
++            >
++              {busy === 'backup' ? 'Backing up...' : 'Back up now'}
++            </Button>
++          </div>
++        </form>
++      </section>
++
++      <section className="bk-section" aria-labelledby="bk-verify-heading">
++        <h2 id="bk-verify-heading">Verify a backup file</h2>
++        <p className="bk-note">
++          Open, decrypt and check every file in a backup. Nothing on this PC changes.
++        </p>
++        {verifyError && <Notice kind="error">{verifyError}</Notice>}
++        {verifyMessage && <Notice kind="success">{verifyMessage}</Notice>}
++        <div className="bk-row">
++          <div className="bk-copy">
++            <span className="bk-label">Backup file</span>
++            <p className="bk-path" dir="auto">
++              {verifyFile || 'No file chosen yet.'}
++            </p>
++          </div>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            disabled={busy !== null}
++            onClick={() => void chooseVerifyFile()}
++          >
++            {busy === 'verify-file' ? 'Choosing...' : 'Choose backup file'}
++          </Button>
++        </div>
++        <form
++          className="bk-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void verifyNow();
++          }}
++        >
++          <label className="bk-field">
++            <span>Password</span>
++            <Input
++              type="password"
++              aria-label="Password for verify"
++              autoComplete="current-password"
++              maxLength={512}
++              disabled={busy !== null}
++              value={verifyPassword}
++              onChange={(event) => setVerifyPassword(event.target.value)}
++            />
++          </label>
++          <div className="bk-actions">
++            <Button
++              type="submit"
++              variant="outline"
++              size="sm"
++              disabled={busy !== null || !verifyFile || !verifyPassword}
++            >
++              {busy === 'verify' ? 'Verifying...' : 'Verify backup'}
++            </Button>
++          </div>
++        </form>
++      </section>
++
++      <section className="bk-section" aria-labelledby="bk-restore-heading">
++        <h2 id="bk-restore-heading">Restore a backup file</h2>
++        <p className="bk-note">
++          Restore a backup made on this PC or another PC. My Agent checks the whole file first.
++          Your current data is moved aside safely before the backup replaces it.
++        </p>
++        {restoreError && <Notice kind="error">{restoreError}</Notice>}
++        {restoreMessage && <Notice kind="success">{restoreMessage}</Notice>}
++        <div className="bk-row">
++          <div className="bk-copy">
++            <span className="bk-label">Backup file</span>
++            <p className="bk-path" dir="auto">
++              {restoreFile || 'No file chosen yet.'}
++            </p>
++          </div>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            disabled={busy !== null}
++            onClick={() => void chooseRestoreFile()}
++          >
++            {busy === 'restore-file' ? 'Choosing...' : 'Choose backup file'}
++          </Button>
++        </div>
++        <form
++          className="bk-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            askRestore();
++          }}
++        >
++          <label className="bk-field">
++            <span>Password</span>
++            <Input
++              type="password"
++              aria-label="Password for restore"
++              autoComplete="current-password"
++              maxLength={512}
++              disabled={busy !== null}
++              value={restorePassword}
++              onChange={(event) => setRestorePassword(event.target.value)}
++            />
++          </label>
++          <div className="bk-actions">
++            <Button
++              type="submit"
++              variant="outline"
++              size="sm"
++              disabled={busy !== null || !restoreFile || !restorePassword}
++            >
++              Restore backup
++            </Button>
++          </div>
++        </form>
++        {confirmRestore && (
++          <div className="bk-confirm" role="alertdialog" aria-label="Confirm restore">
++            <p>
++              <strong>Restore this backup?</strong> Your current data is moved aside to a safe
++              folder, then replaced by the backup. My Agent will restart after the restore.
++            </p>
++            <div className="bk-actions">
++              <Button
++                type="button"
++                variant="destructive"
++                size="sm"
++                disabled={busy !== null}
++                onClick={() => void doRestore()}
++              >
++                {busy === 'restore' ? 'Restoring...' : 'Restore backup'}
++              </Button>
++              <Button
++                type="button"
++                variant="outline"
++                size="sm"
++                disabled={busy !== null}
++                onClick={() => setConfirmRestore(false)}
++              >
++                Cancel
++              </Button>
++            </div>
++          </div>
++        )}
++      </section>
++
++      <section className="bk-section" aria-labelledby="bk-list-heading">
++        <h2 id="bk-list-heading">Verified backups</h2>
++        <p className="bk-note">
++          The newest verified backups in your folder, with the date and size of each file.
++        </p>
++        {config.lastError && <Notice kind="error">{config.lastError}</Notice>}
++        {!loaded ? (
++          <p className="bk-note">Loading...</p>
++        ) : verifiedBackups.length === 0 ? (
++          <p className="bk-note">No verified backups yet.</p>
++        ) : (
++          <ul className="bk-list">
++            {verifiedBackups.map((item) => (
++              <li key={item.name} className="bk-item">
++                <span className="bk-item-name" dir="auto">
++                  {item.name}
++                </span>
++                <span className="bk-item-meta">
++                  {formatWhen(item.createdAt)} - {formatBytes(item.size)}
++                </span>
++                <span className="bk-badge">Verified</span>
++              </li>
++            ))}
++          </ul>
++        )}
++      </section>
++    </section>
++  );
++}
++
++export default BackupSettings;
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 61b1d2a..2d249da 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -46,6 +46,9 @@ const Scheduled = lazy(() => import('./pages/tasks').then((m) => ({ default: m.S
+ const TasksReminders = lazy(() =>
+   import('./pages/tasks-reminders').then((m) => ({ default: m.TasksReminders })),
+ );
++const BackupSettings = lazy(() =>
++  import('./pages/backup').then((m) => ({ default: m.BackupSettings })),
++);
+ const PreparedWork = lazy(() =>
+   import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+ );
+@@ -422,6 +425,7 @@ export default function WorkspaceView({
+                   )}
+                   {path === '/phones' && <Phones />}
+                   {path === '/reminders' && <TasksReminders />}
++                  {path === '/settings/backup' && <BackupSettings />}
+                   {['/library', '/artifacts', '/my-apps'].includes(path) && (
+                     <Library key={path} path={path} bots={bots} onAttach={attachInChat} />
+                   )}

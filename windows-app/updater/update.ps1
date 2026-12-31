@@ -88,6 +88,28 @@ function One-Line {
   return (($Text -replace '[\r\n]+', ' ').Trim())
 }
 
+function Get-PreUpdateBackupStatus {
+  # TASK-2Q: record the last verified backup before updating. No password is read.
+  $configFile = Join-Path $UserDataDir 'backup-config.json'
+  if (-not (Test-Path -LiteralPath $configFile)) { return '' }
+  try {
+    $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
+    if (-not $config -or -not $config.folder) { return '' }
+    $folder = [string]$config.folder
+    $stateFile = Join-Path $folder 'backup-state.json'
+    if (-not (Test-Path -LiteralPath $stateFile)) { return 'Backup folder is set; no verified backup yet.' }
+    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    if (-not $state -or -not $state.lastFile) { return 'Backup folder is set; no verified backup yet.' }
+    $backupFile = Join-Path $folder ([string]$state.lastFile)
+    if (Test-Path -LiteralPath $backupFile) {
+      return "Last verified backup: $($state.lastFile)."
+    }
+    return 'The last backup file was not found.'
+  } catch {
+    return ''
+  }
+}
+
 function Get-N8nVersion {
   param([string]$Image = 'n8nio/n8n:stable')
   # No quotes inside the format: Windows PowerShell drops them on the way to docker.
@@ -581,6 +603,20 @@ function Write-Result {
 }
 
 Write-Progress-Line -Step 'start' -Line 'Checking...'
+$backupStatus = Get-PreUpdateBackupStatus
+if ($backupStatus) {
+  Write-Progress-Line -Step 'backup' -Line $backupStatus
+  try {
+    $statusRecord = [ordered]@{
+      at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+      line = (One-Line $backupStatus)
+    }
+    $statusLine = ($statusRecord | ConvertTo-Json -Compress)
+    if (Test-Path -LiteralPath $UserDataDir) {
+      [IO.File]::WriteAllText((Join-Path $UserDataDir 'backup-before-update.json'), $statusLine + "`n")
+    }
+  } catch {}
+}
 $messages = @()
 $n8nVersion = ''
 $n8nNewest = ''

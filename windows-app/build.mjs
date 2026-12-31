@@ -431,7 +431,7 @@ async function packageStep(state) {
     .update(state.runtime || '')
     .update(GO_IMAGE)
     .update(NSIS_IMAGE)
-    .update(await hashFiles([join('updater', 'update.ps1')]))
+    .update(await hashFiles([join('updater', 'update.ps1'), join('updater', 'update.mjs')]))
     .digest('hex');
   const installer = join(nodDir, 'dist', 'windows', 'My-Agent-Setup.exe');
   if (state.package === hash && (await exists(installer))) {
@@ -466,7 +466,7 @@ async function packageStep(state) {
   await rm(updaterOut, { recursive: true, force: true });
   await mkdir(updaterOut, { recursive: true });
   for (const name of await readdir(join(appRoot, 'updater'))) {
-    if (/\.ps1$/i.test(name)) await copyFile(join(appRoot, 'updater', name), join(updaterOut, name));
+    if (/\.(?:ps1|mjs)$/i.test(name)) await copyFile(join(appRoot, 'updater', name), join(updaterOut, name));
   }
   env.MYAGENT_UPDATER_DIR = '1';
   const result = spawnSync(process.execPath, ['desktop/scripts/build-windows.mjs'], {
