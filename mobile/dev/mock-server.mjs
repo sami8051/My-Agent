@@ -112,6 +112,16 @@ const state = {
   browserAcked: 0, // frame-ack calls from the app
   speechReady: true, // false imitates a PC without speech to text (POST /mock/speech)
   preferences: { proactivePaused: false },
+  // Activity & Trust, traces, privacy and prepared work (TASK-18-TRUST).
+  trustLimits: { monthlyUsd: 200, taskUsd: 5, preparationUsd: 5 },
+  trustSpentUsd: 0,
+  trustSteps: new Map(), // entry id -> steps
+  trustCommands: new Map(), // command id -> workspace command
+  traces: [], // GET /api/traces turns
+  traceDetails: new Map(), // turn id -> { turn, calls, steps }
+  preparedIssues: new Map(), // id -> prepared issue
+  privacyNotice:
+    '## Your data stays with you\n\nMy Agent runs on your own PC. Your chats, files and activity log stay on that PC and on this phone. Nothing here is sent to another service.',
 };
 
 // Same rule as botName in ../nod/src/shared/bot-profile.ts.
@@ -1174,6 +1184,8 @@ function seed() {
 
   if (!EMPTY) {
   // Trust entries
+  const preparedSeedId = '55555555-5555-4555-8555-555555555555';
+  const commandSeedId = '66666666-6666-4666-8666-666666666666';
   state.trustEntries.push(
     {
       id: 'trust-1',
@@ -1184,6 +1196,7 @@ function seed() {
       channel: 'web',
       error: null,
       costUsd: 0.021,
+      preparedId: preparedSeedId,
       models: [{ provider: 'openai', model: 'openai/gpt-5-mini', billing: 'api' }],
       actions: [
         {
@@ -1213,9 +1226,279 @@ function seed() {
       ],
     },
   );
+  state.trustSpentUsd = 1.42;
+  state.trustSteps.set('trust-1', [
+    {
+      at: nowIso(-3 * 3600_000),
+      kind: 'model',
+      title: 'Read the inbox request',
+      detail: 'openai/gpt-5-mini',
+      costUsd: 0.004,
+    },
+    {
+      at: nowIso(-3 * 3600_000 + 1500),
+      kind: 'action',
+      title: 'Read inbox',
+      detail: 'Gmail',
+      because: { kind: 'schedule', text: 'Check my inbox and tell me what needs a reply today.' },
+    },
+    {
+      at: nowIso(-3 * 3600_000 + 3200),
+      kind: 'reply',
+      title: 'Wrote the inbox summary',
+      detail: 'Two messages need a reply today.',
+    },
+  ]);
+  state.trustCommands.set(commandSeedId, {
+    id: commandSeedId,
+    command: 'npm test',
+    state: 'finished',
+    exitCode: 0,
+    output: '668 tests pass',
+    helper: false,
+    startedAt: nowIso(-25 * 3600_000 + 1000),
+    finishedAt: nowIso(-25 * 3600_000 + 4000),
+  });
+  state.trustSteps.set('trust-2', [
+    {
+      at: nowIso(-25 * 3600_000),
+      kind: 'action',
+      title: 'Book table',
+      detail: 'Example Bistro',
+      because: { kind: 'message', text: 'Book a table for Friday evening', whole: true },
+    },
+    {
+      at: nowIso(-25 * 3600_000 + 1000),
+      kind: 'tool',
+      title: 'Run a workspace command',
+      command: { id: commandSeedId, command: 'npm test', state: 'finished', exitCode: 0, output: '668 tests pass' },
+    },
+  ]);
+  state.preparedIssues.set(preparedSeedId, {
+    id: preparedSeedId,
+    url: `/prepared/${preparedSeedId}`,
+    matterKey: 'inbox-dana-reply',
+    primary: { sourceId: 'email', id: 'message-dana-1' },
+    category: 'reply',
+    title: 'Reply to Dana',
+    summary: 'A short reply to Dana is ready to review before you send it.',
+    benefit: 'Saves you a few minutes on a routine reply.',
+    delayCost: 'Dana waits for an answer while this sits open.',
+    draft: 'Hi Dana,\n\nThanks for the note. I will send the full draft tomorrow morning.\n\nAlex',
+    unknowns: ['Check the date before sending it.', 'Confirm the attachment name.'],
+    sources: [
+      {
+        sourceId: 'email',
+        id: 'message-dana-1',
+        version: '1',
+        label: 'Email from Dana',
+        url: 'https://mail.example.com/message-dana-1',
+        checkedAt: nowIso(-4 * 3600_000),
+      },
+    ],
+    state: 'open',
+    impact: 'medium',
+    deadline: null,
+    nextCheck: null,
+    snoozedUntil: null,
+    notifiedAt: null,
+    feedback: null,
+    updatedAt: nowIso(-3 * 3600_000),
+  });
+  const traceSeedId = '44444444-4444-4444-8444-444444444444';
+  const traceStarted = nowIso(-3 * 3600_000);
+  const traceFinished = nowIso(-3 * 3600_000 + 4200);
+  state.traces.push({
+    id: traceSeedId,
+    source: 'user',
+    status: 'succeeded',
+    prompt: 'Check my inbox and tell me what needs a reply today.',
+    createdAt: traceStarted,
+    startedAt: traceStarted,
+  });
+  state.traceDetails.set(traceSeedId, {
+    turn: {
+      id: traceSeedId,
+      threadId: THREAD_ID,
+      source: 'user',
+      status: 'succeeded',
+      background: false,
+      parentTurnId: null,
+      prompt: 'Check my inbox and tell me what needs a reply today.',
+      createdAt: traceStarted,
+      startedAt: traceStarted,
+      finishedAt: traceFinished,
+    },
+    calls: [
+      {
+        id: 'call-1',
+        source: 'agent',
+        turnId: traceSeedId,
+        provider: 'openai',
+        model: 'openai/gpt-5-mini',
+        startedAt: traceStarted,
+        endedAt: traceFinished,
+        systemPrompt: 'You are My Agent.',
+        tools: [{ name: 'read_inbox', description: 'Read the owner inbox', parameters: {} }],
+        messages: [{ role: 'user', content: 'Check my inbox and tell me what needs a reply today.' }],
+        output: { content: [{ type: 'text', text: 'Two messages need a reply today.' }] },
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 320,
+          totalTokens: 1520,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0.021,
+        },
+        stopReason: 'end_turn',
+      },
+    ],
+    steps: [
+      {
+        id: 'trace-step-1',
+        type: 'step',
+        summary: 'Read the inbox',
+        detail: 'Two messages need a reply today.',
+        runId: null,
+        createdAt: traceStarted,
+      },
+    ],
+  });
   }
 }
 seed();
+
+// ---------------------------------------------------------------------------
+// Activity & Trust helpers (TASK-18-TRUST)
+// ---------------------------------------------------------------------------
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function trustPage(before, beforeId) {
+  let list = state.trustEntries;
+  if (before) {
+    const index = list.findIndex((entry) => entry.at === before && (!beforeId || entry.id === beforeId));
+    list = index === -1 ? [] : list.slice(index + 1);
+  }
+  const page = list.slice(0, 20);
+  const last = page[page.length - 1];
+  const next = list.length > page.length && last ? { at: last.at, id: last.id } : null;
+  return { entries: page, next };
+}
+
+function trustViewPayload(page) {
+  const monthlyUsd = state.trustLimits.monthlyUsd;
+  const preparationUsd = state.trustLimits.preparationUsd;
+  const spentUsd = state.trustSpentUsd;
+  const now = new Date();
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  return {
+    week: { things: 3, actions: 5, spentUsd: Number((spentUsd / 4).toFixed(4)), planUsd: 0 },
+    month: {
+      start,
+      timeZone: 'UTC',
+      days: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate(),
+      elapsedDays: now.getUTCDate(),
+      spentUsd,
+      forecastUsd: spentUsd * 2,
+      planUsd: 0,
+      daily: [spentUsd],
+      unpriced: false,
+      planUsage: false,
+      proactiveUsd: 0.12,
+    },
+    limit: monthlyUsd === null ? null : { monthlyUsd, reached: spentUsd >= monthlyUsd },
+    taskUsd: state.trustLimits.taskUsd,
+    preparation: {
+      monthlyUsd: preparationUsd,
+      spentUsd: 0.12,
+      reservedUsd: 0,
+      reached: 0.12 >= preparationUsd,
+      exhausted: 0.12 >= preparationUsd,
+    },
+    ...page,
+  };
+}
+
+function mockUsdLimit(value, nullable) {
+  if (nullable && value === null) return { ok: true, value: null };
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { ok: false, error: 'Enter a dollar amount of 1 or more.' };
+  }
+  if (value < 1) return { ok: false, error: 'Enter a dollar amount of 1 or more.' };
+  if (
+    !Number.isSafeInteger(Math.round(value * 100)) ||
+    Math.round(value * 100) / 100 !== value
+  ) {
+    return { ok: false, error: 'Use no more than 2 decimal places.' };
+  }
+  return { ok: true, value };
+}
+
+function csvCell(value) {
+  const text = value === undefined || value === null ? '' : String(value);
+  const safe = /^[=+\-@\t\r\n]/.test(text) ? `'${text}` : text;
+  return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+function activityCsv() {
+  const header = [
+    'Time (UTC)',
+    'Request',
+    'Source',
+    'Kind',
+    'Step',
+    'Detail',
+    'Allowed by',
+    'Cost (USD)',
+    'Command',
+    'Exit code',
+    'State',
+    'Output',
+  ];
+  const line = (row) => `${row.map(csvCell).join(',')}\r\n`;
+  let out = `\ufeff${line(header)}`;
+  for (const entry of state.trustEntries) {
+    const steps = state.trustSteps.get(entry.id) ?? [];
+    const actions = entry.actions ?? [];
+    if (steps.length === 0) {
+      const action = actions[0];
+      out += line([
+        entry.at,
+        entry.title,
+        entry.source,
+        'request',
+        '',
+        action ? action.label : '',
+        '',
+        entry.costUsd ?? '',
+        '',
+        '',
+        '',
+        '',
+      ]);
+      continue;
+    }
+    for (const step of steps) {
+      out += line([
+        step.at,
+        entry.title,
+        entry.source,
+        step.kind,
+        step.title,
+        step.detail ?? '',
+        step.because ? JSON.stringify(step.because) : '',
+        step.costUsd ?? '',
+        step.command?.command ?? '',
+        step.command?.exitCode ?? '',
+        step.command?.state ?? '',
+        step.command?.output ?? '',
+      ]);
+    }
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -5625,18 +5908,154 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    if (method === 'GET' && path === '/api/trust/entries') {
-      const before = requestUrl.searchParams.get('before') || '';
-      const beforeId = requestUrl.searchParams.get('beforeId') || '';
-      let list = state.trustEntries;
-      if (before) {
-        const index = list.findIndex((entry) => entry.at === before && (!beforeId || entry.id === beforeId));
-        list = index === -1 ? [] : list.slice(index + 1);
+    // Activity & Trust, traces, privacy, configuration and prepared work (TASK-18-TRUST).
+    if (path === '/api/trust' || path.startsWith('/api/trust/')) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      if (method === 'GET' && path === '/api/trust') {
+        return sendJson(res, 200, trustViewPayload(trustPage('', '')));
       }
-      const page = list.slice(0, 20);
-      const last = page[page.length - 1];
-      const next = list.length > page.length && last ? { at: last.at, id: last.id } : null;
-      return sendJson(res, 200, { entries: page, next });
+      if (method === 'GET' && path === '/api/trust/entries') {
+        const before = requestUrl.searchParams.get('before') || '';
+        const beforeId = requestUrl.searchParams.get('beforeId') || '';
+        return sendJson(res, 200, trustPage(before, beforeId));
+      }
+      const stepsMatch = /^\/api\/trust\/entries\/([^/]+)\/steps$/.exec(path);
+      if (method === 'GET' && stepsMatch) {
+        for (const key of requestUrl.searchParams.keys()) {
+          if (key !== 'offset') return sendError(res, 400, 'Send only offset.');
+        }
+        const rawOffset = requestUrl.searchParams.get('offset');
+        let offset = 0;
+        if (rawOffset !== null) {
+          if (!/^\d+$/.test(rawOffset)) {
+            return sendError(res, 400, 'offset must be a whole number of 0 or more.');
+          }
+          offset = Number(rawOffset);
+          if (!Number.isSafeInteger(offset) || offset < 0) {
+            return sendError(res, 400, 'offset must be a whole number of 0 or more.');
+          }
+        }
+        const id = decodeURIComponent(stepsMatch[1]);
+        const all = state.trustSteps.get(id) ?? [];
+        const pageSize = 2;
+        const page = all.slice(offset, offset + pageSize);
+        return sendJson(res, 200, { steps: page, total: all.length });
+      }
+      const commandMatch = /^\/api\/trust\/commands\/([^/]+)$/.exec(path);
+      if (method === 'GET' && commandMatch) {
+        const id = decodeURIComponent(commandMatch[1]);
+        if (!UUID_RE.test(id)) return sendError(res, 400, 'Send a valid command id.');
+        const command = state.trustCommands.get(id);
+        if (!command) return sendError(res, 404, 'Workspace command not found.');
+        return sendJson(res, 200, { command });
+      }
+      if (method === 'GET' && path === '/api/trust/export') {
+        for (const key of requestUrl.searchParams.keys()) {
+          if (!['from', 'to', 'session'].includes(key)) {
+            return sendError(res, 400, 'Send only from, to and session.');
+          }
+        }
+        const from = requestUrl.searchParams.get('from');
+        const to = requestUrl.searchParams.get('to');
+        const session = requestUrl.searchParams.get('session');
+        if (from !== null && !ISO_DATE.test(from)) {
+          return sendError(res, 400, 'Use a date like 2026-12-31 for from.');
+        }
+        if (to !== null && !ISO_DATE.test(to)) {
+          return sendError(res, 400, 'Use a date like 2026-12-31 for to.');
+        }
+        if (session !== null && !UUID_RE.test(session)) {
+          return sendError(res, 400, 'Send a valid session id.');
+        }
+        const day = new Date().toISOString().slice(0, 10);
+        const csv = activityCsv();
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Disposition': `attachment; filename="my-agent-activity-${day}.csv"`,
+        });
+        return res.end(csv);
+      }
+      if (method === 'PUT' && path === '/api/trust/limit') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendError(res, 400, 'Send the limits to change.');
+        }
+        const keys = Object.keys(body);
+        if (keys.length === 0) return sendError(res, 400, 'Choose a limit to change.');
+        const allowed = new Set(['monthlyUsd', 'taskUsd', 'preparationUsd']);
+        if (!keys.every((key) => allowed.has(key))) {
+          return sendError(res, 400, 'Send only monthlyUsd, taskUsd and preparationUsd.');
+        }
+        const next = { ...state.trustLimits };
+        for (const key of keys) {
+          const checked = mockUsdLimit(body[key], key !== 'preparationUsd');
+          if (!checked.ok) return sendError(res, 400, checked.error);
+          next[key] = checked.value;
+        }
+        state.trustLimits = next;
+        const monthlyUsd = state.trustLimits.monthlyUsd;
+        return sendJson(res, 200, {
+          limit:
+            monthlyUsd === null
+              ? null
+              : { monthlyUsd, reached: state.trustSpentUsd >= monthlyUsd },
+          taskUsd: state.trustLimits.taskUsd,
+        });
+      }
+      return sendError(res, 404, 'Not found.');
+    }
+
+    if (method === 'GET' && path === '/api/traces') {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      return sendJson(res, 200, { turns: state.traces });
+    }
+
+    const turnTraceMatch = /^\/api\/turns\/([^/]+)\/trace$/.exec(path);
+    if (method === 'GET' && turnTraceMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const id = decodeURIComponent(turnTraceMatch[1]);
+      if (!UUID_RE.test(id)) return sendError(res, 400, 'Send a valid turn id.');
+      const detail = state.traceDetails.get(id);
+      if (!detail) return sendError(res, 404, 'Turn not found.');
+      return sendJson(res, 200, detail);
+    }
+
+    if (method === 'GET' && path === '/api/privacy') {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const payload = JSON.stringify({ content: state.privacyNotice });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(payload),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      return res.end(payload);
+    }
+
+    if (method === 'GET' && path === '/api/configuration') {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      return sendJson(res, 200, {
+        provider: 'openai',
+        model: 'openai/gpt-5-mini',
+        llmReady: state.models.selection !== null,
+        modelReconnect: false,
+        integrationsReady: true,
+        conversationResetEnabled: true,
+        speechReady: state.speechReady,
+      });
+    }
+
+    const preparedMatch = /^\/api\/prepared\/([^/]+)$/.exec(path);
+    if (method === 'GET' && (preparedMatch || path.startsWith('/api/prepared/'))) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      if (!preparedMatch) return sendError(res, 404, 'Not found.');
+      const id = decodeURIComponent(preparedMatch[1]);
+      if (!UUID_RE.test(id)) return sendError(res, 400, 'Send a valid prepared work id.');
+      const issue = state.preparedIssues.get(id);
+      if (!issue) return sendError(res, 404, 'This prepared work is unavailable.');
+      return sendJson(res, 200, issue);
     }
 
     if (method === 'GET' && path === '/api/usage/work') {

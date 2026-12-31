@@ -49,7 +49,16 @@ import type {
   SubmitMessageRequest,
   SubmitMessageResponse,
   TaskDetail,
+  TrustCommand,
   TrustEntriesResponse,
+  TrustLimitPatch,
+  TrustStepPage,
+  TrustView,
+  TracesResponse,
+  TurnTrace,
+  PrivacyNoticeResponse,
+  PublicConfiguration,
+  PreparedIssue,
   WorkUsageResponse,
 } from './types';
 import { serverUrlFor } from '../lib/address.ts';
@@ -828,6 +837,97 @@ export class ApiClient {
 
   getWorkUsage(): Promise<WorkUsageResponse> {
     return this.request<WorkUsageResponse>('/api/usage/work');
+  }
+
+  // --- Activity & Trust, traces, privacy and prepared work (TASK-18-TRUST) ---
+
+  /** GET /api/trust: spending limits, recent entries and month summary. */
+  getTrust(signal?: AbortSignal): Promise<TrustView> {
+    return this.request<TrustView>('/api/trust', { signal });
+  }
+
+  /** GET /api/trust/entries/:id/steps: paged step details of one entry. */
+  getTrustEntrySteps(id: string, offset = 0, signal?: AbortSignal): Promise<TrustStepPage> {
+    const query = offset > 0 ? `?offset=${encodeURIComponent(String(offset))}` : '';
+    return this.request<TrustStepPage>(
+      `/api/trust/entries/${encodeURIComponent(id)}/steps${query}`,
+      { signal },
+    );
+  }
+
+  /** GET /api/trust/commands/:id: full workspace command details of one entry. */
+  getTrustCommand(id: string, signal?: AbortSignal): Promise<{ command: TrustCommand }> {
+    return this.request<{ command: TrustCommand }>(
+      `/api/trust/commands/${encodeURIComponent(id)}`,
+      { signal },
+    );
+  }
+
+  /** PUT /api/trust/limit: sets or clears spending limits. Null clears monthly and task limits. */
+  setTrustLimit(patch: TrustLimitPatch, signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/trust/limit', { method: 'PUT', body: patch, signal });
+  }
+
+  /**
+   * GET /api/trust/export: CSV of the activity log. The access key goes only in
+   * the Authorization header to the owner's server origin; it is never put in
+   * the URL. Returns the CSV text and the file name from the response header.
+   */
+  async getTrustExport(
+    range: { from?: string; to?: string; session?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<{ text: string; filename: string | null }> {
+    const session = this.requireSession();
+    const query = new URLSearchParams();
+    if (range.from) query.set('from', range.from);
+    if (range.to) query.set('to', range.to);
+    if (range.session) query.set('session', range.session);
+    const suffix = query.toString();
+    const url = serverUrlFor(session.baseUrl, `/api/trust/export${suffix ? `?${suffix}` : ''}`);
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'GET',
+        headers: this.authHeaders({ Accept: 'text/csv' }),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    const text = await response.text();
+    return { text, filename: response.headers.get('Content-Disposition') };
+  }
+
+  /** GET /api/traces: recent turn traces, newest first. */
+  getTraces(signal?: AbortSignal): Promise<TracesResponse> {
+    return this.request<TracesResponse>('/api/traces', { signal });
+  }
+
+  /** GET /api/turns/:id/trace: one turn's trace with model calls and steps. */
+  getTurnTrace(id: string, signal?: AbortSignal): Promise<TurnTrace> {
+    return this.request<TurnTrace>(`/api/turns/${encodeURIComponent(id)}/trace`, { signal });
+  }
+
+  /** GET /api/privacy: the privacy notice set on the PC, or null. */
+  getPrivacy(signal?: AbortSignal): Promise<PrivacyNoticeResponse> {
+    return this.request<PrivacyNoticeResponse>('/api/privacy', { signal });
+  }
+
+  /** GET /api/configuration: public server flags shown in plain words. */
+  getConfiguration(signal?: AbortSignal): Promise<PublicConfiguration> {
+    return this.request<PublicConfiguration>('/api/configuration', { signal });
+  }
+
+  /** GET /api/prepared/:id: one prepared work issue. */
+  getPrepared(id: string, signal?: AbortSignal): Promise<PreparedIssue> {
+    return this.request<PreparedIssue>(`/api/prepared/${encodeURIComponent(id)}`, { signal });
   }
 
   // --- My apps -------------------------------------------------------------

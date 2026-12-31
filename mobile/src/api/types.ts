@@ -664,6 +664,198 @@ export interface TrustEntry {
   models: TrustModel[];
   pricing?: 'plan' | 'unpriced';
   actions: TrustAction[];
+  /** Set when this entry links to prepared work. */
+  preparedId?: string;
+}
+
+// --- Activity & Trust, traces, privacy and prepared work (TASK-18-TRUST) ---
+
+export interface TrustStepCommand {
+  id: string;
+  command: string;
+  state: TrustCommandState;
+  exitCode: number | null;
+  output?: string;
+}
+
+export type TrustCommandState = 'finished' | 'failed' | 'running' | 'interrupted';
+
+export interface TrustStep {
+  at: string;
+  kind: 'model' | 'action' | 'tool' | 'note' | 'reply';
+  title: string;
+  detail?: string;
+  because?: TrustBecause;
+  costUsd?: number;
+  helper?: true;
+  failed?: true;
+  command?: TrustStepCommand;
+}
+
+export interface TrustStepPage {
+  steps: TrustStep[];
+  total: number;
+}
+
+export interface TrustCommand {
+  id: string;
+  command: string;
+  state: TrustCommandState;
+  exitCode: number | null;
+  output: string;
+  helper: boolean;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface TrustView extends TrustPage {
+  week: { things: number; actions: number; spentUsd: number; planUsd: number };
+  month: {
+    start: string;
+    timeZone?: string;
+    days: number;
+    elapsedDays: number;
+    spentUsd: number;
+    forecastUsd: number;
+    planUsd: number;
+    daily: number[];
+    unpriced: boolean;
+    planUsage: boolean;
+    proactiveUsd: number;
+  };
+  limit: { monthlyUsd: number; reached: boolean } | null;
+  taskUsd: number | null;
+  preparation?: {
+    monthlyUsd: number;
+    spentUsd: number;
+    reservedUsd?: number;
+    reached: boolean;
+    exhausted: boolean;
+  };
+}
+
+export interface TrustLimitPatch {
+  monthlyUsd?: number | null;
+  taskUsd?: number | null;
+  preparationUsd?: number | null;
+}
+
+export interface TracesResponse {
+  turns: TraceTurn[];
+}
+
+export interface TraceTurn {
+  id: string;
+  source: string;
+  status: string;
+  prompt: string;
+  createdAt: string;
+  startedAt: string;
+}
+
+export interface TraceStep {
+  id: string;
+  type: string;
+  summary: string;
+  detail: string | null;
+  runId: string | null;
+  createdAt: string;
+}
+
+export interface ModelCallUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number | null;
+}
+
+export interface ModelCallTrace {
+  id: string;
+  source: string;
+  task?: string;
+  turnId?: string;
+  provider: string;
+  model: string;
+  startedAt: string;
+  endedAt: string;
+  systemPrompt: string;
+  tools: Array<{ name: string; description: string; parameters: unknown }>;
+  messages: unknown[];
+  output: unknown;
+  usage: ModelCallUsage;
+  stopReason: string;
+  requestKind?: string;
+  error?: string;
+}
+
+export interface TurnTrace {
+  turn: {
+    id: string;
+    threadId: string;
+    source: string;
+    status: string;
+    background: boolean;
+    parentTurnId: string | null;
+    prompt: string;
+    createdAt: string;
+    startedAt: string | null;
+    finishedAt: string | null;
+  };
+  calls: ModelCallTrace[];
+  steps: TraceStep[];
+}
+
+export interface PrivacyNoticeResponse {
+  content: string | null;
+}
+
+export interface PublicConfiguration {
+  provider: string;
+  model: string;
+  llmReady: boolean;
+  modelReconnect: boolean;
+  modelAlternative?: {
+    connectionId: string;
+    modelId: string;
+    effort: string;
+    label: string;
+  };
+  modelChecking?: boolean;
+  modelIssue?: string;
+  integrationsReady: boolean;
+  conversationResetEnabled: boolean;
+}
+
+export interface PreparedIssue {
+  id: string;
+  url: string;
+  matterKey: string;
+  primary: { sourceId: string; id: string };
+  category: string;
+  title: string;
+  summary: string;
+  benefit: string;
+  delayCost: string;
+  draft: string;
+  unknowns: string[];
+  sources: Array<{
+    sourceId: string;
+    id: string;
+    version: string;
+    label: string;
+    url?: string;
+    checkedAt: string;
+  }>;
+  state: 'open' | 'offered' | 'resolved' | 'dismissed';
+  impact: 'low' | 'medium' | 'high';
+  deadline: string | null;
+  nextCheck: string | null;
+  snoozedUntil: string | null;
+  notifiedAt: string | null;
+  feedback: 'useful' | 'not_useful' | null;
+  updatedAt: string;
 }
 
 export interface TrustPage {

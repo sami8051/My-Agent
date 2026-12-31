@@ -89,6 +89,11 @@ import {
   parseComputerUse,
   thisPcSubtitle,
 } from '../lib/this-pc';
+import {
+  TRUST_SUBTITLE_DEFAULT,
+  parseTrustView,
+  trustSubtitle,
+} from '../lib/trust';
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 
@@ -99,6 +104,7 @@ function SettingsContent() {
   const [signingOut, setSigningOut] = useState(false);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [thisPcLine, setThisPcLine] = useState(THIS_PC_SUBTITLE_DEFAULT);
+  const [trustLine, setTrustLine] = useState(TRUST_SUBTITLE_DEFAULT);
   const [briefBusy, setBriefBusy] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
@@ -278,6 +284,23 @@ function SettingsContent() {
       const chromeState = chrome.status === 'fulfilled' ? parseChromeBrowser(chrome.value) : null;
       setThisPcLine(thisPcSubtitle(computerUse, chromeState));
     });
+    return () => {
+      mounted = false;
+    };
+  }, [api, refreshTick]);
+
+  useEffect(() => {
+    let mounted = true;
+    void api
+      .getTrust()
+      .then((raw) => {
+        if (!mounted) return;
+        setTrustLine(trustSubtitle(parseTrustView(raw)));
+      })
+      .catch(() => {
+        // Older servers and offline starts keep the calm default subtitle.
+        if (mounted) setTrustLine(TRUST_SUBTITLE_DEFAULT);
+      });
     return () => {
       mounted = false;
     };
@@ -638,6 +661,27 @@ function SettingsContent() {
               fullWidth={false}
               onPress={() => router.push('/this-pc')}
               accessibilityHint="Opens Computer use, Your Chrome and kept-out folders on your PC"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Activity & trust</Heading>
+          <Secondary>{trustLine}</Secondary>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            <Button
+              label="Activity & trust"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/trust')}
+              accessibilityHint="Opens spending limits, activity, traces and prepared work"
+            />
+            <Button
+              label="Privacy"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/privacy')}
+              accessibilityHint="Opens the privacy notice and phone storage notes"
             />
           </View>
         </View>
