@@ -4,7 +4,7 @@ name: my-agent
 
 services:
   n8n:
-    image: n8nio/n8n:2.50.21
+    image: n8nio/n8n:3.7.9
     restart: unless-stopped
     ports:
       # Only this PC can reach it. Nod reaches it as http://host.docker.internal:5678.

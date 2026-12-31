@@ -2,7 +2,7 @@
 # Run by the My Agent update scheduled task (registered by hand, not here).
 # Plain ASCII only: Windows PowerShell 5.1 reads this file in the ANSI code page.
 #
-# n8n: pulls n8nio/n8n:2 for the compose project my-agent. When the image
+# n8n: pulls n8nio/n8n:stable for the compose project my-agent. When the image
 # changed, it copies the data volume first, starts the new image and checks
 # /healthz/readiness; when it does not answer, it goes back to the old image
 # and pins it, like the older setup.ps1 Update-N8n does.
@@ -86,7 +86,7 @@ function One-Line {
 }
 
 function Get-N8nVersion {
-  param([string]$Image = 'n8nio/n8n:2')
+  param([string]$Image = 'n8nio/n8n:stable')
   # No quotes inside the format: Windows PowerShell drops them on the way to docker.
   $named = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{json .Config.Labels}}', $Image)
   if ($named.Code -eq 0) {
@@ -177,7 +177,7 @@ function Update-N8n {
   $currentImage = $current.Text.Trim()
   $pull = Invoke-N8nCompose -Arguments @('pull', '--quiet')
   if ($pull.Code -ne 0) { throw 'n8n could not be downloaded.' }
-  $latest = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{.Id}}', 'n8nio/n8n:2')
+  $latest = Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{.Id}}', 'n8nio/n8n:stable')
   if ($latest.Code -ne 0) { throw 'n8n could not be read after the download.' }
   if ($latest.Text.Trim() -eq $currentImage) {
     $label = if ($state.Version) { "n8n $($state.Version)" } else { 'n8n' }

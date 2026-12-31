@@ -1,7 +1,7 @@
 services:
   n8n:
-    # Follows version 2. A jump to version 3 needs a new installer.
-    image: ${N8N_IMAGE:-n8nio/n8n:2}
+    # Follows the newest stable version, new major versions included.
+    image: ${N8N_IMAGE:-n8nio/n8n:stable}
     restart: unless-stopped
     ports:
       # Only this PC can reach it. Nod reaches it as http://host.docker.internal:5678.

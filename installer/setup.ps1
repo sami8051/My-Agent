@@ -171,7 +171,7 @@ function Update-N8n {
   $current = docker inspect --format '{{.Image}}' $container
   Invoke-N8n pull --quiet | Out-Host
   Assert-Native 'n8n could not be downloaded.'
-  if ((docker image inspect --format '{{.Id}}' 'n8nio/n8n:2') -eq $current) { return }
+  if ((docker image inspect --format '{{.Id}}' 'n8nio/n8n:stable') -eq $current) { return }
   Say 'Updating n8n...'
   docker tag $current 'n8nio/n8n:my-agent-previous'
   Invoke-N8n down | Out-Host
