@@ -83,6 +83,12 @@ import {
   resumeBackgroundWork,
 } from '../lib/background-work';
 import { pauseStore } from '../state/owner-storage';
+import {
+  THIS_PC_SUBTITLE_DEFAULT,
+  parseChromeBrowser,
+  parseComputerUse,
+  thisPcSubtitle,
+} from '../lib/this-pc';
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 
@@ -92,6 +98,7 @@ function SettingsContent() {
   const sharedSettings = useSharedSettingsValues();
   const [signingOut, setSigningOut] = useState(false);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [thisPcLine, setThisPcLine] = useState(THIS_PC_SUBTITLE_DEFAULT);
   const [briefBusy, setBriefBusy] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
@@ -262,6 +269,19 @@ function SettingsContent() {
       mounted = false;
     };
   }, [api, refreshTick, serverUrl]);
+
+  useEffect(() => {
+    let mounted = true;
+    void Promise.allSettled([api.getComputerUse(), api.getChromeBrowser()]).then(([computer, chrome]) => {
+      if (!mounted) return;
+      const computerUse = computer.status === 'fulfilled' ? parseComputerUse(computer.value) : null;
+      const chromeState = chrome.status === 'fulfilled' ? parseChromeBrowser(chrome.value) : null;
+      setThisPcLine(thisPcSubtitle(computerUse, chromeState));
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [api, refreshTick]);
 
   const brief = findMorningBriefSchedule(schedules);
   const briefValues = parseBriefCron(brief?.cron ?? MORNING_BRIEF_CRON);
@@ -604,6 +624,20 @@ function SettingsContent() {
               fullWidth={false}
               onPress={() => router.push('/media-settings')}
               accessibilityHint="Opens the OpenRouter key, model and limit settings"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>This PC</Heading>
+          <Secondary>{thisPcLine}</Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="This PC"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/this-pc')}
+              accessibilityHint="Opens Computer use, Your Chrome and kept-out folders on your PC"
             />
           </View>
         </View>

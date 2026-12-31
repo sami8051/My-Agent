@@ -41,7 +41,11 @@ import type {
   ScheduleHistory,
   Preferences,
   ChannelsAnswer,
+  ChromeBrowserState,
+  ChromeConnectAnswer,
+  ComputerUseState,
   CurrentBrowser,
+  LocalFilesKeepOut,
   SubmitMessageRequest,
   SubmitMessageResponse,
   TaskDetail,
@@ -1042,6 +1046,103 @@ export class ApiClient {
     const parsed = parseSharedSettings(raw);
     if (!parsed) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
     return parsed;
+  }
+
+  // --- This PC: Computer use, Your Chrome, PC files (TASK-18-PC) ----------
+
+  /** GET /api/computer-use: whether Computer use is available and on, permissions and kept-out apps. */
+  getComputerUse(signal?: AbortSignal): Promise<ComputerUseState> {
+    return this.request<ComputerUseState>('/api/computer-use', { signal });
+  }
+
+  /** PATCH /api/computer-use: turns Computer use on or off; off stops a running step. */
+  setComputerUse(enabled: boolean): Promise<ComputerUseState> {
+    return this.request<ComputerUseState>('/api/computer-use', {
+      method: 'PATCH',
+      body: { enabled },
+    });
+  }
+
+  /** POST /api/computer-use/permission: asks the PC for Accessibility or Screen Recording. */
+  requestComputerPermission(which: 'accessibility' | 'screen'): Promise<ComputerUseState> {
+    return this.request<ComputerUseState>('/api/computer-use/permission', {
+      method: 'POST',
+      body: { which },
+    });
+  }
+
+  /** DELETE /api/computer-use/keep-out: lets My Agent use a kept-out app again. */
+  removeComputerKeepOut(bundle: string): Promise<ComputerUseState> {
+    return this.request<ComputerUseState>('/api/computer-use/keep-out', {
+      method: 'DELETE',
+      body: { bundle },
+    });
+  }
+
+  /** GET /api/chrome-browser: connection state and allowed sites of Your Chrome. */
+  getChromeBrowser(signal?: AbortSignal): Promise<ChromeBrowserState> {
+    return this.request<ChromeBrowserState>('/api/chrome-browser', { signal });
+  }
+
+  /** PATCH /api/chrome-browser: turns Your Chrome on/off or allows all public sites. */
+  setChromeBrowser(change: { enabled?: boolean; allowAllSites?: boolean }): Promise<ChromeBrowserState> {
+    return this.request<ChromeBrowserState>('/api/chrome-browser', {
+      method: 'PATCH',
+      body: change,
+    });
+  }
+
+  /** POST /api/chrome-browser/connect: turns Your Chrome on and asks the extension to connect. */
+  connectChromeBrowser(): Promise<ChromeConnectAnswer> {
+    return this.request<ChromeConnectAnswer>('/api/chrome-browser/connect', {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  /** POST /api/chrome-browser/disconnect: stops active work and disconnects the extension. */
+  disconnectChromeBrowser(): Promise<ChromeBrowserState> {
+    return this.request<ChromeBrowserState>('/api/chrome-browser/disconnect', {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  /** POST /api/chrome-browser/stop: stops the Chrome task that is running now. */
+  stopChromeBrowser(): Promise<ChromeBrowserState> {
+    return this.request<ChromeBrowserState>('/api/chrome-browser/stop', {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  /** POST /api/chrome-browser/allow-host: adds a public site to the allowed list. */
+  allowChromeHost(host: string, mode: 'once' | 'always' = 'always'): Promise<ChromeBrowserState> {
+    return this.request<ChromeBrowserState>('/api/chrome-browser/allow-host', {
+      method: 'POST',
+      body: { host, mode },
+    });
+  }
+
+  /** DELETE /api/chrome-browser/allow-host: removes a site from the allowed list. */
+  removeChromeHost(host: string): Promise<ChromeBrowserState> {
+    return this.request<ChromeBrowserState>('/api/chrome-browser/allow-host', {
+      method: 'DELETE',
+      body: { host },
+    });
+  }
+
+  /** GET /api/local-files/keep-out: folders on the PC that My Agent never uses. */
+  getLocalFilesKeepOut(signal?: AbortSignal): Promise<LocalFilesKeepOut> {
+    return this.request<LocalFilesKeepOut>('/api/local-files/keep-out', { signal });
+  }
+
+  /** DELETE /api/local-files/keep-out: lets My Agent into a kept-out folder again. */
+  removeLocalFilesKeepOut(path: string): Promise<LocalFilesKeepOut> {
+    return this.request<LocalFilesKeepOut>('/api/local-files/keep-out', {
+      method: 'DELETE',
+      body: { path },
+    });
   }
 
   // --- About on the PC through the phone gateway (TASK-19W 5; TASK-2P C) -----

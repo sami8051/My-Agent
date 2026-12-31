@@ -1,6 +1,57 @@
 // Types from the Nod v0.11.4 API contract (reference/nod/*.ts, Apache 2.0).
 // Kept as plain TypeScript, without the server's zod schemas.
 
+// --- This PC: Computer use, Your Chrome, PC files (TASK-18-PC) -------------
+
+export type ComputerPermission = 'granted' | 'denied' | 'not_required' | 'unknown';
+
+export interface ComputerUsePermissions {
+  accessibility: ComputerPermission;
+  screen: ComputerPermission;
+  ready: boolean;
+  sandboxed: boolean;
+}
+
+export interface ComputerUseState {
+  available: boolean;
+  platform: string;
+  enabled: boolean;
+  keptOut: string[];
+  permissions: ComputerUsePermissions;
+}
+
+export interface ChromeActiveTab {
+  tabId: number;
+  url: string;
+  host: string;
+  title: string;
+}
+
+export interface ChromeBrowserState {
+  available: boolean;
+  enabled: boolean;
+  allowAllSites: boolean;
+  chromeInstalled: boolean;
+  nativeHostRegistered: boolean;
+  connected: boolean;
+  extensionVersion: string | null;
+  profileName: string | null;
+  activeTab: ChromeActiveTab | null;
+  bridgeError: string | null;
+  extensionError: string | null;
+  allowedHosts: string[];
+  onceHosts: string[];
+}
+
+export interface ChromeConnectAnswer extends ChromeBrowserState {
+  opened: boolean;
+}
+
+export interface LocalFilesKeepOut {
+  available: boolean;
+  paths: string[];
+}
+
 export type TurnStatus = 'queued' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'cancelled';
 
 export type ArtifactType = 'docs' | 'slides' | 'data' | 'images' | 'files';

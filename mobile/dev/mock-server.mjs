@@ -34,6 +34,37 @@ const MOCK_VIDEO_MP4 = readFileSync(new URL('./fixtures/mock-video.mp4', import.
 
 const nowIso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
 
+// This PC controls shown by the mock (TASK-18-PC).
+const pcControls = {
+  computerUse: {
+    available: true,
+    platform: 'win32',
+    enabled: true,
+    keptOut: ['slack.exe', 'com.apple.MobileSMS'],
+    permissions: { accessibility: 'granted', screen: 'granted', ready: true, sandboxed: false },
+  },
+  chrome: {
+    available: true,
+    enabled: true,
+    allowAllSites: false,
+    chromeInstalled: true,
+    nativeHostRegistered: true,
+    connected: true,
+    extensionVersion: '1.2.0',
+    profileName: 'Default',
+    activeTab: { tabId: 7, url: 'https://vercel.com/dashboard', host: 'vercel.com', title: 'Vercel' },
+    bridgeError: null,
+    extensionError: null,
+    allowedHosts: ['vercel.com', 'github.com'],
+    onceHosts: [],
+  },
+  keepOut: ['C:\\Users\\Alex\\Taxes', '/home/alex/Private'],
+};
+
+function sqliteSafeComputerUseStatus() {
+  return { ...pcControls.computerUse, keptOut: [...pcControls.computerUse.keptOut] };
+}
+
 // ---------------------------------------------------------------------------
 // Seed data
 // ---------------------------------------------------------------------------
@@ -4362,6 +4393,100 @@ const server = http.createServer(async (req, res) => {
       path.startsWith('/api/browser-handoff/')
     ) {
       return await handleBrowser(req, res, method, path, requestUrl);
+    }
+
+    // This PC controls (TASK-18-PC): Computer use, Your Chrome, PC files.
+    if (path === '/api/computer-use' || path.startsWith('/api/computer-use/')) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const status = () => sqliteSafeComputerUseStatus();
+      if (method === 'GET' && path === '/api/computer-use') return sendJson(res, 200, status());
+      if (method === 'PATCH' && path === '/api/computer-use') {
+        const body = await readJson(req);
+        if (typeof body?.enabled !== 'boolean') return sendError(res, 400, 'Send enabled as true or false.');
+        pcControls.computerUse.enabled = body.enabled;
+        return sendJson(res, 200, status());
+      }
+      if (method === 'POST' && path === '/api/computer-use/permission') {
+        const body = await readJson(req);
+        if (body?.which !== 'accessibility' && body?.which !== 'screen') {
+          return sendError(res, 400, 'Name accessibility or screen.');
+        }
+        pcControls.computerUse.permissions[body.which] = 'granted';
+        return sendJson(res, 200, status());
+      }
+      if (method === 'DELETE' && path === '/api/computer-use/keep-out') {
+        const body = await readJson(req);
+        if (typeof body?.bundle !== 'string' || !body.bundle) {
+          return sendError(res, 400, 'Name the app to let Nod use.');
+        }
+        pcControls.computerUse.keptOut = pcControls.computerUse.keptOut.filter((entry) => entry !== body.bundle);
+        return sendJson(res, 200, status());
+      }
+      return sendError(res, 404, 'Not found.');
+    }
+
+    if (path === '/api/chrome-browser' || path.startsWith('/api/chrome-browser/')) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const status = () => pcControls.chrome;
+      if (method === 'GET' && path === '/api/chrome-browser') return sendJson(res, 200, status());
+      if (method === 'PATCH' && path === '/api/chrome-browser') {
+        const body = await readJson(req);
+        if (typeof body?.enabled !== 'boolean' && typeof body?.allowAllSites !== 'boolean') {
+          return sendError(res, 400, 'Send enabled or allowAllSites as true or false.');
+        }
+        if (typeof body.enabled === 'boolean') {
+          pcControls.chrome.enabled = body.enabled;
+          if (!body.enabled) pcControls.chrome.activeTab = null;
+        }
+        if (typeof body.allowAllSites === 'boolean') pcControls.chrome.allowAllSites = body.allowAllSites;
+        return sendJson(res, 200, status());
+      }
+      if (method === 'POST' && path === '/api/chrome-browser/connect') {
+        pcControls.chrome.enabled = true;
+        pcControls.chrome.connected = true;
+        return sendJson(res, 200, { ...status(), opened: false });
+      }
+      if (method === 'POST' && path === '/api/chrome-browser/disconnect') {
+        pcControls.chrome.connected = false;
+        pcControls.chrome.activeTab = null;
+        return sendJson(res, 200, status());
+      }
+      if (method === 'POST' && path === '/api/chrome-browser/stop') {
+        pcControls.chrome.activeTab = null;
+        return sendJson(res, 200, status());
+      }
+      if (method === 'POST' && path === '/api/chrome-browser/allow-host') {
+        const body = await readJson(req);
+        const host = typeof body?.host === 'string' ? body.host.trim().toLowerCase().replace(/\.$/, '') : '';
+        if (!host) return sendError(res, 400, 'Send a valid public host and mode (once or always).');
+        if (!pcControls.chrome.allowedHosts.includes(host)) {
+          pcControls.chrome.allowedHosts = [...pcControls.chrome.allowedHosts, host].sort();
+        }
+        return sendJson(res, 200, status());
+      }
+      if (method === 'DELETE' && path === '/api/chrome-browser/allow-host') {
+        const body = await readJson(req);
+        const host = typeof body?.host === 'string' ? body.host.trim().toLowerCase().replace(/\.$/, '') : '';
+        if (!host) return sendError(res, 400, 'Name the website to remove.');
+        pcControls.chrome.allowedHosts = pcControls.chrome.allowedHosts.filter((entry) => entry !== host);
+        return sendJson(res, 200, status());
+      }
+      return sendError(res, 404, 'Not found.');
+    }
+
+    if (path === '/api/local-files/keep-out') {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const status = () => ({ available: true, paths: [...pcControls.keepOut] });
+      if (method === 'GET') return sendJson(res, 200, status());
+      if (method === 'DELETE') {
+        const body = await readJson(req);
+        if (typeof body?.path !== 'string' || !body.path) {
+          return sendError(res, 400, 'Name the folder to let Nod into.');
+        }
+        pcControls.keepOut = pcControls.keepOut.filter((entry) => entry !== body.path);
+        return sendJson(res, 200, status());
+      }
+      return sendError(res, 404, 'Not found.');
     }
 
     if (method === 'GET' && path === '/api/channels') {
