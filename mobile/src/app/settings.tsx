@@ -94,6 +94,8 @@ import {
   parseTrustView,
   trustSubtitle,
 } from '../lib/trust';
+import { parseSession, profileSummaryLine } from '../lib/account';
+import { VOICE_SUBTITLE_DEFAULT, parseSpeechSettings, speechSubtitle } from '../lib/voice-settings';
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.4.0';
 
@@ -105,6 +107,8 @@ function SettingsContent() {
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [thisPcLine, setThisPcLine] = useState(THIS_PC_SUBTITLE_DEFAULT);
   const [trustLine, setTrustLine] = useState(TRUST_SUBTITLE_DEFAULT);
+  const [accountLine, setAccountLine] = useState(profileSummaryLine(null));
+  const [voiceLine, setVoiceLine] = useState(VOICE_SUBTITLE_DEFAULT);
   const [briefBusy, setBriefBusy] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
@@ -306,6 +310,42 @@ function SettingsContent() {
     };
   }, [api, refreshTick]);
 
+  useEffect(() => {
+    let mounted = true;
+    void api
+      .getSession()
+      .then((raw) => {
+        if (!mounted) return;
+        const session = parseSession(raw);
+        setAccountLine(session ? profileSummaryLine(session) : profileSummaryLine(null));
+      })
+      .catch(() => {
+        // Older servers and offline starts keep the calm fallback line.
+        if (mounted) setAccountLine(profileSummaryLine(null));
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [api, refreshTick]);
+
+  useEffect(() => {
+    let mounted = true;
+    void api
+      .getSpeech()
+      .then((raw) => {
+        if (!mounted) return;
+        const speech = parseSpeechSettings(raw);
+        setVoiceLine(speech ? speechSubtitle(speech) : VOICE_SUBTITLE_DEFAULT);
+      })
+      .catch(() => {
+        // Older servers and offline starts keep the calm default subtitle.
+        if (mounted) setVoiceLine(VOICE_SUBTITLE_DEFAULT);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [api, refreshTick]);
+
   const brief = findMorningBriefSchedule(schedules);
   const briefValues = parseBriefCron(brief?.cron ?? MORNING_BRIEF_CRON);
   const briefOn = Boolean(brief?.enabled);
@@ -453,6 +493,20 @@ function SettingsContent() {
           <Heading>Appearance</Heading>
           <Secondary>Follow your phone, or pick a look for My Agent.</Secondary>
           <ThemeChoice value={preference} onChange={setPreference} />
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Account & profile</Heading>
+          <Secondary>{accountLine}</Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Account & profile"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/account')}
+              accessibilityHint="Opens your profile, setup steps and access key"
+            />
+          </View>
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
@@ -635,6 +689,16 @@ function SettingsContent() {
               />
             ))}
           </View>
+          <Secondary>{voiceLine}</Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Voices & audio"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/voice')}
+              accessibilityHint="Opens available voices, try-out preview and on-device audio"
+            />
+          </View>
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
@@ -699,8 +763,15 @@ function SettingsContent() {
               ? 'Connected. My Agent on your PC does the work and keeps your data.'
               : 'Not reachable right now. Saved messages stay readable until your PC is back.'}
           </Secondary>
-          {sessionReady ? (
-            <View style={{ flexDirection: 'row', marginTop: spacing.xs }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.xs }}>
+            <Button
+              label="Change access key"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/account?tab=key')}
+              accessibilityHint="Opens the secure form to change the saved access key"
+            />
+            {sessionReady ? (
               <Button
                 label="Sign out"
                 variant="outline"
@@ -709,8 +780,8 @@ function SettingsContent() {
                 onPress={confirmSignOut}
                 accessibilityHint="Removes the saved address and access key from this phone"
               />
-            </View>
-          ) : null}
+            ) : null}
+          </View>
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>

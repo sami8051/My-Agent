@@ -86,6 +86,39 @@ const state = {
   memoryArchive: [],
   models: { connections: [], selection: null },
   trustEntries: [],
+  // Account, profile, onboarding and speech settings (TASK-18-ACCOUNT).
+  account: {
+    user: { id: 'owner-1', name: OWNER_NAME, email: 'owner@example.com', avatarUrl: null },
+    settings: {
+      theme: 'system',
+      onboardingCompleted: false,
+      usageData: true,
+      usageDataRevision: '1',
+      traces: false,
+      teamBotsNotified: false,
+      teamBotsDismissed: false,
+      botsIntroSeen: false,
+      toolOutputRetentionDays: 0,
+    },
+    capabilities: { developer: false, turnTraces: true, traces: true, updatesEmail: false },
+  },
+  modelConfigured: true,
+  speech: {
+    transcription: true,
+    synthesis: true,
+    defaultVoice: 'elevenlabs:sarah',
+    speechReply: 'auto',
+    voices: [
+      { id: 'local:af_heart', name: 'Heart', description: 'American English', engine: 'Local', language: 'en-US', source: 'local' },
+      { id: 'elevenlabs:sarah', name: 'Sarah', description: 'Warm and conversational', engine: 'ElevenLabs', source: 'openrouter' },
+      { id: 'openai:coral', name: 'Coral', description: 'Warm and friendly', engine: 'OpenAI', source: 'openai' },
+      { id: 'kokoro:af_heart', name: 'Heart', description: 'American English', engine: 'Kokoro', language: 'en-US', source: 'openrouter' },
+    ],
+    voicesRefreshed: 0,
+    local: { state: 'not_downloaded' },
+    localInput: { state: 'not_downloaded' },
+    preview: false,
+  },
   usage: {
     lanes: {
       chat: usageRow(120000, 18000, 0.042, 0.001, ['openai/gpt-5-mini']),
@@ -111,7 +144,7 @@ const state = {
   browserInputs: [], // inputs received from the owner during the handoff
   browserAcked: 0, // frame-ack calls from the app
   speechReady: true, // false imitates a PC without speech to text (POST /mock/speech)
-  preferences: { proactivePaused: false },
+  preferences: { proactivePaused: false, speechVoice: null },
   // Activity & Trust, traces, privacy and prepared work (TASK-18-TRUST).
   trustLimits: { monthlyUsd: 200, taskUsd: 5, preparationUsd: 5 },
   trustSpentUsd: 0,
@@ -2855,7 +2888,8 @@ const myApps = {
       previousHtml: null,
       version: 1,
       createdAt: nowIso(),
-      updatedAt: nowIso(),
+      // One second ahead so the seeded list order stays stable (Shopping list first).
+      updatedAt: nowIso(1000),
       appears: null,
       actions: [
         { id: 'tidy', label: 'Tidy the list', prompt: 'Show me the shopping list and suggest what to buy next.' },
@@ -4474,6 +4508,29 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
+  // POST /api/access is open (the real engine checks the key in the body):
+  // a candidate key gets 204 when it is right and 401 when it is wrong.
+  if (method === 'POST' && path === '/api/access') {
+    if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+    let accessBody;
+    try {
+      accessBody = await readJson(req);
+    } catch {
+      return sendError(res, 400, 'Invalid JSON body.');
+    }
+    if (
+      !accessBody ||
+      typeof accessBody !== 'object' ||
+      Array.isArray(accessBody) ||
+      typeof accessBody.key !== 'string' ||
+      accessBody.key !== activeToken
+    ) {
+      return sendError(res, 401, 'This link is no longer valid.');
+    }
+    res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    return res.end();
+  }
+
   // Every request needs the bearer token.
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -5373,8 +5430,208 @@ const server = http.createServer(async (req, res) => {
       for (const key of allowed) {
         if (body && typeof body[key] === 'boolean') state.preferences[key] = body[key];
       }
+      if (body && Object.prototype.hasOwnProperty.call(body, 'speechVoice')) {
+        const voice = body.speechVoice;
+        if (voice !== null && !(typeof voice === 'string' && state.speech.voices.some((item) => item.id === voice))) {
+          return sendError(res, 400, 'Choose an available voice.');
+        }
+        state.preferences.speechVoice = voice;
+      }
       broadcast({ type: 'refresh' });
       return sendJson(res, 200, state.preferences);
+    }
+
+    // Profile, onboarding, access key and speech settings (TASK-18-ACCOUNT).
+    if (
+      path === '/api/session' ||
+      path === '/api/account' ||
+      path === '/api/account/model-setup' ||
+      path === '/api/account/welcome' ||
+      path === '/api/onboarding/profile' ||
+      path === '/api/onboarding/suggestions' ||
+      path === '/api/speech' ||
+      path === '/api/speech/voices/refresh' ||
+      path === '/api/speech/prepare' ||
+      path === '/api/speech/preview'
+    ) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      if (method === 'GET' && path === '/api/session') {
+        return sendJson(res, 200, mockSessionPayload());
+      }
+      if (method === 'PATCH' && path === '/api/account') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendError(res, 400, 'Enter valid account settings.');
+        }
+        const keys = Object.keys(body);
+        const allowed = new Set([
+          'name',
+          'theme',
+          'onboardingCompleted',
+          'usageData',
+          'traces',
+          'teamBotsNotified',
+          'teamBotsDismissed',
+          'botsIntroSeen',
+          'toolOutputRetentionDays',
+        ]);
+        if (!keys.every((key) => allowed.has(key))) {
+          return sendError(res, 400, 'Send only the account settings to change.');
+        }
+        if (body.theme !== undefined && !['light', 'dark', 'system'].includes(body.theme)) {
+          return sendError(res, 400, 'Enter valid account settings.');
+        }
+        for (const flag of ['onboardingCompleted', 'teamBotsNotified', 'teamBotsDismissed', 'botsIntroSeen']) {
+          if (body[flag] !== undefined && body[flag] !== true) {
+            return sendError(res, 400, 'Enter valid account settings.');
+          }
+        }
+        for (const flag of ['usageData', 'traces']) {
+          if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
+            return sendError(res, 400, 'Enter valid account settings.');
+          }
+        }
+        if (
+          body.toolOutputRetentionDays !== undefined &&
+          ![0, 7, 30, 90].includes(body.toolOutputRetentionDays)
+        ) {
+          return sendError(res, 400, 'Enter valid account settings.');
+        }
+        if (body.name !== undefined) {
+          if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 80) {
+            return sendError(res, 400, 'Enter a name.');
+          }
+        }
+        if (body.traces === true && !state.account.capabilities.traces) {
+          return sendError(res, 400, 'Conversation traces are not available here.');
+        }
+        if (body.name !== undefined) state.account.user.name = body.name.trim();
+        for (const key of [
+          'theme',
+          'onboardingCompleted',
+          'usageData',
+          'traces',
+          'teamBotsNotified',
+          'teamBotsDismissed',
+          'botsIntroSeen',
+          'toolOutputRetentionDays',
+        ]) {
+          if (body[key] !== undefined) state.account.settings[key] = body[key];
+        }
+        return sendJson(res, 200, mockSessionPayload());
+      }
+      if (method === 'POST' && path === '/api/account/model-setup') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+          return sendError(res, 400, 'Send an empty body.');
+        }
+        if (state.account.settings.onboardingCompleted) {
+          return sendError(res, 409, 'Setup is already complete.');
+        }
+        if (!state.modelConfigured) {
+          return sendError(res, 409, 'Connect an AI provider before continuing.');
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && path === '/api/account/welcome') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+          return sendError(res, 400, 'Send an empty body.');
+        }
+        if (!state.account.settings.onboardingCompleted) {
+          return sendError(res, 409, 'Finish setup first.');
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && path === '/api/onboarding/profile') {
+        const body = await readJson(req);
+        const problem = mockOnboardingProfileProblem(body);
+        if (problem) return sendError(res, 400, problem);
+        return sendJson(res, 200, { ok: true, shared: false });
+      }
+      if (method === 'POST' && path === '/api/onboarding/suggestions') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+          return sendError(res, 400, 'Send an empty body.');
+        }
+        return sendJson(res, 202, { ok: true });
+      }
+      if (method === 'GET' && path === '/api/speech') {
+        return sendJson(res, 200, mockSpeechPayload());
+      }
+      if (method === 'POST' && path === '/api/speech/voices/refresh') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+          return sendError(res, 400, 'Send an empty body.');
+        }
+        state.speech.voicesRefreshed += 1;
+        return sendJson(res, 200, mockSpeechPayload());
+      }
+      if (method === 'POST' && path === '/api/speech/prepare') {
+        const body = (await readJson(req)) ?? {};
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          return sendError(res, 400, 'Send locale or inputOnly.');
+        }
+        const keys = Object.keys(body);
+        if (!keys.every((key) => key === 'locale' || key === 'inputOnly')) {
+          return sendError(res, 400, 'Send only locale and inputOnly.');
+        }
+        if (body.locale !== undefined && (typeof body.locale !== 'string' || body.locale.length > 35)) {
+          return sendError(res, 400, 'Enter a short locale.');
+        }
+        if (body.inputOnly !== undefined && typeof body.inputOnly !== 'boolean') {
+          return sendError(res, 400, 'inputOnly must be true or false.');
+        }
+        if (body.inputOnly === true) state.speech.localInput = { state: 'ready' };
+        else {
+          state.speech.local = { state: 'ready' };
+          state.speech.localInput = { state: 'ready' };
+        }
+        return sendJson(res, 200, {
+          local: { ...state.speech.local },
+          localInput: { ...state.speech.localInput },
+          transcription: true,
+          transcriptionFormat: 'wav',
+        });
+      }
+      if (method === 'POST' && path === '/api/speech/preview') {
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendError(res, 400, 'Choose an available voice.');
+        }
+        const keys = Object.keys(body);
+        if (!keys.every((key) => key === 'voice' || key === 'locale')) {
+          return sendError(res, 400, 'Send only voice and locale.');
+        }
+        if (body.voice !== null && (typeof body.voice !== 'string' || body.voice.length > 128)) {
+          return sendError(res, 400, 'Choose an available voice.');
+        }
+        if (body.locale !== undefined && (typeof body.locale !== 'string' || body.locale.length > 35)) {
+          return sendError(res, 400, 'Enter a short locale.');
+        }
+        const chosenId = body.voice ?? state.speech.defaultVoice;
+        if (!state.speech.voices.some((voice) => voice.id === chosenId)) {
+          return sendError(res, 400, 'Choose an available voice.');
+        }
+        if (state.speech.preview) {
+          return sendError(res, 409, 'A voice preview is already playing.');
+        }
+        state.speech.preview = true;
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          const audio = mockWavBytes();
+          res.writeHead(200, {
+            'Content-Type': 'audio/wav',
+            'Content-Length': audio.length,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return res.end(audio);
+        } finally {
+          state.speech.preview = false;
+        }
+      }
+      return sendError(res, 404, 'Not found.');
     }
 
     if (method === 'GET' && path === '/api/schedules') {
@@ -6101,6 +6358,132 @@ function memoryPayload(path) {
     addedSkills: [],
     ...(path ? { path } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Profile, onboarding, access key and speech settings (TASK-18-ACCOUNT)
+// ---------------------------------------------------------------------------
+
+function mockSessionPayload() {
+  const account = state.account;
+  return {
+    user: { ...account.user },
+    settings: { ...account.settings },
+    capabilities: { ...account.capabilities },
+  };
+}
+
+function mockSpeechPayload() {
+  const speech = state.speech;
+  return {
+    transcription: speech.transcription,
+    synthesis: speech.synthesis,
+    voices: speech.voices.map((voice) => ({ ...voice })),
+    speechVoice: state.preferences.speechVoice ?? null,
+    defaultVoice: speech.defaultVoice,
+    speechReply: state.preferences.speechReply ?? speech.speechReply,
+    local: { ...speech.local },
+    localInput: { ...speech.localInput },
+    transcriptionFormat: 'wav',
+  };
+}
+
+const MOCK_PROFILE_SCOPES = ['work', 'personal', 'both'];
+const MOCK_PROFILE_ROLES = [
+  'owner',
+  'freelance',
+  'agency',
+  'engineering',
+  'product',
+  'gtm',
+  'manager',
+  'student',
+  'not_working',
+];
+const MOCK_PROFILE_WHO_FOR = ['me', 'clients', 'both'];
+const MOCK_PROFILE_COMPANY_SIZES = ['solo', '2_10', '11_100', '101_1000', '1000_plus'];
+const MOCK_PROFILE_JOBS = ['email', 'calendar', 'meetings', 'errands', 'research', 'routines'];
+const MOCK_BUSINESS_ROLES = ['owner', 'freelance', 'agency'];
+
+function mockOnboardingProfileProblem(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return 'Enter your profile answers.';
+  }
+  const allowed = new Set(['scope', 'roles', 'roleText', 'whoFor', 'companySize', 'jobs', 'jobsText']);
+  if (!Object.keys(body).every((key) => allowed.has(key))) {
+    return 'Send only profile answer fields.';
+  }
+  if (body.scope !== undefined && !MOCK_PROFILE_SCOPES.includes(body.scope)) {
+    return 'Choose a valid scope.';
+  }
+  if (
+    !Array.isArray(body.roles) ||
+    body.roles.length > MOCK_PROFILE_ROLES.length ||
+    !body.roles.every((role) => MOCK_PROFILE_ROLES.includes(role)) ||
+    new Set(body.roles).size !== body.roles.length
+  ) {
+    return 'Choose each role once.';
+  }
+  if (
+    !Array.isArray(body.jobs) ||
+    body.jobs.length > MOCK_PROFILE_JOBS.length ||
+    !body.jobs.every((job) => MOCK_PROFILE_JOBS.includes(job)) ||
+    new Set(body.jobs).size !== body.jobs.length
+  ) {
+    return 'Choose each task once.';
+  }
+  for (const field of ['roleText', 'jobsText']) {
+    if (body[field] !== undefined) {
+      if (
+        typeof body[field] !== 'string' ||
+        !body[field].trim() ||
+        body[field].trim().length > 200
+      ) {
+        return 'Enter a short answer.';
+      }
+    }
+  }
+  if (
+    body.scope !== 'personal' &&
+    body.roles.some((role) => role === 'student' || role === 'not_working')
+  ) {
+    return 'Role is not available.';
+  }
+  const asksWhoFor =
+    body.scope !== 'personal' && MOCK_BUSINESS_ROLES.some((role) => body.roles.includes(role));
+  if (body.whoFor !== undefined) {
+    if (!MOCK_PROFILE_WHO_FOR.includes(body.whoFor)) return 'Answer is not applicable.';
+    if (!asksWhoFor) return 'Answer is not applicable.';
+  }
+  if (body.companySize !== undefined) {
+    if (!MOCK_PROFILE_COMPANY_SIZES.includes(body.companySize)) return 'Answer is not applicable.';
+    if (body.scope === 'personal') return 'Answer is not applicable.';
+  }
+  return null;
+}
+
+function mockWavBytes() {
+  const rate = 8000;
+  const samples = Math.floor(rate * 0.15);
+  const dataSize = samples * 2;
+  const buffer = Buffer.alloc(44 + dataSize);
+  buffer.write('RIFF', 0);
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write('WAVE', 8);
+  buffer.write('fmt ', 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(rate, 24);
+  buffer.writeUInt32LE(rate * 2, 28);
+  buffer.writeUInt16LE(2, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write('data', 36);
+  buffer.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < samples; i += 1) {
+    buffer.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 4000), 44 + i * 2);
+  }
+  return buffer;
 }
 
 server.listen(PORT, '0.0.0.0', () => {

@@ -60,6 +60,13 @@ import type {
   PublicConfiguration,
   PreparedIssue,
   WorkUsageResponse,
+  AccountSettings,
+  AccountUpdate,
+  OnboardingProfile,
+  SessionResponse,
+  SpeechPrepareResult,
+  SpeechPreviewAudio,
+  SpeechSettings,
 } from './types';
 import { serverUrlFor } from '../lib/address.ts';
 import type { BrowserHandoffInput } from '../lib/browser.ts';
@@ -1606,6 +1613,185 @@ export class ApiClient {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  // --- Profile, onboarding, access key and voice settings (TASK-18-ACCOUNT) ---
+
+  /**
+   * POST /api/access: tests a candidate access key. true = right key,
+   * 'unavailable' = the server has no such route (404/405, desktop mode or older PC).
+   * A wrong key throws an ApiError and never signs the owner out. The key goes
+   * only in the Authorization header and the request body, never in the URL.
+   */
+  async checkAccessKey(key: string, signal?: AbortSignal): Promise<true | 'unavailable'> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, '/api/access');
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ key }),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (response.status === 204 || response.ok) return true;
+    if (response.status === 404 || response.status === 405) return 'unavailable';
+    const info = await readErrorInfo(response);
+    // A candidate key that is wrong must not sign out the working session.
+    throw mapStatusError(response.status, info.text, info.code);
+  }
+
+  /**
+   * GET /api/session with a candidate key instead of the saved one. Used as the
+   * fallback key check when POST /api/access answers 404/405. Never signs out.
+   */
+  async testSessionKey(key: string, signal?: AbortSignal): Promise<SessionResponse> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, '/api/session');
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw mapStatusError(response.status, info.text, info.code);
+    }
+    const text = await response.text();
+    if (!text) return { user: null, settings: null };
+    try {
+      return renameServerAnswer(JSON.parse(text) as SessionResponse);
+    } catch {
+      throw new ApiError('http', 'The server sent a reply the app could not read. Try again.', response.status);
+    }
+  }
+
+  /** GET /api/session: the current session, account profile and settings. */
+  getSession(signal?: AbortSignal): Promise<SessionResponse> {
+    return this.request<SessionResponse>('/api/session', { signal });
+  }
+
+  /** PATCH /api/account: updates owner account settings; the answer is the new session. */
+  patchAccount(change: AccountUpdate, signal?: AbortSignal): Promise<SessionResponse> {
+    return this.request<SessionResponse>('/api/account', { method: 'PATCH', body: change, signal });
+  }
+
+  /** POST /api/account/model-setup: confirms the model setup step during onboarding. */
+  completeModelSetup(signal?: AbortSignal): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/account/model-setup', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** POST /api/account/welcome: starts the welcome flow after setup is complete. */
+  sendWelcome(signal?: AbortSignal): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/account/welcome', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** POST /api/onboarding/profile: saves the first-steps profile answers. */
+  saveOnboardingProfile(
+    profile: OnboardingProfile,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; shared?: boolean }> {
+    return this.request<{ ok: boolean; shared?: boolean }>('/api/onboarding/profile', {
+      method: 'POST',
+      body: profile,
+      signal,
+    });
+  }
+
+  /** POST /api/onboarding/suggestions: asks My Agent to prepare starter suggestions (202). */
+  requestOnboardingSuggestions(signal?: AbortSignal): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/onboarding/suggestions', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** GET /api/speech: transcription and synthesis flags, voices, saved voice and local audio state. */
+  getSpeech(signal?: AbortSignal): Promise<SpeechSettings> {
+    return this.request<SpeechSettings>('/api/speech', { signal });
+  }
+
+  /** POST /api/speech/voices/refresh: reloads the voice list from the connected speech provider. */
+  refreshSpeechVoices(signal?: AbortSignal): Promise<SpeechSettings> {
+    return this.request<SpeechSettings>('/api/speech/voices/refresh', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** POST /api/speech/prepare: prepares on-device audio or voice input on the PC. */
+  prepareSpeech(
+    body: { locale?: string; inputOnly?: boolean } = {},
+    signal?: AbortSignal,
+  ): Promise<SpeechPrepareResult> {
+    return this.request<SpeechPrepareResult>('/api/speech/prepare', {
+      method: 'POST',
+      body,
+      signal,
+    });
+  }
+
+  /**
+   * POST /api/speech/preview: short audio for one voice. The answer is audio
+   * bytes with Cache-Control: no-store. A 409 means a preview is already playing.
+   */
+  async previewSpeech(
+    body: { voice: string | null; locale?: string },
+    signal?: AbortSignal,
+  ): Promise<SpeechPreviewAudio> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, '/api/speech/preview');
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json', Accept: 'audio/*' }),
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return {
+      base64: bytesToBase64(bytes),
+      mimeType: response.headers.get('content-type') || 'audio/wav',
+    };
   }
 }
 

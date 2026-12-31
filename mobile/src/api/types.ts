@@ -1144,3 +1144,122 @@ export interface OAuthStatusResponse {
 }
 
 export interface TrustEntriesResponse extends TrustPage {}
+
+// --- Profile, onboarding, access key and voice settings (TASK-18-ACCOUNT) ---
+
+export type AccountTheme = 'light' | 'dark' | 'system';
+export const ACCOUNT_THEME_OPTIONS: ReadonlyArray<{ id: AccountTheme; label: string }> = [
+  { id: 'system', label: 'System' },
+  { id: 'light', label: 'Light' },
+  { id: 'dark', label: 'Dark' },
+];
+export const TOOL_OUTPUT_RETENTION_OPTIONS = [0, 7, 30, 90] as const;
+export type ToolOutputRetentionDays = (typeof TOOL_OUTPUT_RETENTION_OPTIONS)[number];
+
+export interface AccountUser {
+  id: string;
+  name: string;
+  email: string | null;
+  avatarUrl: string | null;
+}
+
+export interface AccountSettings {
+  theme: AccountTheme;
+  onboardingCompleted: boolean;
+  usageData: boolean;
+  usageDataRevision?: string;
+  traces: boolean;
+  teamBotsNotified: boolean;
+  teamBotsDismissed: boolean;
+  botsIntroSeen: boolean;
+  toolOutputRetentionDays: ToolOutputRetentionDays;
+}
+
+export interface SessionCapabilities {
+  developer: boolean;
+  turnTraces?: boolean;
+  traces: boolean;
+  updatesEmail: boolean;
+}
+
+export interface SessionResponse {
+  user: AccountUser | null;
+  settings: AccountSettings | null;
+  capabilities?: SessionCapabilities;
+}
+
+export interface AccountUpdate {
+  name?: string;
+  theme?: AccountTheme;
+  onboardingCompleted?: true;
+  usageData?: boolean;
+  traces?: boolean;
+  teamBotsNotified?: true;
+  teamBotsDismissed?: true;
+  botsIntroSeen?: true;
+  toolOutputRetentionDays?: ToolOutputRetentionDays;
+}
+
+export type ProfileScope = 'work' | 'personal' | 'both';
+export type ProfileRole =
+  | 'owner'
+  | 'freelance'
+  | 'agency'
+  | 'engineering'
+  | 'product'
+  | 'gtm'
+  | 'manager'
+  | 'student'
+  | 'not_working';
+export type ProfileWhoFor = 'me' | 'clients' | 'both';
+export type ProfileCompanySize = 'solo' | '2_10' | '11_100' | '101_1000' | '1000_plus';
+export type ProfileJob = 'email' | 'calendar' | 'meetings' | 'errands' | 'research' | 'routines';
+
+export interface OnboardingProfile {
+  scope?: ProfileScope;
+  roles: ProfileRole[];
+  roleText?: string;
+  whoFor?: ProfileWhoFor;
+  companySize?: ProfileCompanySize;
+  jobs: ProfileJob[];
+  jobsText?: string;
+}
+
+export interface SpeechVoice {
+  id: string;
+  name: string;
+  description: string;
+  engine: 'ElevenLabs' | 'Kokoro' | 'OpenAI' | 'Local' | string;
+  language?: string;
+  source?: 'elevenlabs' | 'openrouter' | 'openai' | 'local' | string;
+}
+
+export interface LocalSpeechStatus {
+  state: 'not_downloaded' | 'downloading' | 'ready' | 'failed';
+  progress?: number;
+}
+
+export interface SpeechSettings {
+  transcription: boolean;
+  synthesis: boolean;
+  voices: SpeechVoice[];
+  speechVoice: string | null;
+  defaultVoice: string | null;
+  speechReply: 'auto' | 'voice' | 'always' | 'never';
+  voicesError?: string;
+  local?: LocalSpeechStatus;
+  localInput?: LocalSpeechStatus;
+  transcriptionFormat?: 'wav';
+}
+
+export interface SpeechPrepareResult {
+  local?: LocalSpeechStatus;
+  localInput?: LocalSpeechStatus;
+  transcription?: boolean;
+  transcriptionFormat?: 'wav';
+}
+
+export interface SpeechPreviewAudio {
+  base64: string;
+  mimeType: string;
+}

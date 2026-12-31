@@ -2,14 +2,14 @@
   "expo": {
     "name": "My Agent",
     "slug": "my-agent",
-    "version": "1.8.1",
+    "version": "1.8.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "myagent",
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "app.myagent.mobile",
-      "versionCode": 31,
+      "versionCode": 32,
       "allowBackup": false,
       "softwareKeyboardLayoutMode": "resize",
       "blockedPermissions": [
