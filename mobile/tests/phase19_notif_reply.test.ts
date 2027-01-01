@@ -346,18 +346,18 @@ test('new and changed notification sources have no TODO or FIXME', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 6. Version 1.9.3 (versionCode 43)
+// 6. Version 1.9.4 (versionCode 44)
 // ---------------------------------------------------------------------------
 
-test('version is 1.9.3 (versionCode 43) in package.json, app.json and build.gradle', () => {
+test('version is 1.9.4 (versionCode 44) in package.json, app.json and build.gradle', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string; dependencies: Record<string, string> };
-  assert.equal(pkg.version, '1.9.3');
+  assert.equal(pkg.version, '1.9.4');
   const appJson = JSON.parse(read('app.json')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.9.3');
-  assert.equal(appJson.expo.android.versionCode, 43);
+  assert.equal(appJson.expo.version, '1.9.4');
+  assert.equal(appJson.expo.android.versionCode, 44);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 43'));
-  assert.ok(gradle.includes('versionName "1.9.3"'));
+  assert.ok(gradle.includes('versionCode 44'));
+  assert.ok(gradle.includes('versionName "1.9.4"'));
 });

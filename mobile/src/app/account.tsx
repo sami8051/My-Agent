@@ -353,22 +353,24 @@ function AccountContent() {
                     />
                   ))}
                 </View>
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md, minHeight: 48 }}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ ...typeScale.message, color: colors.ink }}>Conversation traces</Text>
-                    <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
-                      Keep notes of how My Agent answered for Activity & trust.
-                    </Text>
+                {profile.capabilities.traces ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md, minHeight: 48 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ ...typeScale.message, color: colors.ink }}>Conversation traces</Text>
+                      <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                        Keep notes of how My Agent answered for Activity & trust.
+                      </Text>
+                    </View>
+                    <Switch
+                      accessibilityLabel="Conversation traces"
+                      value={profile.traces}
+                      disabled={prefBusy !== null}
+                      onValueChange={(value) => void savePreference('traces', { traces: value })}
+                      trackColor={{ false: colors.line, true: colors.surfaceSage }}
+                      thumbColor={profile.traces ? colors.accent : colors.inkMuted}
+                    />
                   </View>
-                  <Switch
-                    accessibilityLabel="Conversation traces"
-                    value={profile.traces}
-                    disabled={prefBusy !== null}
-                    onValueChange={(value) => void savePreference('traces', { traces: value })}
-                    trackColor={{ false: colors.line, true: colors.surfaceSage }}
-                    thumbColor={profile.traces ? colors.accent : colors.inkMuted}
-                  />
-                </View>
+                ) : null}
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md, minHeight: 48 }}>
                   <View style={{ flex: 1 }}>
                     <Text style={{ ...typeScale.message, color: colors.ink }}>Share usage data</Text>

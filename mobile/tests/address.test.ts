@@ -32,7 +32,19 @@ test('plain http is refused for other hosts', () => {
   const result = normalizeServerAddress('http://my-pc.example.com:4311');
   assert.equal(result.ok, false);
   if (!result.ok) assert.match(result.error, /https/i);
-  assert.equal(normalizeServerAddress('http://192.168.1.20:4311').ok, false);
+  assert.equal(normalizeServerAddress('http://8.8.8.8:4311').ok, false);
+  assert.equal(normalizeServerAddress('http://192.169.1.1:4311').ok, false);
+});
+
+test('home network private addresses may use http', () => {
+  assert.deepEqual(normalizeServerAddress('http://192.168.1.20:4311'), {
+    ok: true,
+    url: 'http://192.168.1.20:4311',
+  });
+  assert.deepEqual(normalizeServerAddress('192.168.1.20:4311'), {
+    ok: true,
+    url: 'http://192.168.1.20:4311',
+  });
 });
 
 test('a typed host without a scheme becomes https', () => {

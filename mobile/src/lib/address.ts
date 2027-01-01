@@ -1,6 +1,7 @@
 // Server address rules from API.md:
 // - Nod accepts only its configured public address.
-// - Plain http is allowed only for localhost and 127.0.0.1 (USB or emulator through adb reverse).
+// - Plain http is allowed only for localhost, loopback (USB or emulator through adb reverse)
+//   and RFC1918 private home LAN addresses.
 // - Anything else must be https.
 
 export type AddressResult = { ok: true; url: string } | { ok: false; error: string };
@@ -9,6 +10,27 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 function isLocalHost(hostname: string): boolean {
   return LOCAL_HOSTS.has(hostname.toLowerCase());
+}
+
+/** True only for valid RFC1918 private IPv4 addresses (10/8, 172.16/12, 192.168/16). */
+export function isPrivateLanHost(hostname: string): boolean {
+  const host = hostname || '';
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const parts = match.slice(1);
+  if (parts.some((part) => part.length > 1 && part.startsWith('0'))) return false;
+  const nums = parts.map(Number);
+  if (nums.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+  const a = nums[0] as number;
+  const b = nums[1] as number;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function allowsHttpHost(hostname: string): boolean {
+  return isLocalHost(hostname) || isPrivateLanHost(hostname);
 }
 
 export function normalizeServerAddress(input: string): AddressResult {
@@ -21,9 +43,12 @@ export function normalizeServerAddress(input: string): AddressResult {
 
   let candidate = trimmed;
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
-    // No scheme typed: localhost uses http, everything else uses https.
-    const hostPart = candidate.split(/[/:?#]/)[0] ?? '';
-    candidate = `${isLocalHost(hostPart) ? 'http' : 'https'}://${candidate}`;
+    // No scheme typed: localhost and home network addresses use http, everything else uses https.
+    const beforePath = candidate.split(/[/?#]/)[0] ?? '';
+    const hostPart = beforePath.startsWith('[')
+      ? beforePath.slice(0, beforePath.indexOf(']') >= 0 ? beforePath.indexOf(']') + 1 : 0)
+      : beforePath.split(':')[0] ?? '';
+    candidate = `${allowsHttpHost(hostPart) ? 'http' : 'https'}://${candidate}`;
   }
 
   let parsed: URL;
@@ -34,15 +59,18 @@ export function normalizeServerAddress(input: string): AddressResult {
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { ok: false, error: 'Use an https address. Only localhost and 127.0.0.1 can use http.' };
+    return {
+      ok: false,
+      error: 'Use an https address. Only localhost and your home Wi-Fi network can use http.',
+    };
   }
   if (!parsed.hostname) {
     return { ok: false, error: 'Enter a valid server address, for example https://my-pc.example.com.' };
   }
-  if (parsed.protocol === 'http:' && !isLocalHost(parsed.hostname)) {
+  if (parsed.protocol === 'http:' && !allowsHttpHost(parsed.hostname)) {
     return {
       ok: false,
-      error: 'Use https for this address. Plain http is allowed only for localhost and 127.0.0.1.',
+      error: 'Use https for this address. Only localhost and your home Wi-Fi network can use http.',
     };
   }
   if (parsed.search || parsed.hash) {

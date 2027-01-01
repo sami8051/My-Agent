@@ -1,12 +1,13 @@
-// Local config plugin: allows plain HTTP only for localhost and 127.0.0.1.
-// Every other host must use HTTPS.
+// Local config plugin: allows plain HTTP at the Android platform layer so the
+// phone can reach the owner's PC over the home Wi-Fi LAN (RFC1918). The app
+// still accepts http only for localhost and private home network hosts.
 const { withAndroidManifest, withDangerousMod } = require('expo/config-plugins');
 const fs = require('fs');
 const path = require('path');
 
 const networkSecurityConfig = `<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-  <base-config cleartextTrafficPermitted="false" />
+  <base-config cleartextTrafficPermitted="true" />
   <domain-config cleartextTrafficPermitted="true">
     <domain includeSubdomains="false">localhost</domain>
     <domain includeSubdomains="false">127.0.0.1</domain>
@@ -20,7 +21,7 @@ module.exports = function withLocalhostCleartext(config) {
     const application = manifest.application && manifest.application[0];
     if (application) {
       application.$['android:networkSecurityConfig'] = '@xml/network_security_config';
-      delete application.$['android:usesCleartextTraffic'];
+      application.$['android:usesCleartextTraffic'] = 'true';
     }
     return cfg;
   });
