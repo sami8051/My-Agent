@@ -1,0 +1,1014 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index aca1ad7..a7694c0 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -132,6 +132,15 @@ import {
+   savePeoplePrivacy,
+   upsertPerson,
+ } from './myagent/people-privacy.mjs';
++import {
++  evaluateAccessStatus,
++  loadAccessTimer,
++  pauseEverything,
++  recordOwnerActivity,
++  saveAccessTimer,
++  unlockAccess,
++  validateAccessTimerPatch,
++} from './myagent/access-timer.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -3365,6 +3374,10 @@ function peoplePrivacyPath() {
+   return join(app.getPath('userData'), 'people-privacy.json');
+ }
+ 
++function accessTimerPath() {
++  return join(app.getPath('userData'), 'access-timer.json');
++}
++
+ function backupOwnerSources() {
+   return [
+     { name: 'profile', path: profileRoot },
+@@ -6416,6 +6429,73 @@ else {
+           }),
+         };
+       });
++      ipcMain.handle('myagent:access:get', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const now = new Date();
++        let state = await loadAccessTimer(accessTimerPath(), now);
++        const initial = evaluateAccessStatus(state, now);
++        if (initial.shouldAutoPause) {
++          state = pauseEverything(state, now, 'inactivity_timeout');
++          try {
++            state = await saveAccessTimer(accessTimerPath(), state);
++          } catch {
++            return { ok: false, message: 'The access setting could not be saved.' };
++          }
++        }
++        return { ok: true, state, status: evaluateAccessStatus(state, now) };
++      });
++      ipcMain.handle('myagent:access:update', async (event, patch) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const checked = validateAccessTimerPatch(patch);
++        if (!checked.ok) return { ok: false, message: checked.message };
++        const now = new Date();
++        const current = await loadAccessTimer(accessTimerPath(), now);
++        const next = { ...current, ...checked.patch };
++        try {
++          const state = await saveAccessTimer(accessTimerPath(), next);
++          return { ok: true, state, status: evaluateAccessStatus(state, now) };
++        } catch {
++          return { ok: false, message: 'The access setting could not be saved.' };
++        }
++      });
++      ipcMain.handle('myagent:access:pauseAll', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const now = new Date();
++        const current = await loadAccessTimer(accessTimerPath(), now);
++        try {
++          const state = await saveAccessTimer(
++            accessTimerPath(),
++            pauseEverything(current, now, 'manual'),
++          );
++          return { ok: true, state, status: evaluateAccessStatus(state, now) };
++        } catch {
++          return { ok: false, message: 'The pause could not be saved.' };
++        }
++      });
++      ipcMain.handle('myagent:access:unlock', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const now = new Date();
++        const current = await loadAccessTimer(accessTimerPath(), now);
++        try {
++          const state = await saveAccessTimer(accessTimerPath(), unlockAccess(current, now));
++          return { ok: true, state, status: evaluateAccessStatus(state, now) };
++        } catch {
++          return { ok: false, message: 'The unlock could not be saved.' };
++        }
++      });
++      ipcMain.handle('myagent:access:touch', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const now = new Date();
++        const current = await loadAccessTimer(accessTimerPath(), now);
++        const next = recordOwnerActivity(current, now);
++        const changed = next.lastOwnerActivityAt !== current.lastOwnerActivityAt;
++        try {
++          const state = changed ? await saveAccessTimer(accessTimerPath(), next) : current;
++          return { ok: true, state, status: evaluateAccessStatus(state, now) };
++        } catch {
++          return { ok: false, message: 'Owner activity could not be saved.' };
++        }
++      });
+       ipcMain.handle('myagent:backup:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         const config = readBackupConfig(backupConfigPath());
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 8cfcb2f..a2dbe44 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -197,6 +197,13 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     removeNeverShare: (id) => invoke('myagent:people:removeNeverShare', id),
+     checkMessage: (payload) => invoke('myagent:people:checkMessage', payload),
+   },
++  access: {
++    get: () => invoke('myagent:access:get'),
++    update: (patch) => invoke('myagent:access:update', patch),
++    pauseAll: () => invoke('myagent:access:pauseAll'),
++    unlock: () => invoke('myagent:access:unlock'),
++    touch: () => invoke('myagent:access:touch'),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index bf79069..24dcde9 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -25,6 +25,7 @@
+   "/settings/backup": "Settings > Backup & restore",
+   "/settings/quick-bar": "Settings > Quick bar",
+   "/settings/calm": "Settings > Calm & quiet",
++  "/settings/access": "Settings > Access & safety",
+   "/onboarding": "Onboarding",
+   "/you": "You",
+   "/memory": "Memory",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index aabe4ec..e48995a 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -13,6 +13,7 @@
+     "/settings/backup",
+     "/settings/quick-bar",
+     "/settings/calm",
++    "/settings/access",
+     "/usage",
+     "/vault"
+   ],
+@@ -41,6 +42,7 @@
+     "/settings/backup",
+     "/settings/quick-bar",
+     "/settings/calm",
++    "/settings/access",
+     "/usage",
+     "/vault",
+     "/onboarding",
+diff --git a/src/web/components/access-paused-banner.css b/src/web/components/access-paused-banner.css
+new file mode 100644
+index 0000000..76b6ca5
+--- /dev/null
++++ b/src/web/components/access-paused-banner.css
+@@ -0,0 +1,79 @@
++/* TASK-2W: Calm global paused banner. Light and dark themes use the shared tokens. */
++.apb-banner {
++  position: fixed;
++  top: 12px;
++  left: 50%;
++  z-index: 60;
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px 16px;
++  width: min(720px, calc(100vw - 32px));
++  padding: 12px 16px;
++  border: 1px solid var(--warning);
++  border-radius: 14px;
++  background: var(--warning-soft);
++  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
++  color: var(--color-text);
++  transform: translateX(-50%);
++}
++
++.apb-copy {
++  display: flex;
++  flex: 1 1 260px;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.apb-headline {
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++}
++
++.apb-detail {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.apb-error {
++  color: var(--error);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.apb-unlock {
++  min-height: 32px;
++  padding: 0 16px;
++  border: 1px solid var(--primary);
++  border-radius: var(--control-radius);
++  background: var(--primary);
++  color: var(--primary-foreground);
++  font: inherit;
++  font-size: var(--text-control);
++  font-weight: 500;
++  cursor: pointer;
++}
++
++.apb-unlock:hover:not(:disabled) {
++  background: var(--primary-hover);
++}
++
++.apb-unlock:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++
++.apb-unlock:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++@media (max-width: 640px) {
++  .apb-banner {
++    top: 8px;
++    padding: 10px 12px;
++  }
++}
+diff --git a/src/web/components/access-paused-banner.tsx b/src/web/components/access-paused-banner.tsx
+new file mode 100644
+index 0000000..f069a97
+--- /dev/null
++++ b/src/web/components/access-paused-banner.tsx
+@@ -0,0 +1,116 @@
++// TASK-2W: Calm global banner shown while everything is paused.
++// It stays invisible while access is active and offers one-click Unlock.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import type { MyAgentAccessAnswer, MyAgentAccessStatus } from '../lib/myagent-desktop';
++import './access-paused-banner.css';
++
++type AccessBridge = {
++  get(): Promise<MyAgentAccessAnswer>;
++  update(patch: Record<string, unknown>): Promise<MyAgentAccessAnswer>;
++  pauseAll(): Promise<MyAgentAccessAnswer>;
++  unlock(): Promise<MyAgentAccessAnswer>;
++  touch(): Promise<MyAgentAccessAnswer>;
++};
++
++function accessBridge(): AccessBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { access?: AccessBridge } }).myAgentDesktop;
++  return bridge?.access ?? null;
++}
++
++async function accessCall(
++  call: (bridge: AccessBridge) => Promise<MyAgentAccessAnswer>,
++): Promise<MyAgentAccessAnswer> {
++  const bridge = accessBridge();
++  if (!bridge) return { ok: false, message: 'Access settings are not available in this window.' };
++  try {
++    const answer = await call(bridge);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The access status could not be read.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The access status could not be read.',
++    };
++  }
++}
++
++export function AccessPausedBanner() {
++  const [status, setStatus] = useState<MyAgentAccessStatus | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const refresh = useCallback(async (touch: boolean) => {
++    const answer = await accessCall((bridge) => (touch ? bridge.touch() : bridge.get()));
++    if (!mounted.current) return;
++    if (!answer.ok || !answer.status) return;
++    setStatus(answer.status);
++  }, []);
++
++  useEffect(() => {
++    void refresh(true);
++    const onFocus = () => void refresh(true);
++    const onVisible = () => {
++      if (document.visibilityState === 'visible') void refresh(true);
++    };
++    const onChanged = () => void refresh(false);
++    window.addEventListener('focus', onFocus);
++    document.addEventListener('visibilitychange', onVisible);
++    window.addEventListener('myagent-access-changed', onChanged);
++    const timer = window.setInterval(() => void refresh(false), 60_000);
++    return () => {
++      window.removeEventListener('focus', onFocus);
++      document.removeEventListener('visibilitychange', onVisible);
++      window.removeEventListener('myagent-access-changed', onChanged);
++      window.clearInterval(timer);
++    };
++  }, [refresh]);
++
++  async function unlock() {
++    if (busy) return;
++    setBusy(true);
++    setError('');
++    const answer = await accessCall((bridge) => bridge.unlock());
++    if (!mounted.current) return;
++    setBusy(false);
++    if (!answer.ok || !answer.status) {
++      setError(answer.message || 'The unlock could not be saved.');
++      return;
++    }
++    setStatus(answer.status);
++    window.dispatchEvent(new Event('myagent-access-changed'));
++  }
++
++  if (!status || !status.locked) return null;
++
++  return (
++    <section className="apb-banner" role="status" aria-live="polite" dir="auto">
++      <div className="apb-copy">
++        <strong className="apb-headline">{status.headline}</strong>
++        <span className="apb-detail">{status.detail}</span>
++      </div>
++      {error && <span className="apb-error">{error}</span>}
++      <button
++        type="button"
++        className="apb-unlock"
++        disabled={busy}
++        onClick={() => void unlock()}
++      >
++        Unlock
++      </button>
++    </section>
++  );
++}
++
++export default AccessPausedBanner;
+diff --git a/src/web/components/access-timer-settings.css b/src/web/components/access-timer-settings.css
+new file mode 100644
+index 0000000..6f70edc
+--- /dev/null
++++ b/src/web/components/access-timer-settings.css
+@@ -0,0 +1,129 @@
++/* TASK-2W: Settings > Access & safety. Light and dark themes use the shared tokens. */
++.ats-settings {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++  max-width: 880px;
++  padding-bottom: 32px;
++}
++
++.ats-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.ats-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px 18px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++}
++
++.ats-section h3 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.ats-pause {
++  border-color: var(--warning);
++  background: var(--warning-soft);
++}
++
++.ats-pause-copy {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.ats-pause-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 16px;
++}
++
++.ats-pause-state {
++  display: flex;
++  flex: 1 1 240px;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++  color: var(--color-text);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.ats-pause-state span {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.ats-stepper {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++
++.ats-number {
++  width: 72px;
++  text-align: center;
++}
++
++.ats-unit {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.ats-readout {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 12px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.ats-readout-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 4px 12px;
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.ats-readout-row dt {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++}
++
++.ats-readout-row dd {
++  margin: 0;
++  color: var(--color-text);
++  overflow-wrap: anywhere;
++}
++
++.ats-settings button:focus-visible,
++.ats-settings input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++@media (max-width: 640px) {
++  .ats-section {
++    padding: 12px 12px;
++  }
++}
+diff --git a/src/web/components/access-timer-settings.tsx b/src/web/components/access-timer-settings.tsx
+new file mode 100644
+index 0000000..93f08aa
+--- /dev/null
++++ b/src/web/components/access-timer-settings.tsx
+@@ -0,0 +1,334 @@
++// TASK-2W: Settings > Access & safety.
++// Keep access for 1 to 30 days, automatic pause after inactivity, and the
++// immediate Pause everything switch with an explicit Unlock.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import { Switch } from '../ui/check-controls';
++import { SettingRow } from '../ui/setting-row';
++import type {
++  MyAgentAccessAnswer,
++  MyAgentAccessState,
++  MyAgentAccessStatus,
++} from '../lib/myagent-desktop';
++import './access-timer-settings.css';
++
++const MIN_DAYS = 1;
++const MAX_DAYS = 30;
++const DEFAULT_DAYS = 14;
++
++const FALLBACK_STATE: MyAgentAccessState = {
++  keepAccessDays: DEFAULT_DAYS,
++  autoPauseEnabled: true,
++  pausedEverything: false,
++  pausedReason: 'none',
++  lastOwnerActivityAt: new Date(0).toISOString(),
++  pausedAt: null,
++};
++
++type AccessBridge = {
++  get(): Promise<MyAgentAccessAnswer>;
++  update(patch: Record<string, unknown>): Promise<MyAgentAccessAnswer>;
++  pauseAll(): Promise<MyAgentAccessAnswer>;
++  unlock(): Promise<MyAgentAccessAnswer>;
++  touch(): Promise<MyAgentAccessAnswer>;
++};
++
++function accessBridge(): AccessBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { access?: AccessBridge } }).myAgentDesktop;
++  return bridge?.access ?? null;
++}
++
++async function accessCall(
++  call: (bridge: AccessBridge) => Promise<MyAgentAccessAnswer>,
++): Promise<MyAgentAccessAnswer> {
++  const bridge = accessBridge();
++  if (!bridge) return { ok: false, message: 'Access settings are not available in this window.' };
++  try {
++    const answer = await call(bridge);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The access setting could not be read.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The access setting could not be read.',
++    };
++  }
++}
++
++function clampDays(value: number): number {
++  if (!Number.isFinite(value)) return DEFAULT_DAYS;
++  return Math.min(MAX_DAYS, Math.max(MIN_DAYS, Math.round(value)));
++}
++
++function formatWhen(value: string | null | undefined): string {
++  if (!value) return 'None';
++  const date = new Date(value);
++  if (Number.isNaN(date.getTime())) return 'None';
++  return date.toLocaleString();
++}
++
++export function AccessTimerSettings() {
++  const [loaded, setLoaded] = useState(false);
++  const [state, setState] = useState<MyAgentAccessState>(FALLBACK_STATE);
++  const [status, setStatus] = useState<MyAgentAccessStatus | null>(null);
++  const [daysText, setDaysText] = useState(String(DEFAULT_DAYS));
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const applyAnswer = useCallback((answer: MyAgentAccessAnswer) => {
++    if (answer.state) {
++      setState(answer.state);
++      setDaysText(String(answer.state.keepAccessDays));
++    }
++    if (answer.status) setStatus(answer.status);
++  }, []);
++
++  const load = useCallback(async () => {
++    const answer = await accessCall((bridge) => bridge.get());
++    if (!mounted.current) return;
++    if (!answer.ok || !answer.state || !answer.status) {
++      setError(answer.message || 'The access setting could not be read.');
++      setLoaded(true);
++      return;
++    }
++    applyAnswer(answer);
++    setLoaded(true);
++  }, [applyAnswer]);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  async function savePatch(
++    key: string,
++    patch: Record<string, unknown>,
++    confirmation?: string,
++  ): Promise<void> {
++    if (busy) return;
++    setBusy(key);
++    setError('');
++    setNotice('');
++    const answer = await accessCall((bridge) => bridge.update(patch));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The access setting could not be saved.');
++      return;
++    }
++    applyAnswer(answer);
++    if (confirmation) setNotice(confirmation);
++    window.dispatchEvent(new Event('myagent-access-changed'));
++  }
++
++  async function pauseAll() {
++    if (busy) return;
++    setBusy('pause');
++    setError('');
++    setNotice('');
++    const answer = await accessCall((bridge) => bridge.pauseAll());
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The pause could not be saved.');
++      return;
++    }
++    applyAnswer(answer);
++    setNotice('Everything is paused until you unlock.');
++    window.dispatchEvent(new Event('myagent-access-changed'));
++  }
++
++  async function unlock() {
++    if (busy) return;
++    setBusy('unlock');
++    setError('');
++    setNotice('');
++    const answer = await accessCall((bridge) => bridge.unlock());
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The unlock could not be saved.');
++      return;
++    }
++    applyAnswer(answer);
++    setNotice('Access is unlocked.');
++    window.dispatchEvent(new Event('myagent-access-changed'));
++  }
++
++  function changeDays(next: number) {
++    const value = clampDays(next);
++    if (value === state.keepAccessDays) {
++      setDaysText(String(value));
++      return;
++    }
++    void savePatch('days', { keepAccessDays: value }, 'The keep-access window is saved.');
++  }
++
++  function commitDaysText() {
++    const parsed = Number.parseInt(daysText, 10);
++    if (!Number.isFinite(parsed)) {
++      setDaysText(String(state.keepAccessDays));
++      return;
++    }
++    changeDays(parsed);
++  }
++
++  const locked = status?.locked === true || state.pausedEverything;
++
++  return (
++    <section className="ats-settings" aria-label="Access & safety">
++      <p className="ats-intro">
++        My Agent keeps your access open for the days you choose. If you do not open My Agent in
++        that window, connected apps, saved logins and background work pause until you unlock.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && <Notice kind="success">{notice}</Notice>}
++
++      <section className="ats-section ats-pause" aria-labelledby="ats-pause-heading">
++        <h3 id="ats-pause-heading">Pause everything</h3>
++        <p className="ats-pause-copy">
++          Pauses connected apps, saved logins and background work until you unlock.
++        </p>
++        <div className="ats-pause-row">
++          <div className="ats-pause-state" role="status" aria-live="polite" dir="auto">
++            <strong>{status ? status.headline : 'Access is active'}</strong>
++            {status && <span>{status.detail}</span>}
++          </div>
++          {locked ? (
++            <Button
++              type="button"
++              variant="outline"
++              disabled={busy !== null || !loaded}
++              onClick={() => void unlock()}
++            >
++              Unlock
++            </Button>
++          ) : (
++            <Button
++              type="button"
++              variant="destructive"
++              disabled={busy !== null || !loaded}
++              onClick={() => void pauseAll()}
++            >
++              Pause everything
++            </Button>
++          )}
++        </div>
++      </section>
++
++      <section className="ats-section" aria-labelledby="ats-window-heading">
++        <h3 id="ats-window-heading">Keep access for</h3>
++        <SettingRow
++          label="Keep access for"
++          description={`Choose ${MIN_DAYS} to ${MAX_DAYS} days without opening My Agent.`}
++        >
++          <div className="ats-stepper">
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              aria-label="Decrease keep-access days"
++              disabled={busy !== null || !loaded || state.keepAccessDays <= MIN_DAYS}
++              onClick={() => changeDays(state.keepAccessDays - 1)}
++            >
++              −
++            </Button>
++            <Input
++              className="ats-number"
++              type="number"
++              min={MIN_DAYS}
++              max={MAX_DAYS}
++              step={1}
++              inputMode="numeric"
++              aria-label="Keep access for days"
++              dir="auto"
++              disabled={busy !== null || !loaded}
++              value={daysText}
++              onChange={(event) => setDaysText(event.target.value.replace(/[^\d]/g, ''))}
++              onBlur={commitDaysText}
++              onKeyDown={(event) => {
++                if (event.key === 'Enter') {
++                  event.preventDefault();
++                  commitDaysText();
++                }
++              }}
++            />
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              aria-label="Increase keep-access days"
++              disabled={busy !== null || !loaded || state.keepAccessDays >= MAX_DAYS}
++              onClick={() => changeDays(state.keepAccessDays + 1)}
++            >
++              +
++            </Button>
++            <span className="ats-unit">days</span>
++          </div>
++        </SettingRow>
++
++        <SettingRow
++          label="Pause automatically if I do not open My Agent"
++          description="When the keep-access window ends, everything pauses until you unlock."
++        >
++          <Switch
++            aria-label="Pause automatically if I do not open My Agent"
++            checked={state.autoPauseEnabled}
++            disabled={busy !== null || !loaded}
++            onCheckedChange={(autoPauseEnabled) =>
++              void savePatch(
++                'auto',
++                { autoPauseEnabled },
++                autoPauseEnabled
++                  ? 'Automatic pause after inactivity is on.'
++                  : 'Automatic pause after inactivity is off.',
++              )
++            }
++          />
++        </SettingRow>
++
++        <dl className="ats-readout" aria-live="polite">
++          <div className="ats-readout-row">
++            <dt>Last activity</dt>
++            <dd dir="auto">{formatWhen(state.lastOwnerActivityAt)}</dd>
++          </div>
++          <div className="ats-readout-row">
++            <dt>Next auto-pause</dt>
++            <dd dir="auto">
++              {state.autoPauseEnabled
++                ? status?.expiresAt
++                  ? formatWhen(status.expiresAt)
++                  : 'Not scheduled'
++                : 'Automatic pause is off'}
++            </dd>
++          </div>
++          <div className="ats-readout-row">
++            <dt>Access</dt>
++            <dd dir="auto">
++              {status?.locked
++                ? status.headline
++                : status?.remainingDays !== undefined
++                  ? `${status.remainingDays} ${status.remainingDays === 1 ? 'day' : 'days'} left`
++                  : 'Active'}
++            </dd>
++          </div>
++        </dl>
++      </section>
++    </section>
++  );
++}
++
++export default AccessTimerSettings;
+diff --git a/src/web/components/account-menu.tsx b/src/web/components/account-menu.tsx
+index 18c6e41..0295930 100644
+--- a/src/web/components/account-menu.tsx
++++ b/src/web/components/account-menu.tsx
+@@ -12,6 +12,7 @@ export type AccountTab =
+   | 'Backup & restore'
+   | 'Quick bar'
+   | 'Calm & quiet'
++  | 'Access & safety'
+   | 'Usage'
+   | 'Vault'
+   | 'Phones';
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+index ebddad4..c89aa6c 100644
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -24,6 +24,7 @@ import { ModelSettings } from './models';
+ import { BackupSettings } from '../pages/backup';
+ import { QuickBarSettings } from '../pages/quick-bar';
+ import { CalmSettings } from './calm-settings';
++import { AccessTimerSettings } from './access-timer-settings';
+ import { VoiceSettings } from './voice-settings';
+ import { Memory, type MemoryNavigationState } from '../pages/memory';
+ import { GeneralPreferences, QuietHours } from './settings-preferences';
+@@ -481,6 +482,16 @@ export function AccountSettings({
+                   </h2>
+                   <CalmSettings />
+                 </section>
++                <section
++                  className="settings-category settings-page"
++                  aria-labelledby={`${id}-access`}
++                  hidden={section !== 'access'}
++                >
++                  <h2 id={`${id}-access`} tabIndex={-1}>
++                    Access &amp; safety
++                  </h2>
++                  <AccessTimerSettings />
++                </section>
+                 <section
+                   className="settings-category settings-privacy"
+                   aria-labelledby={`${id}-privacy`}
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index e420951..278a938 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -10,6 +10,7 @@ const subtitles: Record<string, string> = {
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
+   '/settings/quick-bar': 'Open the Quick bar over any app with a shortcut.',
+   '/settings/calm': 'Topic controls, quiet hours and a calm daily maximum.',
++  '/settings/access': 'Keep access for 1 to 30 days and pause everything.',
+ };
+ 
+ export const pagesWithOwnHeader = new Set(['/library', '/apps', '/channels', '/phones']);
+diff --git a/src/web/components/settings-nav.tsx b/src/web/components/settings-nav.tsx
+index 4a9000e..a595dc7 100644
+--- a/src/web/components/settings-nav.tsx
++++ b/src/web/components/settings-nav.tsx
+@@ -36,6 +36,7 @@ const sectionIcons = {
+   backup: FileArchive,
+   'quick-bar': Workflow,
+   calm: Bell,
++  access: ShieldCheck,
+   usage: Gauge,
+   vault: Vault,
+ };
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index ec9b0cf..a867a91 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -155,6 +155,13 @@ export type MyAgentDesktopBridge = {
+     removeNeverShare(id: string): Promise<MyAgentPeopleAnswer>;
+     checkMessage(payload: { recipient: string; text: string }): Promise<MyAgentPeopleCheckAnswer>;
+   };
++  access?: {
++    get(): Promise<MyAgentAccessAnswer>;
++    update(patch: Record<string, unknown>): Promise<MyAgentAccessAnswer>;
++    pauseAll(): Promise<MyAgentAccessAnswer>;
++    unlock(): Promise<MyAgentAccessAnswer>;
++    touch(): Promise<MyAgentAccessAnswer>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -455,6 +462,32 @@ export type MyAgentPeopleCheckAnswer = {
+   message?: string;
+ };
+ 
++export type MyAgentAccessState = {
++  keepAccessDays: number;
++  autoPauseEnabled: boolean;
++  pausedEverything: boolean;
++  pausedReason: 'none' | 'manual' | 'inactivity_timeout';
++  lastOwnerActivityAt: string;
++  pausedAt: string | null;
++};
++
++export type MyAgentAccessStatus = {
++  locked: boolean;
++  shouldAutoPause: boolean;
++  reason: 'none' | 'manual' | 'inactivity_timeout';
++  remainingDays: number;
++  expiresAt?: string;
++  headline: string;
++  detail: string;
++};
++
++export type MyAgentAccessAnswer = {
++  ok: boolean;
++  state?: MyAgentAccessState;
++  status?: MyAgentAccessStatus;
++  message?: string;
++};
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index a7ba128..e225a4e 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -16,6 +16,7 @@ const sidebarKeys: Record<string, string> = {
+   '/settings/backup': '0',
+   '/settings/quick-bar': '0',
+   '/settings/calm': '0',
++  '/settings/access': '0',
+ };
+ 
+ export const sidebarItems = (sidebarRoutes.sidebar as string[]).map((path) => {
+diff --git a/src/web/lib/settings-sections.ts b/src/web/lib/settings-sections.ts
+index bb105a0..84cbe43 100644
+--- a/src/web/lib/settings-sections.ts
++++ b/src/web/lib/settings-sections.ts
+@@ -15,6 +15,7 @@ const sectionIds: Record<string, string> = {
+   '/settings/backup': 'backup',
+   '/settings/quick-bar': 'quick-bar',
+   '/settings/calm': 'calm',
++  '/settings/access': 'access',
+   '/usage': 'usage',
+   '/vault': 'vault',
+ };
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 27b78b7..3fb9925 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -60,6 +60,14 @@ const QuickBarSettings = lazy(() =>
+ const CalmSettings = lazy(() =>
+   import('./components/calm-settings').then((m) => ({ default: m.CalmSettings })),
+ );
++const AccessTimerSettings = lazy(() =>
++  import('./components/access-timer-settings').then((m) => ({
++    default: m.AccessTimerSettings,
++  })),
++);
++const AccessPausedBanner = lazy(() =>
++  import('./components/access-paused-banner').then((m) => ({ default: m.AccessPausedBanner })),
++);
+ const PreparedWork = lazy(() =>
+   import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+ );
+@@ -442,6 +450,7 @@ export default function WorkspaceView({
+                   {path === '/settings/backup' && <BackupSettings />}
+                   {path === '/settings/quick-bar' && <QuickBarSettings />}
+                   {path === '/settings/calm' && <CalmSettings />}
++                  {path === '/settings/access' && <AccessTimerSettings />}
+                   {['/library', '/artifacts', '/my-apps'].includes(path) && (
+                     <Library key={path} path={path} bots={bots} onAttach={attachInChat} />
+                   )}
+@@ -491,6 +500,9 @@ export default function WorkspaceView({
+           />
+         </Suspense>
+       )}
++      <Suspense fallback={null}>
++        <AccessPausedBanner />
++      </Suspense>
+       <Toasts />
+     </div>
+   );
