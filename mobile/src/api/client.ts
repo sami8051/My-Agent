@@ -87,6 +87,18 @@ import type {
   ChannelSettings,
   PaymentRequest,
   PaymentRequestStatus,
+  VaultActivity,
+  VaultCardInput,
+  VaultCardNumber,
+  VaultCardUpdate,
+  VaultEntry,
+  VaultEntryDetails,
+  VaultEntryPassword,
+  VaultImportItem,
+  VaultImportResult,
+  VaultListEntry,
+  VaultLoginInput,
+  VaultLoginUpdate,
 } from './types';
 import { serverUrlFor } from '../lib/address.ts';
 import type { BrowserHandoffInput } from '../lib/browser.ts';
@@ -2328,6 +2340,107 @@ export class ApiClient {
       { method: 'POST', body: { code }, signal },
     );
   }
+
+  // --- Passwords & cards vault (TASK-18-VAULT) ---
+
+  /** GET /api/vault: saved logins and cards, newest first. */
+  getVault(signal?: AbortSignal): Promise<VaultListEntry[]> {
+    return this.request<VaultListEntry[]>('/api/vault', { signal });
+  }
+
+  /** POST /api/vault: saves a new login or card on the PC. */
+  createVaultEntry(
+    body: VaultLoginInput | VaultCardInput,
+    signal?: AbortSignal,
+  ): Promise<VaultEntry> {
+    return this.request<VaultEntry>('/api/vault', { method: 'POST', body, signal });
+  }
+
+  /** PATCH /api/vault/:id: changes a saved login or card. */
+  updateVaultEntry(
+    id: string,
+    body: VaultLoginUpdate | VaultCardUpdate,
+    signal?: AbortSignal,
+  ): Promise<VaultEntry> {
+    return this.request<VaultEntry>(`/api/vault/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body,
+      signal,
+    });
+  }
+
+  /** DELETE /api/vault/:id: removes a saved login or card. */
+  deleteVaultEntry(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/vault/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      signal,
+    });
+  }
+
+  /** POST /api/vault/:id/details: login or card metadata while unlocked. Strict empty object. */
+  getVaultEntryDetails(id: string, signal?: AbortSignal): Promise<VaultEntryDetails> {
+    return this.request<VaultEntryDetails>(`/api/vault/${encodeURIComponent(id)}/details`, {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** POST /api/vault/:id/password: the saved login password. Strict empty object. */
+  getVaultEntryPassword(id: string, signal?: AbortSignal): Promise<VaultEntryPassword> {
+    return this.request<VaultEntryPassword>(`/api/vault/${encodeURIComponent(id)}/password`, {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** POST /api/vault/:id/card-number: the saved card number. Strict empty object. */
+  getVaultCardNumber(id: string, signal?: AbortSignal): Promise<VaultCardNumber> {
+    return this.request<VaultCardNumber>(`/api/vault/${encodeURIComponent(id)}/card-number`, {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  }
+
+  /** GET /api/vault/:id/icon: site icon of a saved login, with header auth only. */
+  getVaultEntryIcon(id: string, signal?: AbortSignal): Promise<AppIconAnswer> {
+    return this.appIcon(vaultEntryIconUrl(id), signal);
+  }
+
+  /** GET /api/vault/activity: who used which login or card and when, newest first. */
+  getVaultActivity(
+    params: { at?: string; id?: string; origin?: string; item?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<VaultActivity> {
+    const query = new URLSearchParams();
+    if (params.at) query.set('at', params.at);
+    if (params.id) query.set('id', params.id);
+    if (params.origin) query.set('origin', params.origin);
+    if (params.item) query.set('item', params.item);
+    const suffix = query.toString();
+    return this.request<VaultActivity>(`/api/vault/activity${suffix ? `?${suffix}` : ''}`, {
+      signal,
+    });
+  }
+
+  /** POST /api/vault/import: imports CSV or JSON logins that were exported elsewhere. */
+  importVaultLogins(
+    logins: VaultImportItem[],
+    signal?: AbortSignal,
+  ): Promise<VaultImportResult> {
+    return this.request<VaultImportResult>('/api/vault/import', {
+      method: 'POST',
+      body: { logins },
+      signal,
+    });
+  }
+}
+
+/** Path of one saved login's site icon on the PC. */
+export function vaultEntryIconUrl(id: string): string {
+  return `/api/vault/${encodeURIComponent(id)}/icon`;
 }
 
 /** Builds a client bound to an explicit address and token (used by the Connect screen). */

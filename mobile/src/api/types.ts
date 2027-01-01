@@ -1515,3 +1515,120 @@ export interface PaymentRequest {
   card: string;
   destinations: string[];
 }
+
+// --- Passwords & cards vault (TASK-18-VAULT) ---
+
+export interface VaultLoginEntry {
+  kind: 'login';
+  id: string;
+  label: string;
+  origin: string;
+  usernameHint: string;
+  username?: string;
+  identifierLabel?: 'Email' | 'Username';
+  unreadable?: boolean;
+  updatedAt: string;
+}
+
+export interface VaultCardEntry {
+  kind: 'card';
+  id: string;
+  label: string;
+  brand: string;
+  last4: string;
+  expiryMonth: number;
+  expiryYear: number;
+  updatedAt: string;
+}
+
+export type VaultListEntry = VaultLoginEntry | VaultCardEntry;
+export type VaultEntry = VaultListEntry;
+
+export interface VaultLoginDetails extends VaultLoginEntry {
+  username: string;
+  hasPassword: boolean;
+  hasAuthenticator: boolean;
+}
+
+export interface VaultCardDetails extends VaultCardEntry {
+  cardholder: string;
+}
+
+export type VaultEntryDetails = VaultLoginDetails | VaultCardDetails;
+
+export interface VaultEntryPassword {
+  password: string;
+}
+
+export interface VaultCardNumber {
+  cardNumber: string;
+}
+
+export interface VaultImportResult {
+  imported: number;
+  existing: number;
+  skipped: number;
+  authenticatorKeys: number;
+}
+
+export interface VaultLoginInput {
+  kind?: 'login';
+  label: string;
+  origin: string;
+  username: string;
+  password: string;
+  authenticatorKey?: string;
+}
+
+export interface VaultLoginUpdate {
+  kind?: 'login';
+  label: string;
+  username: string;
+  password?: string;
+  authenticatorKey?: string;
+}
+
+export interface VaultCardInput {
+  kind: 'card';
+  label: string;
+  cardholder: string;
+  expiryMonth: number;
+  expiryYear: number;
+  cardNumber: string;
+}
+
+export interface VaultCardUpdate {
+  kind: 'card';
+  label: string;
+  cardholder: string;
+  expiryMonth: number;
+  expiryYear: number;
+  cardNumber?: string;
+}
+
+export interface VaultImportItem {
+  label: string;
+  origin: string;
+  username: string;
+  password: string;
+  authenticatorKey?: string;
+}
+
+export interface VaultActivityEntry {
+  id: string;
+  at: string;
+  action: string;
+  origin: string;
+  itemId?: string;
+  itemKind?: 'login' | 'card';
+  amount?: { minor: number; currency: string };
+  task: string;
+  reason: string;
+  because?: TrustBecause;
+}
+
+export interface VaultActivity {
+  week: { signIns: number; payments: number; held: number };
+  entries: VaultActivityEntry[];
+  next?: { at: string; id: string };
+}

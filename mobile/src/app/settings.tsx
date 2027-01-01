@@ -789,6 +789,23 @@ function SettingsContent() {
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Passwords & cards</Heading>
+          <Secondary>
+            Saved logins and cards on your PC. Opens with fingerprint or screen lock, and nothing
+            is kept on this phone.
+          </Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Passwords & cards"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/vault')}
+              accessibilityHint="Opens saved logins and cards, locked until you confirm it is you"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>Your PC</Heading>
           <View style={{ gap: 2 }}>
             <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>Server address</Text>

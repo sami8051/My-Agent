@@ -8112,6 +8112,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, state.usage);
     }
 
+    // Passwords & cards vault (TASK-18-VAULT).
+    if (await handleVault(req, res, method, path, requestUrl)) return;
+
     // Channels and payment requests (TASK-18-CHANNELS).
     if (await handleChannelsAndPayments(req, res, method, path, requestUrl)) return;
 
@@ -8766,6 +8769,847 @@ function mockChannelStrictBody(body, allowed) {
     !Array.isArray(body) &&
     Object.keys(body).every((key) => allowed.includes(key))
   );
+}
+
+// ---------------------------------------------------------------------------
+// Passwords & cards vault (TASK-18-VAULT)
+// ---------------------------------------------------------------------------
+
+const VAULT_LOGIN_ID_ONE = '7b8f1c2e-4a6d-4c8e-9f10-1a2b3c4d5e6f';
+const VAULT_LOGIN_ID_TWO = '8c9e2d3f-5b7e-4d9f-a021-2b3c4d5e6f70';
+const VAULT_CARD_ID_ONE = '9d0f3e4a-6c8f-4eaf-b132-3c4d5e6f7081';
+let vaultStore = null;
+
+function vaultData() {
+  if (vaultStore) return vaultStore;
+  const logins = [
+    {
+      id: VAULT_LOGIN_ID_ONE,
+      label: 'Example account',
+      origin: 'https://example.com',
+      usernameHint: 'al…',
+      username: 'alex@example.com',
+      password: 'correct-horse-battery-staple',
+      authenticator: 'JBSWY3DPEHPK3PXP',
+      updatedAt: nowIso(-3600_000),
+    },
+    {
+      id: VAULT_LOGIN_ID_TWO,
+      label: 'GitHub',
+      origin: 'https://github.com',
+      usernameHint: 'al…',
+      username: 'alexdev',
+      password: 'gh-secret-9381',
+      authenticator: undefined,
+      updatedAt: nowIso(-7200_000),
+    },
+  ];
+  const cards = [
+    {
+      id: VAULT_CARD_ID_ONE,
+      label: 'Everyday card',
+      brand: 'Visa',
+      last4: '4242',
+      cardholder: 'Alex Morgan',
+      cardNumber: '4242424242424242',
+      expiryMonth: 8,
+      expiryYear: 2029,
+      updatedAt: nowIso(-5400_000),
+    },
+  ];
+  const activity = [
+    {
+      id: randomUUID(),
+      at: nowIso(-1800_000),
+      action: 'reveal',
+      origin: 'https://example.com',
+      itemId: VAULT_LOGIN_ID_ONE,
+      itemKind: 'login',
+      amountMinor: null,
+      currency: null,
+      task: '',
+      reason: 'owner',
+      basis: null,
+    },
+    {
+      id: randomUUID(),
+      at: nowIso(-2400_000),
+      action: 'sign_in',
+      origin: 'https://github.com',
+      itemId: VAULT_LOGIN_ID_TWO,
+      itemKind: 'login',
+      amountMinor: null,
+      currency: null,
+      task: 'Check the nightly build',
+      reason: 'allowed',
+      basis: { kind: 'approved' },
+    },
+    {
+      id: randomUUID(),
+      at: nowIso(-3000_000),
+      action: 'card',
+      origin: 'https://shop.example.com',
+      itemId: VAULT_CARD_ID_ONE,
+      itemKind: 'card',
+      amountMinor: 2599,
+      currency: 'USD',
+      task: 'Buy coffee beans',
+      reason: 'schedule',
+      basis: null,
+    },
+    {
+      id: randomUUID(),
+      at: nowIso(-3300_000),
+      action: 'held',
+      origin: 'https://shop.example.com',
+      itemId: null,
+      itemKind: null,
+      amountMinor: 12900,
+      currency: 'USD',
+      task: 'Order a monitor',
+      reason: 'asked',
+      basis: null,
+    },
+  ];
+  // Enough older rows for the Activity tab to show Load more.
+  for (let index = 0; index < 52; index += 1) {
+    activity.push({
+      id: randomUUID(),
+      at: nowIso(-(4000_000 + index * 600_000)),
+      action: index % 2 ? 'sign_in' : 'session',
+      origin: index % 2 ? 'https://example.com' : 'https://github.com',
+      itemId: index % 2 ? VAULT_LOGIN_ID_ONE : VAULT_LOGIN_ID_TWO,
+      itemKind: 'login',
+      amountMinor: null,
+      currency: null,
+      task: `Routine ${index + 1}`,
+      reason: 'allowed',
+      basis: null,
+    });
+  }
+  vaultStore = { logins, cards, activity };
+  return vaultStore;
+}
+
+function mockVaultLoopback(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost');
+}
+
+function mockVaultOrigin(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) {
+    return { ok: false, message: 'The website address is not valid. Enter a URL such as https://example.com.' };
+  }
+  let url;
+  try {
+    url = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+  } catch {
+    return { ok: false, message: 'The website address is not valid. Enter a URL such as https://example.com.' };
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && mockVaultLoopback(url.hostname))) {
+    return {
+      ok: false,
+      message:
+        'This website address needs HTTPS. Use an address that starts with https://, such as https://example.com.',
+    };
+  }
+  if (url.username || url.password) {
+    return {
+      ok: false,
+      message: 'Remove the username and password from the website address. Enter them in the login fields.',
+    };
+  }
+  if (!mockVaultLoopback(url.hostname) && !/[^.]\.[^.]/.test(url.hostname)) {
+    return {
+      ok: false,
+      message: 'The website domain is incomplete. Enter the full domain, such as example.com.',
+    };
+  }
+  return { ok: true, origin: url.origin };
+}
+
+function mockVaultStrictOrigin(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    return { ok: false, message: 'The website address is not valid. Enter a URL such as https://example.com.' };
+  }
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return { ok: false, message: 'The website address is not valid. Enter a URL such as https://example.com.' };
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && mockVaultLoopback(url.hostname))) {
+    return {
+      ok: false,
+      message:
+        'This website address needs HTTPS. Use an address that starts with https://, such as https://example.com.',
+    };
+  }
+  if (url.username || url.password) {
+    return {
+      ok: false,
+      message: 'Remove the username and password from the website address. Enter them in the login fields.',
+    };
+  }
+  if (url.pathname !== '/' || url.search || url.hash) {
+    return {
+      ok: false,
+      message: 'Use only the website origin, such as https://example.com. Remove the path, query, and fragment.',
+    };
+  }
+  return { ok: true, origin: url.origin };
+}
+
+function mockVaultAuthenticator(value) {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== 'string') {
+    return {
+      ok: false,
+      message: 'The authenticator key is not valid. Paste the setup key or otpauth:// link from the website.',
+    };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  if (/^otpauth:\/\//i.test(trimmed)) {
+    if (!/[?&]secret=[A-Za-z2-7]+=*/i.test(trimmed)) {
+      return {
+        ok: false,
+        message: 'The authenticator key is not valid. Paste the setup key or otpauth:// link from the website.',
+      };
+    }
+    return { ok: true, value: trimmed };
+  }
+  const compact = trimmed.replace(/[\s-]+/g, '').toUpperCase();
+  if (!/^[A-Z2-7]{16,}$/.test(compact)) {
+    return {
+      ok: false,
+      message: 'The authenticator key is not valid. Paste the setup key or otpauth:// link from the website.',
+    };
+  }
+  return { ok: true, value: compact };
+}
+
+function mockVaultCardNumber(value) {
+  if (typeof value !== 'string' || !/^[0-9 -]+$/.test(value)) {
+    return { ok: false, message: 'The card number is not valid. Check that all digits match your card.' };
+  }
+  const number = value.replace(/[ -]/g, '');
+  if (!/^\d{12,19}$/.test(number) || /^(\d)\1+$/.test(number)) {
+    return { ok: false, message: 'The card number is not valid. Check that all digits match your card.' };
+  }
+  let sum = 0;
+  let double = false;
+  for (let index = number.length - 1; index >= 0; index -= 1) {
+    let digit = Number(number[index]);
+    if (double) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    double = !double;
+  }
+  if (sum % 10 !== 0) {
+    return { ok: false, message: 'The card number is not valid. Check that all digits match your card.' };
+  }
+  return { ok: true, number };
+}
+
+function mockVaultCardExpiry(month, year) {
+  const now = new Date();
+  if (year > now.getUTCFullYear() + 30) {
+    return {
+      ok: false,
+      message: 'The expiry year is too far in the future. Enter the year shown on your card.',
+    };
+  }
+  if (year < now.getUTCFullYear() || (year === now.getUTCFullYear() && month < now.getUTCMonth() + 1)) {
+    return { ok: false, message: 'This card has expired. Use a card that has not expired.' };
+  }
+  return { ok: true };
+}
+
+function mockVaultCardBrand(number) {
+  if (number.startsWith('4')) return 'Visa';
+  if (/^3[47]/.test(number)) return 'American Express';
+  const prefix = Number(number.slice(0, 4));
+  if (/^5[1-5]/.test(number) || (prefix >= 2221 && prefix <= 2720)) return 'Mastercard';
+  if (/^(6011|65|64[4-9])/.test(number)) return 'Discover';
+  return 'Card';
+}
+
+function vaultLoginMetadata(login) {
+  const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(login.username);
+  return {
+    kind: 'login',
+    id: login.id,
+    label: login.label,
+    origin: login.origin,
+    usernameHint: login.usernameHint,
+    identifierLabel: email ? 'Email' : 'Username',
+    updatedAt: login.updatedAt,
+  };
+}
+
+function vaultCardMetadata(card) {
+  return {
+    kind: 'card',
+    id: card.id,
+    label: card.label,
+    brand: card.brand,
+    last4: card.last4,
+    expiryMonth: card.expiryMonth,
+    expiryYear: card.expiryYear,
+    updatedAt: card.updatedAt,
+  };
+}
+
+function vaultActivityPresent(row) {
+  return {
+    id: row.id,
+    at: row.at,
+    action: row.action,
+    origin: row.origin,
+    ...(row.itemId ? { itemId: row.itemId } : {}),
+    ...(row.itemKind ? { itemKind: row.itemKind } : {}),
+    ...(row.amountMinor !== null && row.currency
+      ? { amount: { minor: Number(row.amountMinor), currency: row.currency } }
+      : {}),
+    task: row.task,
+    reason: row.reason,
+    ...(row.basis ? { because: row.basis } : {}),
+  };
+}
+
+async function mockVaultObject(req, res) {
+  let body;
+  try {
+    body = await readJson(req);
+  } catch {
+    sendError(res, 400, 'Check the credential fields.');
+    return null;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    sendError(res, 400, 'Check the credential fields.');
+    return null;
+  }
+  return body;
+}
+
+async function mockVaultStrictEmpty(req, res) {
+  const body = await mockVaultObject(req, res);
+  if (!body) return false;
+  if (Object.keys(body).length > 0) {
+    sendError(res, 400, 'Check the credential fields.');
+    return false;
+  }
+  return true;
+}
+
+function vaultValidKeys(body, allowed) {
+  return Object.keys(body).every((key) => allowed.has(key));
+}
+
+async function handleVault(req, res, method, path, requestUrl) {
+  const isVault = path === '/api/vault' || path.startsWith('/api/vault/');
+  if (!isVault) return false;
+  if (OLD_SERVER) {
+    sendError(res, 404, 'Not found.');
+    return true;
+  }
+  const store = vaultData();
+  const findLogin = (id) => store.logins.find((entry) => entry.id === id);
+  const findCard = (id) => store.cards.find((entry) => entry.id === id);
+  const trackReveal = (kind, origin, itemId) => {
+    store.activity.unshift({
+      id: randomUUID(),
+      at: nowIso(),
+      action: 'reveal',
+      origin,
+      itemId,
+      itemKind: kind,
+      amountMinor: null,
+      currency: null,
+      task: '',
+      reason: 'owner',
+      basis: null,
+    });
+  };
+
+  if (method === 'GET' && path === '/api/vault') {
+    const logins = store.logins.map((login) => ({ ...vaultLoginMetadata(login), username: login.username }));
+    const cards = store.cards.map(vaultCardMetadata);
+    const entries = [...logins, ...cards].sort((left, right) =>
+      String(right.updatedAt).localeCompare(String(left.updatedAt)),
+    );
+    sendJson(res, 200, entries);
+    return true;
+  }
+
+  if (method === 'GET' && path === '/api/vault/activity') {
+    for (const key of requestUrl.searchParams.keys()) {
+      if (!['at', 'id', 'origin', 'item'].includes(key)) {
+        sendError(res, 400, 'Check the request.');
+        return true;
+      }
+    }
+    const at = requestUrl.searchParams.get('at');
+    const id = requestUrl.searchParams.get('id');
+    const originRaw = requestUrl.searchParams.get('origin');
+    const itemRaw = requestUrl.searchParams.get('item');
+    if ((at === null) !== (id === null)) {
+      sendError(res, 400, 'Check the request.');
+      return true;
+    }
+    let before = null;
+    if (at !== null && id !== null) {
+      if (!Number.isFinite(Date.parse(at)) || !UUID_RE.test(id)) {
+        sendError(res, 400, 'Check the request.');
+        return true;
+      }
+      before = { at: new Date(at).toISOString(), id };
+    }
+    let origin = null;
+    if (originRaw !== null && originRaw !== '') {
+      const checked = mockVaultStrictOrigin(originRaw);
+      if (!checked.ok) {
+        sendError(res, 400, 'Check the request.');
+        return true;
+      }
+      origin = checked.origin;
+    }
+    let item = null;
+    if (itemRaw !== null && itemRaw !== '') {
+      if (!UUID_RE.test(itemRaw)) {
+        sendError(res, 400, 'Check the request.');
+        return true;
+      }
+      item = itemRaw;
+    }
+    const sorted = [...store.activity].sort((left, right) => {
+      if (left.at === right.at) return left.id < right.id ? 1 : -1;
+      return left.at < right.at ? 1 : -1;
+    });
+    const filtered = sorted.filter((row) => {
+      if (origin && row.origin !== origin) return false;
+      if (item && row.itemId !== item) return false;
+      if (before && !(row.at < before.at || (row.at === before.at && row.id < before.id))) {
+        return false;
+      }
+      return true;
+    });
+    const page = filtered.slice(0, 50);
+    const last = page[page.length - 1];
+    const week = { signIns: 0, payments: 0, held: 0 };
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const row of store.activity) {
+      if (Date.parse(row.at) < weekAgo) continue;
+      if (row.action === 'sign_in' || row.action === 'session') week.signIns += 1;
+      else if (row.action === 'card') week.payments += 1;
+      else if (row.action === 'held') week.held += 1;
+    }
+    sendJson(res, 200, {
+      week,
+      entries: page.map(vaultActivityPresent),
+      ...(filtered.length > 50 && last ? { next: { at: last.at, id: last.id } } : {}),
+    });
+    return true;
+  }
+
+  if (method === 'POST' && path === '/api/vault/import') {
+    const body = await mockVaultObject(req, res);
+    if (!body) return true;
+    if (
+      !vaultValidKeys(body, new Set(['logins'])) ||
+      !Array.isArray(body.logins) ||
+      body.logins.length < 1
+    ) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const result = { imported: 0, existing: 0, skipped: 0, authenticatorKeys: 0 };
+    const known = new Map();
+    for (const login of store.logins) {
+      known.set(JSON.stringify([login.origin, login.username]), login);
+    }
+    for (const item of body.logins) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        result.skipped += 1;
+        continue;
+      }
+      if (
+        !vaultValidKeys(item, new Set(['label', 'origin', 'username', 'password', 'authenticatorKey'])) ||
+        typeof item.label !== 'string' ||
+        typeof item.origin !== 'string' ||
+        item.origin.length > 2048 ||
+        typeof item.username !== 'string' ||
+        typeof item.password !== 'string' ||
+        item.password.length < 1 ||
+        (item.authenticatorKey !== undefined &&
+          (typeof item.authenticatorKey !== 'string' || item.authenticatorKey.length > 2048))
+      ) {
+        result.skipped += 1;
+        continue;
+      }
+      const origin = mockVaultStrictOrigin(item.origin);
+      const authenticator = mockVaultAuthenticator(item.authenticatorKey);
+      if (!origin.ok || !authenticator.ok) {
+        result.skipped += 1;
+        continue;
+      }
+      const account = JSON.stringify([origin.origin, item.username]);
+      const existing = known.get(account);
+      if (existing) {
+        result.existing += 1;
+        if (authenticator.value && !existing.authenticator) {
+          existing.authenticator = authenticator.value;
+          existing.updatedAt = nowIso();
+          result.authenticatorKeys += 1;
+        }
+        continue;
+      }
+      const created = {
+        id: randomUUID(),
+        label: (item.label.trim() || new URL(origin.origin).hostname.replace(/^www\./, '')).slice(0, 100),
+        origin: origin.origin,
+        usernameHint: item.username ? `${item.username.slice(0, 2)}…` : '',
+        username: item.username,
+        password: item.password,
+        authenticator: authenticator.value,
+        updatedAt: nowIso(),
+      };
+      store.logins.push(created);
+      known.set(account, created);
+      result.imported += 1;
+      if (authenticator.value) result.authenticatorKeys += 1;
+    }
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (method === 'POST' && path === '/api/vault') {
+    const body = await mockVaultObject(req, res);
+    if (!body) return true;
+    if (body.kind !== undefined && body.kind !== 'login' && body.kind !== 'card') {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    if (body.kind === 'card') {
+      if (
+        !vaultValidKeys(body, new Set(['kind', 'label', 'cardholder', 'expiryMonth', 'expiryYear', 'cardNumber'])) ||
+        typeof body.label !== 'string' ||
+        !body.label.trim() ||
+        body.label.trim().length > 100 ||
+        typeof body.cardholder !== 'string' ||
+        !body.cardholder.trim() ||
+        body.cardholder.trim().length > 200 ||
+        !Number.isInteger(body.expiryMonth) ||
+        body.expiryMonth < 1 ||
+        body.expiryMonth > 12 ||
+        !Number.isInteger(body.expiryYear) ||
+        body.expiryYear < 2000 ||
+        body.expiryYear > 9999 ||
+        typeof body.cardNumber !== 'string' ||
+        body.cardNumber.length > 40
+      ) {
+        sendError(res, 400, 'Check the credential fields.');
+        return true;
+      }
+      const expiry = mockVaultCardExpiry(body.expiryMonth, body.expiryYear);
+      if (!expiry.ok) {
+        sendError(res, 400, expiry.message);
+        return true;
+      }
+      const checked = mockVaultCardNumber(body.cardNumber);
+      if (!checked.ok) {
+        sendError(res, 400, checked.message);
+        return true;
+      }
+      const card = {
+        id: randomUUID(),
+        label: body.label.trim(),
+        cardholder: body.cardholder.trim(),
+        cardNumber: checked.number,
+        brand: mockVaultCardBrand(checked.number),
+        last4: checked.number.slice(-4),
+        expiryMonth: body.expiryMonth,
+        expiryYear: body.expiryYear,
+        updatedAt: nowIso(),
+      };
+      store.cards.push(card);
+      sendJson(res, 200, vaultCardMetadata(card));
+      return true;
+    }
+    if (
+      !vaultValidKeys(body, new Set(['kind', 'label', 'origin', 'username', 'password', 'authenticatorKey'])) ||
+      typeof body.label !== 'string' ||
+      !body.label.trim() ||
+      body.label.trim().length > 100 ||
+      typeof body.origin !== 'string' ||
+      body.origin.length > 2048 ||
+      (body.username !== undefined && typeof body.username !== 'string') ||
+      (body.password !== undefined && typeof body.password !== 'string') ||
+      (body.authenticatorKey !== undefined &&
+        (typeof body.authenticatorKey !== 'string' || body.authenticatorKey.length > 2048))
+    ) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const origin = mockVaultOrigin(body.origin);
+    if (!origin.ok) {
+      sendError(res, 400, origin.message);
+      return true;
+    }
+    const username = body.username ?? '';
+    const password = body.password ?? '';
+    if (!username.trim() && !password) {
+      sendError(res, 400, 'Add a username, email or password for this login.');
+      return true;
+    }
+    const authenticator = mockVaultAuthenticator(body.authenticatorKey);
+    if (!authenticator.ok) {
+      sendError(res, 400, authenticator.message);
+      return true;
+    }
+    const label = body.label.trim();
+    const existing = store.logins.find(
+      (login) => login.origin === origin.origin && login.username === username,
+    );
+    if (existing) {
+      existing.label = label;
+      existing.password = password || existing.password;
+      if (authenticator.value !== undefined) existing.authenticator = authenticator.value;
+      existing.updatedAt = nowIso();
+      sendJson(res, 200, vaultLoginMetadata(existing));
+      return true;
+    }
+    const login = {
+      id: randomUUID(),
+      label,
+      origin: origin.origin,
+      usernameHint: username ? `${username.slice(0, 2)}…` : '',
+      username,
+      password,
+      authenticator: authenticator.value,
+      updatedAt: nowIso(),
+    };
+    store.logins.push(login);
+    sendJson(res, 200, vaultLoginMetadata(login));
+    return true;
+  }
+
+  const iconMatch = /^\/api\/vault\/([^/]+)\/icon$/.exec(path);
+  if (method === 'GET' && iconMatch) {
+    const id = decodeURIComponent(iconMatch[1]);
+    const login = UUID_RE.test(id) ? findLogin(id) : null;
+    if (!login) {
+      sendError(res, 404, 'The website icon is unavailable.');
+      return true;
+    }
+    let initial = '?';
+    let color = '#566943';
+    try {
+      const host = new URL(login.origin).hostname.replace(/^www\./, '');
+      initial = (host[0] || '?').toUpperCase();
+      color = `hsl(${(host.charCodeAt(0) * 37) % 360} 35% 42%)`;
+    } catch {
+      // Keep the calm fallback tile.
+    }
+    const safe = initial.replace(/[<>&"']/g, '');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${color}"/><text x="32" y="42" font-family="Arial, sans-serif" font-size="30" font-weight="700" fill="#ffffff" text-anchor="middle">${safe}</text></svg>`;
+    res.writeHead(200, {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    });
+    res.end(svg);
+    return true;
+  }
+
+  const detailsMatch = /^\/api\/vault\/([^/]+)\/details$/.exec(path);
+  if (method === 'POST' && detailsMatch) {
+    if (!(await mockVaultStrictEmpty(req, res))) return true;
+    const id = decodeURIComponent(detailsMatch[1]);
+    if (!UUID_RE.test(id)) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const card = findCard(id);
+    if (card) {
+      sendJson(res, 200, { ...vaultCardMetadata(card), cardholder: card.cardholder });
+      return true;
+    }
+    const login = findLogin(id);
+    if (!login) {
+      sendError(res, 404, 'This saved login could not be found.');
+      return true;
+    }
+    sendJson(res, 200, {
+      ...vaultLoginMetadata(login),
+      username: login.username,
+      hasPassword: Boolean(login.password),
+      hasAuthenticator: Boolean(login.authenticator),
+    });
+    return true;
+  }
+
+  const passwordMatch = /^\/api\/vault\/([^/]+)\/password$/.exec(path);
+  if (method === 'POST' && passwordMatch) {
+    if (!(await mockVaultStrictEmpty(req, res))) return true;
+    const id = decodeURIComponent(passwordMatch[1]);
+    if (!UUID_RE.test(id)) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const login = findLogin(id);
+    if (!login) {
+      sendError(res, 404, 'This saved login could not be found.');
+      return true;
+    }
+    trackReveal('login', login.origin, login.id);
+    sendJson(res, 200, { password: login.password });
+    return true;
+  }
+
+  const cardNumberMatch = /^\/api\/vault\/([^/]+)\/card-number$/.exec(path);
+  if (method === 'POST' && cardNumberMatch) {
+    if (!(await mockVaultStrictEmpty(req, res))) return true;
+    const id = decodeURIComponent(cardNumberMatch[1]);
+    if (!UUID_RE.test(id)) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const card = findCard(id);
+    if (!card) {
+      sendError(res, 404, 'This saved card could not be found.');
+      return true;
+    }
+    trackReveal('card', 'nod:vault', card.id);
+    sendJson(res, 200, { cardNumber: card.cardNumber });
+    return true;
+  }
+
+  const idMatch = /^\/api\/vault\/([^/]+)$/.exec(path);
+  if (method === 'PATCH' && idMatch) {
+    const id = decodeURIComponent(idMatch[1]);
+    if (!UUID_RE.test(id)) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const body = await mockVaultObject(req, res);
+    if (!body) return true;
+    if (body.kind !== undefined && body.kind !== 'login' && body.kind !== 'card') {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    if (body.kind === 'card') {
+      if (
+        !vaultValidKeys(body, new Set(['kind', 'label', 'cardholder', 'expiryMonth', 'expiryYear', 'cardNumber'])) ||
+        typeof body.label !== 'string' ||
+        !body.label.trim() ||
+        body.label.trim().length > 100 ||
+        typeof body.cardholder !== 'string' ||
+        !body.cardholder.trim() ||
+        body.cardholder.trim().length > 200 ||
+        !Number.isInteger(body.expiryMonth) ||
+        body.expiryMonth < 1 ||
+        body.expiryMonth > 12 ||
+        !Number.isInteger(body.expiryYear) ||
+        body.expiryYear < 2000 ||
+        body.expiryYear > 9999 ||
+        (body.cardNumber !== undefined &&
+          (typeof body.cardNumber !== 'string' || body.cardNumber.length > 40))
+      ) {
+        sendError(res, 400, 'Check the credential fields.');
+        return true;
+      }
+      const expiry = mockVaultCardExpiry(body.expiryMonth, body.expiryYear);
+      if (!expiry.ok) {
+        sendError(res, 400, expiry.message);
+        return true;
+      }
+      let replacement;
+      if (body.cardNumber !== undefined) {
+        const checked = mockVaultCardNumber(body.cardNumber);
+        if (!checked.ok) {
+          sendError(res, 400, checked.message);
+          return true;
+        }
+        replacement = checked.number;
+      }
+      const card = findCard(id);
+      if (!card) {
+        sendError(res, 404, 'This saved card could not be found.');
+        return true;
+      }
+      const number = replacement ?? card.cardNumber;
+      card.label = body.label.trim();
+      card.cardholder = body.cardholder.trim();
+      card.cardNumber = number;
+      card.brand = mockVaultCardBrand(number);
+      card.last4 = number.slice(-4);
+      card.expiryMonth = body.expiryMonth;
+      card.expiryYear = body.expiryYear;
+      card.updatedAt = nowIso();
+      sendJson(res, 200, vaultCardMetadata(card));
+      return true;
+    }
+    if (
+      !vaultValidKeys(body, new Set(['kind', 'label', 'username', 'password', 'authenticatorKey'])) ||
+      typeof body.label !== 'string' ||
+      !body.label.trim() ||
+      body.label.trim().length > 100 ||
+      typeof body.username !== 'string' ||
+      (body.password !== undefined && typeof body.password !== 'string') ||
+      (body.authenticatorKey !== undefined &&
+        (typeof body.authenticatorKey !== 'string' || body.authenticatorKey.length > 2048))
+    ) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    const login = findLogin(id);
+    if (!login) {
+      sendError(res, 404, 'This saved login could not be found.');
+      return true;
+    }
+    const authenticator = mockVaultAuthenticator(body.authenticatorKey);
+    if (!authenticator.ok) {
+      sendError(res, 400, authenticator.message);
+      return true;
+    }
+    const nextPassword = body.password ? body.password : login.password;
+    if (!body.username.trim() && !nextPassword) {
+      sendError(res, 400, 'Add a username, email or password for this login.');
+      return true;
+    }
+    login.label = body.label.trim();
+    login.username = body.username;
+    login.usernameHint = body.username ? `${body.username.slice(0, 2)}…` : '';
+    login.password = nextPassword;
+    if (body.authenticatorKey !== undefined) {
+      login.authenticator = authenticator.value;
+    }
+    login.updatedAt = nowIso();
+    sendJson(res, 200, vaultLoginMetadata(login));
+    return true;
+  }
+
+  if (method === 'DELETE' && idMatch) {
+    const id = decodeURIComponent(idMatch[1]);
+    if (!UUID_RE.test(id)) {
+      sendError(res, 400, 'Check the credential fields.');
+      return true;
+    }
+    store.logins = store.logins.filter((entry) => entry.id !== id);
+    store.cards = store.cards.filter((entry) => entry.id !== id);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  sendError(res, 404, 'Not found.');
+  return true;
 }
 
 async function handleChannelsAndPayments(req, res, method, path, requestUrl) {

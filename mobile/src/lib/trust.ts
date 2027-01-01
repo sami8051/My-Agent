@@ -122,7 +122,7 @@ function asBool(raw: unknown): boolean {
   return raw === true;
 }
 
-function parseBecause(raw: unknown): TrustBecause | undefined {
+export function parseBecause(raw: unknown): TrustBecause | undefined {
   const record = asRecord(raw);
   if (!record) return undefined;
   const kind = record.kind;
