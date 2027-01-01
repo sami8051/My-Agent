@@ -5,11 +5,13 @@ export class AppError extends Error {
   /**
    * @param {number} status
    * @param {string} message
+   * @param {string | null} [code]
    */
-  constructor(status, message) {
+  constructor(status, message, code = null) {
     super(message);
     this.name = 'AppError';
     this.status = status;
+    this.code = code;
   }
 }
 

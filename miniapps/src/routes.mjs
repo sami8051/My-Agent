@@ -13,6 +13,7 @@ import { MAX_PICTURE_BYTES, checkPictureForUpload } from './pictures.mjs';
 import { createToolboxService } from './toolbox-service.mjs';
 import { createHandoffService } from './handoff.mjs';
 import { createObsidianService } from './obsidian.mjs';
+import { createTriggersService } from './triggers.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAITERS = 20;
@@ -259,6 +260,23 @@ async function readJson(req, allowed) {
 }
 
 /**
+ * Read a JSON object without a field list (webhook and phone event payloads).
+ * @param {import('node:http').IncomingMessage} req
+ */
+async function readJsonAny(req) {
+  const raw = await readBody(req, MAX_BODY_BYTES, 'The body must be at most 2 MB.');
+  if (raw.trim() === '') return {};
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new AppError(400, 'Body must be valid JSON.');
+  }
+  if (!isPlainObject(body)) throw new AppError(400, 'Body must be a JSON object.');
+  return body;
+}
+
+/**
  * Read a JSON body, or {} when the body is empty.
  * @param {import('node:http').IncomingMessage} req
  * @param {string[]} allowed
@@ -287,6 +305,7 @@ export function createRoutes({ store, settings, signal, media }) {
   const toolbox = createToolboxService({ store });
   const handoffs = createHandoffService({ store });
   const obsidian = createObsidianService({ store });
+  const triggers = createTriggersService(store.db);
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
@@ -537,6 +556,61 @@ export function createRoutes({ store, settings, signal, media }) {
     throw new AppError(404, 'Not found.');
   }
 
+  async function handleTriggersApi(req, res, url, parts, method) {
+    if (parts.length === 2) {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') return sendJson(res, 200, { triggers: triggers.listTriggers() });
+      const body = await readJson(req, ['kind', 'name', 'url', 'intervalMinutes', 'maxPerHour', 'hourlyBudgetUsd', 'events']);
+      const created = triggers.createTrigger(body);
+      /** @type {Record<string, unknown>} */
+      const answer = { trigger: created };
+      if (typeof created.webhookKey === 'string') answer.webhookKey = created.webhookKey;
+      return sendJson(res, 201, answer);
+    }
+    if (parts.length === 3) {
+      requireMethod(method, ['PATCH', 'DELETE']);
+      const id = parts[2];
+      if (method === 'PATCH') {
+        const body = await readJson(req, ['name', 'url', 'intervalMinutes', 'maxPerHour', 'hourlyBudgetUsd', 'enabled', 'events']);
+        return sendJson(res, 200, { trigger: triggers.updateTrigger(id, body) });
+      }
+      return sendJson(res, 200, triggers.deleteTrigger(id));
+    }
+    if (parts.length === 4 && parts[3] === 'events') {
+      requireMethod(method, ['GET']);
+      const limitText = url.searchParams.get('limit');
+      let limit = 50;
+      if (limitText !== null) {
+        if (!/^\d+$/.test(limitText)) throw new AppError(400, 'limit must be a whole number from 1 to 200.');
+        limit = Number(limitText);
+      }
+      return sendJson(res, 200, { events: triggers.listEvents(parts[2], limit) });
+    }
+    if (parts.length === 4 && parts[3] === 'phone-event') {
+      requireMethod(method, ['POST']);
+      const payload = await readJsonAny(req);
+      const event = triggers.firePhoneEvent(parts[2], payload);
+      return sendJson(res, 200, { event });
+    }
+    throw new AppError(404, 'Not found.');
+  }
+
+  async function handleWebhook(req, res, rawId) {
+    if ((req.method ?? '') !== 'POST') throw new AppError(405, 'This method is not allowed here.');
+    let id;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      throw new AppError(404, 'Trigger not found.');
+    }
+    if (!isUuid(id)) throw new AppError(404, 'Trigger not found.');
+    const header = req.headers['x-trigger-key'];
+    const providedKey = typeof header === 'string' ? header : null;
+    const payload = await readJsonAny(req);
+    const event = triggers.fireWebhook(id, providedKey, payload);
+    return sendJson(res, 200, { event });
+  }
+
   async function handleObsidianApi(req, res, parts, method) {
     if (parts.length === 3 && parts[2] === 'settings') {
       requireMethod(method, ['GET', 'PATCH']);
@@ -571,6 +645,10 @@ export function createRoutes({ store, settings, signal, media }) {
 
     if (parts.length >= 2 && parts[1] === 'obsidian') {
       return handleObsidianApi(req, res, parts, method);
+    }
+
+    if (parts.length >= 2 && parts[1] === 'triggers') {
+      return handleTriggersApi(req, res, url, parts, method);
     }
 
     if (parts.length === 2 && parts[1] === 'shared-settings') {
@@ -873,6 +951,10 @@ export function createRoutes({ store, settings, signal, media }) {
       if (req.method !== 'POST') throw new AppError(405, 'Use POST for this path.');
       return handleMcp(req, res);
     }
+    const webhookMatch = /^\/api\/webhooks\/([^/]+)$/.exec(path);
+    if (webhookMatch !== null) {
+      return handleWebhook(req, res, webhookMatch[1]);
+    }
     if (path === '/api' || path.startsWith('/api/')) {
       authenticate(req, 'phone');
       return handleApi(req, res, url, path);
@@ -890,7 +972,8 @@ export function createRoutes({ store, settings, signal, media }) {
       if (err instanceof AppError) {
         const close = err.status === 413;
         if (close) res.shouldKeepAlive = false;
-        return sendJson(res, err.status, { error: err.message }, close);
+        const body = err.code ? { error: err.message, code: err.code } : { error: err.message };
+        return sendJson(res, err.status, body, close);
       }
       sendJson(res, 500, { error: 'Something went wrong.' });
     });
