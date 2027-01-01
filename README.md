@@ -74,7 +74,7 @@ Download the latest pre-release from [GitHub Releases](https://github.com/sami80
   - Verify checksums in PowerShell: `Get-FileHash My-Agent-Setup.exe, My-Agent-Runtime-win32-x64.tar.gz` and compare with `SHA256SUMS`.
   - Run `My-Agent-Setup.exe`. **Note:** the Windows installer is currently **unsigned**, so Windows SmartScreen may show "Windows protected your PC" — choose **More info**, then **Run anyway**.
   - Start **My Agent** from the desktop. The first launch prepares its local Linux workspace and can take a few minutes.
-- **Android:** download `My-Agent-1.8.7.apk`, verify its SHA-256 against `SHA256SUMS`, copy it to your phone and install it (or run `adb install -r My-Agent-1.8.7.apk`).
+- **Android:** download `My-Agent-1.8.9.apk`, verify its SHA-256 against `SHA256SUMS`, copy it to your phone and install it (or run `adb install -r My-Agent-1.8.9.apk`).
 
 ---
 
