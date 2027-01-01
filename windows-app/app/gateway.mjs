@@ -540,9 +540,8 @@ export async function startGateway({
         sendText(res, status, text, extra);
         return;
       }
+      unauthSockets.delete(socket);
     }
-
-    unauthSockets.delete(socket);
 
     const url = parsedUrl;
     if (!url) {

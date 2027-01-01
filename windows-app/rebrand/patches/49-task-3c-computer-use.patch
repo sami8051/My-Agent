@@ -1,20 +1,21 @@
 diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
-index 5b830a0..f9ccff3 100644
+index 5b830a0..72391cf 100644
 --- a/desktop/main/main.mjs
 +++ b/desktop/main/main.mjs
-@@ -129,6 +129,11 @@ import {
+@@ -129,6 +129,12 @@ import {
    MEETING_NOTICE_TEXT,
    saveMeetingNotes,
  } from './myagent/meeting-notes.mjs';
 +import {
 +  loadComputerSwitches,
 +  normalizeComputerSwitches,
++  runPowerShellCommand,
 +  saveComputerSwitches,
 +} from './myagent/computer-use-hybrid.mjs';
  import {
    applyCalmPrefsPatch,
    loadCalmPrefs,
-@@ -2480,6 +2485,58 @@ async function cleanupMeetingAudioFilesNow() {
+@@ -2480,6 +2486,82 @@ async function cleanupMeetingAudioFilesNow() {
    );
  }
  
@@ -70,10 +71,34 @@ index 5b830a0..f9ccff3 100644
 +  };
 +}
 +
++async function runComputerCommand(command, payload = {}) {
++  if (computerCommandController) {
++    return { ok: false, reason: 'busy', message: 'A command is already running.' };
++  }
++  const switches = await loadComputerSwitches(computerSwitchesPath()).catch(() =>
++    normalizeComputerSwitches(),
++  );
++  const controller = new AbortController();
++  computerCommandController = controller;
++  try {
++    return await runPowerShellCommand(command, {
++      approved: payload?.approved === true,
++      switches,
++      timeoutMs: payload?.timeoutMs,
++      cwd: payload?.cwd,
++      signal: controller.signal,
++      paused: computerUsePaused,
++      takenOver: computerUseTakenOver,
++    });
++  } finally {
++    if (computerCommandController === controller) computerCommandController = null;
++  }
++}
++
  async function engineRequest(path, options = {}) {
    if (!engineBound) throw new Error('My Agent is not ready.');
    return fetch(`${engineOrigin}${path}`, {
-@@ -6901,6 +6958,53 @@ else {
+@@ -6901,6 +6983,66 @@ else {
            return { ok: false, message: 'The meeting note could not be deleted right now.' };
          }
        });
@@ -98,10 +123,23 @@ index 5b830a0..f9ccff3 100644
 +        }
 +        try {
 +          const switches = await saveComputerSwitches(computerSwitchesPath(), patch);
++          if (patch.commands === false) abortComputerUseCommand();
 +          return computerUseStatus(switches);
 +        } catch {
 +          return { ok: false, message: 'The computer switches could not be saved right now.' };
 +        }
++      });
++      ipcMain.handle('myagent:computer:runCommand', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (
++          !payload ||
++          typeof payload !== 'object' ||
++          Array.isArray(payload) ||
++          typeof payload.command !== 'string'
++        ) {
++          return { ok: false, reason: 'invalid_command', message: 'Type a PowerShell command first.' };
++        }
++        return runComputerCommand(payload.command, payload);
 +      });
 +      ipcMain.handle('myagent:computer:takeover', async (event, payload) => {
 +        if (!isEngine(event)) throw new Error('This action is unavailable.');
@@ -115,7 +153,7 @@ index 5b830a0..f9ccff3 100644
 +        }
 +        computerUseTakenOver = payload.takenOver;
 +        computerUsePaused = payload.takenOver;
-+        if (payload.takenOver) abortComputerUseCommand();
++        abortComputerUseCommand();
 +        return computerUseStatus();
 +      });
 +      ipcMain.handle('myagent:computer:stopAll', async (event) => {

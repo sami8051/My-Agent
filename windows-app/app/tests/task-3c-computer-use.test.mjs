@@ -305,17 +305,18 @@ test('policy requires the matching on switch and asks for approval on every muta
   assert.equal(fileWrite.requiresApproval, true);
   assert.match(fileWrite.preview, /Write file/);
 
+  // A capability that does not match the kind is refused, never used as an override.
   assert.equal(
     evaluateComputerActionPolicy(action({ capability: 'chrome', kind: 'click', target: 'Tab' }), appsOn)
       .reason,
-    'switch_off',
+    'capability_mismatch',
   );
   assert.equal(
     evaluateComputerActionPolicy(
       action({ capability: 'chrome', kind: 'click', target: 'Tab' }),
       { chrome: true },
-    ).requiresApproval,
-    true,
+    ).allowed,
+    false,
   );
 
   const install = evaluateComputerActionPolicy(
@@ -495,7 +496,7 @@ test('patch 49, IPC guards, preload/bridge helpers and This PC control center ar
   const main = read('desktop/main/main.mjs');
   assert.match(
     main,
-    /import \{\n  loadComputerSwitches,\n  normalizeComputerSwitches,\n  saveComputerSwitches,\n\} from '\.\/myagent\/computer-use-hybrid\.mjs';/,
+    /import \{\n  loadComputerSwitches,\n  normalizeComputerSwitches,\n  runPowerShellCommand,\n  saveComputerSwitches,\n\} from '\.\/myagent\/computer-use-hybrid\.mjs';/,
   );
   assert.match(
     main,

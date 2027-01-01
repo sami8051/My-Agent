@@ -9,7 +9,7 @@
 // - resolveDownloadFilename: keep the real browser download name and extension.
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const MEETING_NOTICE_TEXT =
   'Before recording, let everyone in the meeting know you are taking notes. The audio is deleted right after the notes are made.';
@@ -154,15 +154,61 @@ export function extractMeetingSummaryAndTodos(transcript, title) {
 
 /**
  * Delete the temporary meeting audio file and confirm that it is gone.
- * A missing file is already clean, so it counts as deleted.
+ * A missing file is already clean, so it counts as deleted. When baseDir is
+ * given, only a regular file strictly inside it is deleted.
  * @param {unknown} audioFilePath
- * @returns {Promise<{ deleted: boolean, message?: string }>}
+ * @param {unknown} [baseDir]
+ * @returns {Promise<{ deleted: boolean, reason?: string, message?: string }>}
  */
-export async function finalizeMeetingAudioCleanup(audioFilePath) {
+export async function finalizeMeetingAudioCleanup(audioFilePath, baseDir) {
   if (typeof audioFilePath !== 'string' || !audioFilePath.trim()) {
     return { deleted: false, message: 'Choose the temporary audio file to delete.' };
   }
   const path = audioFilePath.trim();
+  if (baseDir !== undefined) {
+    if (typeof baseDir !== 'string' || !baseDir.trim()) {
+      return {
+        deleted: false,
+        reason: 'outside_base_dir',
+        message: 'The temporary audio file is not in the meeting audio folder.',
+      };
+    }
+    const base = resolve(baseDir.trim());
+    const target = resolve(path);
+    const rel = relative(base, target);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return {
+        deleted: false,
+        reason: 'outside_base_dir',
+        message: 'The temporary audio file is not in the meeting audio folder.',
+      };
+    }
+  }
+  const info = await lstat(path).catch((error) => {
+    if (error && error.code === 'ENOENT') return null;
+    return undefined;
+  });
+  if (info === null && baseDir === undefined) {
+    try {
+      await rm(path, { force: true });
+    } catch {
+      // A file that cannot be removed is checked just below.
+    }
+    const exists = await stat(path).then(
+      () => true,
+      () => false,
+    );
+    if (exists) return { deleted: false, message: 'The temporary audio file is still there.' };
+    return { deleted: true };
+  }
+  if (info === null) return { deleted: true };
+  if (!info || info.isSymbolicLink() || !info.isFile()) {
+    return {
+      deleted: false,
+      reason: 'not_regular_file',
+      message: 'Only a regular meeting audio file can be deleted.',
+    };
+  }
   try {
     await rm(path, { force: true });
   } catch {
@@ -183,13 +229,14 @@ export async function finalizeMeetingAudioCleanup(audioFilePath) {
  */
 export async function cleanupMeetingAudioDirectory(directory) {
   if (typeof directory !== 'string' || !directory.trim()) return { deleted: 0 };
-  const names = await readdir(directory.trim()).catch(() => []);
+  const base = directory.trim();
+  const names = await readdir(base).catch(() => []);
   let deleted = 0;
   for (const name of names) {
-    const path = join(directory.trim(), name);
+    const path = join(base, name);
     const info = await lstat(path).catch(() => undefined);
     if (!info || !info.isFile() || info.isSymbolicLink()) continue;
-    const result = await finalizeMeetingAudioCleanup(path);
+    const result = await finalizeMeetingAudioCleanup(path, base);
     if (result.deleted) deleted += 1;
   }
   return { deleted };
@@ -432,6 +479,15 @@ function basenameFromUrl(value) {
   }
 }
 
+const RESERVED_DEVICE_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+function avoidReservedDeviceName(name) {
+  const dot = name.indexOf('.');
+  const stem = (dot < 0 ? name : name.slice(0, dot)).replace(/[. ]+$/, '');
+  if (RESERVED_DEVICE_PATTERN.test(stem)) return `_${name}`;
+  return name;
+}
+
 function sanitizeFilename(value) {
   let name = String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
   name = name.replace(/\\/g, '/');
@@ -442,6 +498,7 @@ function sanitizeFilename(value) {
   name = name.replace(/\s+/g, ' ').trim();
   name = name.replace(/^\.+/, '').replace(/\.+$/, '').trim();
   if (!name) return 'download';
+  name = avoidReservedDeviceName(name);
   if (Array.from(name).length > 200) {
     const characters = Array.from(name);
     const dot = name.lastIndexOf('.');
@@ -449,7 +506,7 @@ function sanitizeFilename(value) {
     const stem = characters.slice(0, 200 - Array.from(extension).length).join('').replace(/\.+$/, '');
     name = `${stem}${extension}`;
   }
-  return name || 'download';
+  return avoidReservedDeviceName(name || 'download');
 }
 
 function hasExtension(name) {
@@ -490,7 +547,7 @@ export function resolveDownloadFilename(input) {
   let name = sanitizeFilename(candidate);
   const extension = MIME_EXTENSIONS.get(mimeType);
   if (extension && !hasExtension(name)) name = `${name}${extension}`;
-  return name;
+  return avoidReservedDeviceName(name);
 }
 
 export default {

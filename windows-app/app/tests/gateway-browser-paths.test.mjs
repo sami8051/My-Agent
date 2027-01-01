@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,7 +59,7 @@ function request(port, { method = 'GET', path: urlPath = '/', headers = {}, body
   });
 }
 
-async function setup() {
+async function setup(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-browser-'));
   const phones = createPhones({ file: path.join(dir, 'phones.json'), log: () => {} });
   const engine = await startFake((req, res) => {
@@ -78,6 +79,7 @@ async function setup() {
     phones,
     log: (line) => logs.push(line),
     publicHost: () => TS_HOST,
+    ...options,
   });
   return {
     gateway,
@@ -183,6 +185,72 @@ test('near misses of the two browser paths stay 401 and reach no service', async
     assert.equal(otherApps.status, 401);
     assert.equal(ctx.apps.requests.length, 0);
   } finally {
+    await ctx.cleanup();
+  }
+});
+
+function openRawSocket(port) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1');
+    let closed = false;
+    socket.on('close', () => {
+      closed = true;
+    });
+    socket.once('connect', () => resolve({ socket, isClosed: () => closed }));
+    socket.once('error', (error) => {
+      if (!closed) reject(error);
+    });
+  });
+}
+
+function waitFor(predicate, timeoutMs = 1500) {
+  const until = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const check = () => {
+      if (predicate()) return resolve(true);
+      if (Date.now() >= until) return resolve(false);
+      setTimeout(check, 20);
+    };
+    check();
+  });
+}
+
+test('browser-path requests without a key keep counting against the unauthenticated connection cap', async () => {
+  const ctx = await setup({ maxUnauthenticatedConnections: 1, maxConnections: 4 });
+  const opened = [];
+  try {
+    const browser = await openRawSocket(ctx.port);
+    opened.push(browser.socket);
+    let responseText = '';
+    browser.socket.on('data', (chunk) => {
+      responseText += chunk.toString('utf8');
+    });
+    browser.socket.write(
+      [
+        `GET /my-apps/open/${APP_ID} HTTP/1.1`,
+        `Host: ${TS_HOST}`,
+        'Connection: keep-alive',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+    assert.ok(await waitFor(() => responseText.includes('200 OK'), 1500), 'browser path answers 200');
+    assert.equal(browser.isClosed(), false);
+
+    // With a cap of one unauthenticated socket, a second one must evict the browser socket.
+    const other = await openRawSocket(ctx.port);
+    opened.push(other.socket);
+    assert.ok(
+      await waitFor(() => browser.isClosed(), 1500),
+      'the browser-path socket still counts as unauthenticated and is evicted',
+    );
+    assert.equal(other.isClosed(), false);
+  } finally {
+    for (const socket of opened) {
+      try {
+        socket.destroy();
+      } catch {}
+    }
     await ctx.cleanup();
   }
 });

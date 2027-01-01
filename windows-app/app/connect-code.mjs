@@ -55,7 +55,10 @@ export function normalizeConnectAddress(input) {
   if (trimmed.includes('@')) return { ok: false, error: 'Remove the user name and password from the address.' };
   let candidate = trimmed;
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
-    const hostPart = candidate.split(/[/:?#]/)[0] ?? '';
+    const beforePath = candidate.split(/[/?#]/)[0] ?? '';
+    const hostPart = beforePath.startsWith('[')
+      ? beforePath.slice(0, beforePath.indexOf(']') >= 0 ? beforePath.indexOf(']') + 1 : 0)
+      : beforePath.split(':')[0] ?? '';
     candidate = `${allowsPlainHttp(hostPart) ? 'http' : 'https'}://${candidate}`;
   }
   let parsed;

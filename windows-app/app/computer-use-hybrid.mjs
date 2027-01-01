@@ -280,8 +280,22 @@ function buildPreview(action, capability, kind) {
   }
 }
 
-export function evaluateComputerActionPolicy(action, switches = DEFAULT_COMPUTER_SWITCHES) {
+export function evaluateComputerActionPolicy(
+  action,
+  switches = DEFAULT_COMPUTER_SWITCHES,
+  state = {},
+) {
   if (!isPlainObject(action)) return blocked('invalid_action', 'The computer action is not valid.');
+  const controlState = isPlainObject(state) ? state : {};
+  if (controlState.takenOver === true) {
+    return blocked(
+      'blocked_taken_over',
+      'You have control at the PC. My Agent waits until you give it back.',
+    );
+  }
+  if (controlState.paused === true) {
+    return blocked('blocked_paused', 'Computer use is paused.');
+  }
   const text = [
     action.processName,
     action.windowTitle,
@@ -308,21 +322,33 @@ export function evaluateComputerActionPolicy(action, switches = DEFAULT_COMPUTER
       return blocked('blocked_sensitive', `My Agent never controls ${rule.label}.`);
     }
   }
-  const origin = typeof action.origin === 'string' ? action.origin.trim().toLowerCase() : 'owner';
-  if (BLOCKED_ORIGINS.includes(origin)) {
+  const origin = typeof action.origin === 'string' ? action.origin.trim() : '';
+  if (origin !== 'owner') {
     return blocked(
       'blocked_origin',
-      'Work that starts by itself or comes from someone else never uses Computer Use.',
+      'Only the owner can start Computer Use. Work from another chat or another source cannot.',
     );
   }
 
   const kind = typeof action.kind === 'string' ? action.kind.trim().toLowerCase() : '';
-  const requestedCapability =
-    typeof action.capability === 'string' ? action.capability.trim() : '';
-  const capability = requestedCapability || KIND_CAPABILITY[kind] || '';
-  if (!CAPABILITIES.has(capability)) {
-    return blocked('unknown_capability', 'The computer capability is not known.');
+  const derivedCapability = KIND_CAPABILITY[kind] || '';
+  if (!derivedCapability) {
+    return blocked('invalid_kind', 'The computer action type is not known.');
   }
+  if (action.capability !== undefined && action.capability !== null) {
+    const requested =
+      typeof action.capability === 'string' ? action.capability.trim() : '';
+    if (!CAPABILITIES.has(requested)) {
+      return blocked('unknown_capability', 'The computer capability is not known.');
+    }
+    if (requested !== derivedCapability) {
+      return blocked(
+        'capability_mismatch',
+        'The computer capability does not match the action type.',
+      );
+    }
+  }
+  const capability = derivedCapability;
   const allSwitches = normalizeComputerSwitches(switches);
   if (allSwitches[capability] !== true) {
     return {
@@ -444,6 +470,19 @@ function emptyCommandResult(command, overrides = {}) {
 
 export async function runPowerShellCommand(command, options = {}) {
   const settings = isPlainObject(options) ? options : {};
+  const state = isPlainObject(settings.state) ? settings.state : {};
+  if (settings.takenOver === true || state.takenOver === true) {
+    return emptyCommandResult(command, {
+      reason: 'blocked_taken_over',
+      message: 'You have control at the PC. My Agent waits until you give it back.',
+    });
+  }
+  if (settings.paused === true || state.paused === true) {
+    return emptyCommandResult(command, {
+      reason: 'blocked_paused',
+      message: 'Computer use is paused.',
+    });
+  }
   if (settings.approved !== true) {
     return emptyCommandResult(command, {
       reason: 'not_approved',
@@ -485,6 +524,26 @@ export async function runPowerShellCommand(command, options = {}) {
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let child;
+    const terminateProcessTree = () => {
+      const pid = child?.pid;
+      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0) {
+        try {
+          const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('error', () => {
+            try {
+              child.kill();
+            } catch {}
+          });
+          return;
+        } catch {}
+      }
+      try {
+        child?.kill();
+      } catch {}
+    };
     const finish = (code) => {
       if (finished) return;
       finished = true;
@@ -526,9 +585,7 @@ export async function runPowerShellCommand(command, options = {}) {
     };
     const onAbort = () => {
       aborted = true;
-      try {
-        child?.kill();
-      } catch {}
+      terminateProcessTree();
     };
     const collect = (chunk, streamName) => {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
@@ -568,9 +625,7 @@ export async function runPowerShellCommand(command, options = {}) {
     child.on('close', (code) => finish(code));
     timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill();
-      } catch {}
+      terminateProcessTree();
     }, checked.timeoutMs);
     if (timer.unref) timer.unref();
     if (signal && typeof signal.addEventListener === 'function') {

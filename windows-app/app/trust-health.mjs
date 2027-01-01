@@ -85,6 +85,7 @@ function toFiniteNumber(value) {
 
 function safeHttpUrl(value) {
   if (typeof value !== 'string') return null;
+  if (/["'<>`]/.test(value)) return null;
   let text = value.trim();
   text = text.replace(/^[<(]+/, '').replace(/[>),.;:!?'"]+$/, '');
   if (!text || text.length > 2048) return null;
