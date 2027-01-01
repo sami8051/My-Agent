@@ -312,10 +312,12 @@ export function Composer() {
   const lastInputChatKeyRef = useRef(composerChatKey);
   const [localEmpty, setLocalEmpty] = useState(!draft);
   const [localRtl, setLocalRtl] = useState(isPersianText(draft));
+  const [inputSyncNonce, setInputSyncNonce] = useState(0);
   // The field is uncontrolled (TASK-18-POLISH 2): only a real programmatic
   // change (clear after send, fillComposer, voice insert, chat switch) reaches
-  // the native EditText. Typing echoes and stale streaming re-renders never
-  // overwrite the active IME composing span.
+  // the native EditText. On React Native Fabric, setNativeProps({ text }) is a
+  // no-op, so we use clear() for empty drafts and bump inputSyncNonce for
+  // programmatic fills without ever touching the native view while typing.
   useEffect(() => {
     const sync = shouldSyncNativeText({
       externalDraft: draft,
@@ -326,7 +328,11 @@ export function Composer() {
       prevChatKey: lastInputChatKeyRef.current,
     });
     if (sync) {
+      if (!draft) {
+        inputRef.current?.clear();
+      }
       inputRef.current?.setNativeProps({ text: draft });
+      setInputSyncNonce((n) => n + 1);
       lastSyncedDraftRef.current = draft;
       lastTypedDraftRef.current = draft;
       setLocalEmpty(!draft);
@@ -687,6 +693,12 @@ export function Composer() {
     try {
       feelHaptic('send');
       const replyTo = chat.replyToId;
+      inputRef.current?.clear();
+      lastTypedDraftRef.current = '';
+      lastSyncedDraftRef.current = '';
+      setLocalEmpty(true);
+      setLocalRtl(false);
+      setInputSyncNonce((n) => n + 1);
       setDraft('');
       setAttachments([]);
       setReplyTo(null);
@@ -1430,6 +1442,7 @@ export function Composer() {
                 </View>
               ) : null}
               <TextInput
+                key={`${composerChatKey}:${inputSyncNonce}`}
                 ref={inputRef}
                 defaultValue={draft}
                 onChangeText={(value) => {

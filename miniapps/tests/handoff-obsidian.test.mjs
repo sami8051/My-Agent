@@ -265,6 +265,51 @@ test('handoff chain: at most 5 steps in a row, no loops and no self handover', a
   }
 });
 
+test('M3: an existing chain requires continuity from the last chat', async () => {
+  const srv = await startServer();
+  try {
+    for (const [from, to] of [
+      ['cont-a', 'cont-b'], ['cont-c', 'cont-d'], ['cont-b', 'cont-d'], ['cont-a', 'cont-e'],
+    ]) {
+      await putRule(srv, from, to, 'allow');
+    }
+    const chainId = 'continuity-chain-1';
+    const first = await srv.tool('handoff_request', {
+      fromChatId: 'cont-a', toChatId: 'cont-b', summary: 'first step', chainId,
+    });
+    assert.equal(first.isError, false, first.text);
+    assert.equal(first.data.depth, 1);
+
+    // An unrelated chat cannot append to an existing chain.
+    const spliced = await srv.tool('handoff_request', {
+      fromChatId: 'cont-c', toChatId: 'cont-d', summary: 'spliced step', chainId,
+    });
+    assert.equal(spliced.isError, true);
+    assert.match(spliced.text, /chain continuity/i);
+
+    // A chat already in the chain but not the last one is also refused.
+    const fromChainStart = await srv.tool('handoff_request', {
+      fromChatId: 'cont-a', toChatId: 'cont-e', summary: 'restart from start', chainId,
+    });
+    assert.equal(fromChainStart.isError, true);
+    assert.match(fromChainStart.text, /chain continuity/i);
+
+    const traceAfterRefusal = await srv.tool('handoff_trace', { chainId });
+    assert.equal(traceAfterRefusal.isError, false, traceAfterRefusal.text);
+    assert.equal(traceAfterRefusal.data.count, 1, 'refused steps are not stored');
+
+    // The last chat can continue the chain.
+    const next = await srv.tool('handoff_request', {
+      fromChatId: 'cont-b', toChatId: 'cont-d', summary: 'second step', chainId,
+    });
+    assert.equal(next.isError, false, next.text);
+    assert.equal(next.data.depth, 2);
+    assert.equal(next.data.trace.length, 2);
+  } finally {
+    await srv.cleanup();
+  }
+});
+
 test('handoff rules and trace stay in SQLite across a restart', async () => {
   const dir = makeTemp('handoff-restart-');
   let srv = await startServer({ dir });
@@ -336,6 +381,20 @@ test('obsidian vault helpers: path confinement, hidden folders, links, read/writ
       'notes//hello.md',
       'notes/\u0000evil.md',
       'escape-link/secret.md',
+      // M5: Windows reserved device names and segments ending in a dot or space.
+      'CON.md',
+      'con.md',
+      'NUL.md',
+      'PRN.md',
+      'AUX.md',
+      'COM1.md',
+      'LPT1.md',
+      'CON.notes.md',
+      'sub/PRN.md',
+      'sub/NUL.md',
+      'notes./hello.md',
+      'notes /hello.md',
+      'folder/COM9.md',
     ];
     for (const bad of badPaths) {
       assert.throws(() => resolveVaultPath(vault, bad), undefined, `resolveVaultPath must refuse ${JSON.stringify(bad)}`);

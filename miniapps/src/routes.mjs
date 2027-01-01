@@ -608,6 +608,8 @@ export function createRoutes({ store, settings, signal, media }) {
     if (!isUuid(id)) throw new AppError(404, 'Trigger not found.');
     const header = req.headers['x-trigger-key'];
     const providedKey = typeof header === 'string' ? header : null;
+    // Check the webhook key before reading or parsing the body.
+    triggers.verifyWebhookKey(id, providedKey);
     const payload = await readJsonAny(req);
     const event = triggers.fireWebhook(id, providedKey, payload);
     return sendJson(res, 200, { event });

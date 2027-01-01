@@ -49,6 +49,13 @@ function splitNotePath(relPath) {
     if (segment === '.' || segment === '..') throw new AppError(400, 'path must stay inside the vault folder.');
     if (segment.startsWith('.')) throw new AppError(400, 'path must not use hidden files or folders.');
     if (segment.includes(':')) throw new AppError(400, 'path must not contain a colon.');
+    if (segment.endsWith('.') || segment.endsWith(' ')) {
+      throw new AppError(400, 'path parts must not end with a dot or a space.');
+    }
+    const stem = segment.split('.')[0].toUpperCase();
+    if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem)) {
+      throw new AppError(400, 'path must not use a Windows reserved device name.');
+    }
     if (segment.length > 255) throw new AppError(400, 'Each part of path must be at most 255 characters.');
   }
   if (!relPath.toLowerCase().endsWith('.md')) throw new AppError(400, 'Only .md notes can be used.');

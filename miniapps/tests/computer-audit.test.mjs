@@ -102,7 +102,7 @@ test('audit log store strips password screenshots, keeps metadata and prunes aft
   const db = new DatabaseSync(':memory:');
   try {
     const service = createComputerAuditService(db);
-    const now = Date.now();
+    const now = Date.parse('2027-01-01T00:00:00.000Z');
     const normal = service.recordAudit({
       app: 'Files',
       action: 'delete',
@@ -110,8 +110,9 @@ test('audit log store strips password screenshots, keeps metadata and prunes aft
       approvedBy: 'owner',
       hasScreenshot: true,
       screenshotId: 'shot-normal',
-      at: new Date(now - 8 * DAY_MS).toISOString(),
-    });
+      at: new Date(now + 30 * DAY_MS).toISOString(),
+    }, now - 8 * DAY_MS);
+    assert.equal(normal.at, new Date(now - 8 * DAY_MS).toISOString(), 'caller at is ignored');
     assert.equal(normal.hasScreenshot, true);
     assert.equal(normal.screenshotId, 'shot-normal');
     assert.equal(normal.isPasswordField, false);
@@ -123,8 +124,7 @@ test('audit log store strips password screenshots, keeps metadata and prunes aft
       hasScreenshot: true,
       screenshotId: 'shot-secret',
       isPasswordField: true,
-      at: new Date(now - 10 * DAY_MS).toISOString(),
-    });
+    }, now - 10 * DAY_MS);
     assert.equal(secret.isPasswordField, true);
     assert.equal(secret.hasScreenshot, false);
     assert.equal(secret.screenshotId, null);
@@ -135,7 +135,8 @@ test('audit log store strips password screenshots, keeps metadata and prunes aft
       summary: 'ENTER (secret field)',
       hasScreenshot: true,
       screenshotId: 'shot-inferred',
-    });
+      at: new Date(now - 9 * DAY_MS).toISOString(),
+    }, now - 1 * DAY_MS);
     assert.equal(inferred.isPasswordField, true);
     assert.equal(inferred.hasScreenshot, false);
     assert.equal(inferred.screenshotId, null);
@@ -145,7 +146,7 @@ test('audit log store strips password screenshots, keeps metadata and prunes aft
       action: 'open',
       hasScreenshot: true,
       screenshotId: 'shot-recent',
-    });
+    }, now);
 
     const before = service.listAudit({ limit: 10 });
     assert.equal(before.length, 4);
@@ -166,6 +167,43 @@ test('audit log store strips password screenshots, keeps metadata and prunes aft
     assert.equal(filtered.length, 2);
     assert.equal(filtered.every((one) => one.app === 'Files'), true);
     assert.equal(service.pruneExpiredScreenshots(now), 0);
+  } finally {
+    db.close();
+  }
+});
+
+test('L5: recordAudit ignores caller-supplied future and past at, ordering and pruning use server time', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const service = createComputerAuditService(db);
+    const fixedNow = Date.parse('2027-01-01T00:00:00.000Z');
+    const first = service.recordAudit({
+      app: 'Files',
+      action: 'open',
+      hasScreenshot: true,
+      screenshotId: 'shot-a',
+      at: new Date(fixedNow + 30 * DAY_MS).toISOString(),
+    }, fixedNow);
+    assert.equal(first.at, new Date(fixedNow).toISOString());
+    const second = service.recordAudit({
+      app: 'Files',
+      action: 'close',
+      hasScreenshot: true,
+      screenshotId: 'shot-b',
+      at: new Date(fixedNow - 30 * DAY_MS).toISOString(),
+    }, fixedNow + 1000);
+    assert.equal(second.at, new Date(fixedNow + 1000).toISOString());
+
+    const listed = service.listAudit({ limit: 10 });
+    assert.equal(listed[0].id, second.id, 'newest server timestamp comes first');
+    assert.equal(service.pruneExpiredScreenshots(fixedNow), 0, 'a past caller at cannot prune early');
+    assert.equal(
+      service.pruneExpiredScreenshots(fixedNow + 8 * DAY_MS),
+      2,
+      'both screenshots prune 7 days after their server timestamps'
+    );
+    assert.equal(service.listAudit({ limit: 10 }).every((entry) => entry.hasScreenshot === false), true);
+    assert.throws(() => service.recordAudit({ app: 'Files', action: 'open' }, Number.NaN), /nowMs/);
   } finally {
     db.close();
   }
@@ -205,6 +243,11 @@ test('HTTP /api/computer/* and MCP tools work end to end and survive a restart',
       },
     });
     assert.equal(oldEntry.status, 201, oldEntry.text);
+    assert.equal(oldEntry.body.entry.at === oldAt, false, 'caller-supplied at is ignored over HTTP');
+    assert.ok(
+      Math.abs(Date.now() - Date.parse(oldEntry.body.entry.at)) < 60_000,
+      'stored at uses the server clock'
+    );
     assert.equal(oldEntry.body.entry.hasScreenshot, true);
     assert.equal(oldEntry.body.entry.screenshotId, 'old-shot');
 
@@ -230,6 +273,16 @@ test('HTTP /api/computer/* and MCP tools work end to end and survive a restart',
     });
     assert.equal(badEntry.status, 400);
 
+    // Age the first row in the database so the 7-day retention prune still clears one screenshot.
+    {
+      const db = new DatabaseSync(first.srv.dataFile);
+      try {
+        db.exec('PRAGMA busy_timeout = 5000');
+        db.prepare('UPDATE computer_audit_log SET at = ? WHERE id = ?').run(oldAt, oldEntry.body.entry.id);
+      } finally {
+        db.close();
+      }
+    }
     const pruned = await first.request('/api/computer/audit/prune', { method: 'POST' });
     assert.equal(pruned.status, 200, pruned.text);
     assert.equal(pruned.body.ok, true);

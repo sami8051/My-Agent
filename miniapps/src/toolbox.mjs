@@ -231,6 +231,21 @@ const HOST_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]
 const LOCAL_SUFFIXES = ['.localhost', '.local', '.internal', '.lan', '.home.arpa'];
 
 /**
+ * True when a domain text is a shorthand/octal/hex/all-numeric IPv4 form or has a
+ * label with a leading zero. Such hosts are never allowed external domains.
+ * @param {string} text
+ */
+function isNumericLikeHost(text) {
+  const labels = text.replace(/\.+$/, '').split('.');
+  for (const label of labels) {
+    if (label.length > 1 && (/^0\d/.test(label) || /^0x[0-9a-f]+$/i.test(label))) return true;
+  }
+  if (labels.every((label) => /^(?:0x[0-9a-f]+|\d+)$/i.test(label))) return true;
+  if (labels.every((label) => /^[0-9a-f]+$/i.test(label)) && labels.some((label) => /^\d+$/.test(label))) return true;
+  return false;
+}
+
+/**
  * Validate one allowed external domain. IP addresses, loopback and local names are refused.
  * @param {unknown} value
  */
@@ -239,7 +254,7 @@ function checkAllowedDomain(value) {
   if (text === '' || text.length > 253) {
     throw new AppError(400, 'Each allowed domain must be a host name, for example api.example.com.');
   }
-  if (IPV4_RE.test(text) || text.includes(':') || text.includes('/') || text.includes('@') || /\s/.test(text)) {
+  if (isNumericLikeHost(text) || IPV4_RE.test(text) || text.includes(':') || text.includes('/') || text.includes('@') || /\s/.test(text)) {
     throw new AppError(400, `"${text.slice(0, 80)}" is not an allowed external domain: IP addresses, loopback and local names are blocked.`);
   }
   if (!HOST_RE.test(text) || text === 'localhost' || LOCAL_SUFFIXES.some((suffix) => text.endsWith(suffix))) {

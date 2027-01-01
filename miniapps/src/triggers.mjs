@@ -3,6 +3,7 @@
 // and countsAsOwnerWord false, so approvals stay just as strict as before.
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import dns from 'node:dns';
 import { AppError, isPlainObject } from './checks.mjs';
 
 export const MIN_WEBPAGE_INTERVAL_MINUTES = 15;
@@ -129,8 +130,9 @@ function isPrivateIpv6(host) {
   if (nums === null) return true;
   if (nums.every((n) => n === 0)) return true; // ::
   if (nums.slice(0, 7).every((n) => n === 0) && nums[7] === 1) return true; // ::1
-  if ((nums[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
+  if ((nums[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 (includes fd00:ec2::254)
   if ((nums[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
+  if ((nums[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   if (nums[0] === 0 && nums[1] === 0 && nums[2] === 0 && nums[3] === 0 && nums[4] === 0
     && (nums[5] === 0xffff || nums[5] === 0)) {
     const a = nums[6] >> 8;
@@ -143,9 +145,52 @@ function isPrivateIpv6(host) {
 }
 
 /**
+ * The raw host part of a URL text, without user name, password or port, in lower case.
+ * Bracketed IPv6 hosts keep their brackets.
+ * @param {string} text
+ */
+function rawUrlHost(text) {
+  const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(text);
+  if (!match) return '';
+  let authority = match[1];
+  const at = authority.lastIndexOf('@');
+  if (at !== -1) authority = authority.slice(at + 1);
+  if (authority.startsWith('[')) {
+    const end = authority.indexOf(']');
+    return (end === -1 ? authority : authority.slice(0, end + 1)).toLowerCase();
+  }
+  const colon = authority.indexOf(':');
+  if (colon !== -1) authority = authority.slice(0, colon);
+  return authority.toLowerCase();
+}
+
+/**
+ * True when a host text is an all-numeric, hex or octal IPv4 form, or has a
+ * label with a leading zero, instead of a normal domain name or a canonical
+ * four-octet decimal IPv4 address.
+ * @param {string} host
+ */
+function isNonCanonicalIpv4Host(host) {
+  const lower = host.replace(/\.+$/, '');
+  if (lower === '') return true;
+  const labels = lower.split('.');
+  for (const label of labels) {
+    if (label.length > 1 && (/^0\d/.test(label) || /^0x[0-9a-f]+$/i.test(label))) return true;
+  }
+  const canonical = labels.length === 4
+    && labels.every((label) => /^\d{1,3}$/.test(label)
+      && !(label.length > 1 && label.startsWith('0'))
+      && Number(label) <= 255);
+  if (canonical) return false;
+  if (labels.every((label) => /^(?:0x[0-9a-f]+|\d+)$/i.test(label))) return true;
+  if (labels.every((label) => /^[0-9a-f]+$/i.test(label)) && labels.some((label) => /^\d+$/.test(label))) return true;
+  return false;
+}
+
+/**
  * Allow only http/https URLs whose host is a public address. Refuses loopback, LAN,
- * link-local and metadata addresses, IPv6 local addresses, credentials in the URL
- * and other schemes such as file:.
+ * link-local and metadata addresses, IPv6 local addresses, credentials in the URL,
+ * numeric shorthand hosts and other schemes such as file:.
  * @param {unknown} rawUrl
  * @returns {string} the trimmed address
  */
@@ -169,6 +214,10 @@ export function validateTriggerUrl(rawUrl) {
   }
   if (url.username !== '' || url.password !== '') {
     throw new AppError(400, 'url must not have a user name or password.');
+  }
+  const rawHost = rawUrlHost(text);
+  if (rawHost !== '' && !rawHost.startsWith('[') && isNonCanonicalIpv4Host(rawHost)) {
+    throw new AppError(400, 'url must use a standard host name or a standard IPv4 address, not a numeric shorthand.');
   }
   let host = url.hostname.toLowerCase();
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
@@ -194,6 +243,56 @@ export function validateTriggerUrl(rawUrl) {
     || lower.endsWith('.internal') || lower.endsWith('.lan') || lower.endsWith('.home')
     || lower.endsWith('.home.arpa')) {
     throw new AppError(400, 'url must use a public host name, not a local one.');
+  }
+  return text;
+}
+
+/**
+ * Validate a trigger URL and resolve its host name. Refuses the URL when the host
+ * does not resolve or when ANY resolved address is loopback, private, link-local,
+ * CGNAT, multicast, unspecified, ULA or metadata.
+ * @param {unknown} rawUrl
+ * @param {((hostname: string, options: { all: true }) => Promise<any>) | undefined} [lookupImpl]
+ * @returns {Promise<string>} the trimmed address
+ */
+export async function resolveAndValidateTriggerUrl(rawUrl, lookupImpl) {
+  const text = validateTriggerUrl(rawUrl);
+  const url = new URL(text);
+  let host = url.hostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.includes(':')) {
+    if (isPrivateIpv6(host)) {
+      throw new AppError(400, 'url must point to a public address, not a local or private one.');
+    }
+    return text;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return text;
+  const lookup = lookupImpl ?? dns.promises.lookup;
+  let results;
+  try {
+    results = await lookup(host, { all: true });
+  } catch {
+    throw new AppError(400, 'url host name could not be resolved.');
+  }
+  const addresses = Array.isArray(results) ? results : (results ? [results] : []);
+  if (addresses.length === 0) throw new AppError(400, 'url host name could not be resolved.');
+  for (const entry of addresses) {
+    const address = typeof entry === 'string'
+      ? entry
+      : (entry && typeof entry.address === 'string' ? entry.address : '');
+    let ip = address.toLowerCase();
+    if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+    if (ip === '') throw new AppError(400, 'url host name could not be resolved.');
+    let isPrivate;
+    if (ip.includes(':')) {
+      isPrivate = isPrivateIpv6(ip);
+    } else {
+      const parts = ip.split('.').map(Number);
+      isPrivate = parts.length !== 4 ? true : isPrivateIpv4(parts[0], parts[1], parts[2], parts[3]);
+    }
+    if (isPrivate) {
+      throw new AppError(400, 'url must point to a public address, not a local or private one.');
+    }
   }
   return text;
 }
@@ -722,18 +821,28 @@ export class TriggersStore {
   }
 
   /**
-   * Fire a webhook trigger. The key is checked with timingSafeEqual on SHA-256 hashes.
+   * Check the webhook key with timingSafeEqual on SHA-256 hashes before any body is read.
    * @param {any} id
    * @param {unknown} providedKey
-   * @param {unknown} payload
    */
-  fireWebhook(id, providedKey, payload) {
+  verifyWebhookKey(id, providedKey) {
     if (typeof id !== 'string' || id === '') throw new AppError(404, 'Trigger not found.');
     const row = this.getRow(id);
     if (!row || row.kind !== 'webhook') throw new AppError(404, 'Trigger not found.');
     if (!keyMatches(row.webhook_key_hash, providedKey)) {
       throw new AppError(401, 'A valid X-Trigger-Key header is required.', 'unauthorized');
     }
+    return row;
+  }
+
+  /**
+   * Fire a webhook trigger. The key is checked with timingSafeEqual on SHA-256 hashes.
+   * @param {any} id
+   * @param {unknown} providedKey
+   * @param {unknown} payload
+   */
+  fireWebhook(id, providedKey, payload) {
+    const row = this.verifyWebhookKey(id, providedKey);
     if (!row.enabled) throw new AppError(409, 'This trigger is off.', 'disabled');
     const body = checkPayload(payload);
     const costUsd = checkCost(body.costUsd);
@@ -884,12 +993,14 @@ export function createTriggersService(db) {
   return {
     store,
     validateTriggerUrl,
+    resolveAndValidateTriggerUrl,
     computeTextDiff,
     createTrigger: (input) => store.createTrigger(input),
     getTrigger: (id) => store.getTrigger(id),
     listTriggers: () => store.listTriggers(),
     updateTrigger: (id, patch) => store.updateTrigger(id, patch),
     deleteTrigger: (id) => store.deleteTrigger(id),
+    verifyWebhookKey: (id, providedKey) => { store.verifyWebhookKey(id, providedKey); return true; },
     fireWebhook: (id, providedKey, payload) => store.fireWebhook(id, providedKey, payload),
     firePhoneEvent: (id, payload) => store.firePhoneEvent(id, payload),
     checkWebpageSnapshot: (id, currentText, costUsd) => store.checkWebpageSnapshot(id, currentText, costUsd),

@@ -262,6 +262,23 @@ test('buildSandboxConfig: closed room blocks PC files, keys, memory DB, loopback
   assert.throws(() => buildSandboxConfig({ unknown: true }));
 });
 
+test('M1: allowed domains refuse shorthand, octal, hex, all-numeric IPv4 hosts and leading-zero labels', () => {
+  for (const domain of [
+    '127.1', '127.0.1', '10.1', '192.168.1', '2130706433',
+    '0177.0.0.1', '0x7f000001', '0x7f.0.0.1', '010.0.0.1', '01.example.com',
+  ]) {
+    assert.throws(
+      () => buildSandboxConfig({ allowedDomains: [domain] }),
+      /allowed external domain/i,
+      `allowed domain ${JSON.stringify(domain)} must be refused`
+    );
+  }
+  assert.deepEqual(
+    buildSandboxConfig({ allowedDomains: ['api.example.com'] }).network.allowedDomains,
+    ['api.example.com']
+  );
+});
+
 test('canSendToRemoteTool: private data never goes to an unapproved remote tool', () => {
   assert.equal(canSendToRemoteTool('public', { approved: false, remote: true }), true);
   assert.equal(canSendToRemoteTool('private', { approved: false, remote: true }), false);

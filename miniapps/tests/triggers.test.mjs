@@ -13,6 +13,7 @@ import {
   DEFAULT_HOURLY_BUDGET_USD,
   MAX_DIFF_CHARS,
   validateTriggerUrl,
+  resolveAndValidateTriggerUrl,
   computeTextDiff,
   createTriggersService,
 } from '../src/triggers.mjs';
@@ -58,6 +59,56 @@ test('validateTriggerUrl blocks SSRF targets and allows public http and https ad
   assert.equal(validateTriggerUrl('http://example.com/news'), 'http://example.com/news');
   assert.equal(validateTriggerUrl('https://93.184.216.34/page'), 'https://93.184.216.34/page');
   assert.equal(validateTriggerUrl('  https://example.com/  '), 'https://example.com/');
+});
+
+test('H1: validateTriggerUrl refuses shorthand/octal/hex/numeric hosts and DNS results that are private', async () => {
+  for (const bad of [
+    'http://127.1/',
+    'http://127.0.1/',
+    'http://10.1/',
+    'http://192.168.1/',
+    'http://0177.0.0.1/',
+    'http://0x7f000001/',
+    'http://2130706433/',
+    'http://01.example.com/',
+    'http://0x7f.0.0.1/',
+  ]) {
+    assert.throws(() => validateTriggerUrl(bad), /url|host|address|shorthand/i, `must refuse ${bad}`);
+  }
+
+  const lookupOf = (addresses) => async (hostname, options) => {
+    assert.equal(hostname, 'example.com');
+    assert.equal(options.all, true);
+    return addresses.map((address) => ({
+      address,
+      family: address.includes(':') ? 6 : 4,
+    }));
+  };
+  assert.equal(
+    await resolveAndValidateTriggerUrl('https://example.com/', lookupOf(['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946'])),
+    'https://example.com/'
+  );
+  for (const address of [
+    '127.0.0.1', '10.0.0.5', '172.16.4.2', '192.168.1.9', '169.254.169.254', '100.64.0.1',
+    '0.0.0.0', '224.0.0.1', '::1', '::', 'fc00::1', 'fd00:ec2::254', 'fe80::1', 'ff02::1',
+    '::ffff:127.0.0.1', '::ffff:10.0.0.5', '::ffff:169.254.169.254',
+  ]) {
+    await assert.rejects(
+      resolveAndValidateTriggerUrl('https://example.com/', lookupOf([address])),
+      /public|private|local/i,
+      `must refuse resolved address ${address}`
+    );
+  }
+  await assert.rejects(
+    resolveAndValidateTriggerUrl('https://example.com/', lookupOf(['93.184.216.34', '10.0.0.5'])),
+    /public|private|local/i,
+    'must refuse when ANY resolved address is private'
+  );
+  await assert.rejects(
+    resolveAndValidateTriggerUrl('https://example.com/', async () => { throw new Error('NXDOMAIN'); }),
+    /resolved/i
+  );
+  await assert.rejects(resolveAndValidateTriggerUrl('https://example.com/', async () => []), /resolved/i);
 });
 
 test('computeTextDiff sends only the changed lines and caps the diff text', () => {
@@ -202,6 +253,24 @@ test('webhook key is shown once on create, never listed, and X-Trigger-Key is ti
       method: 'POST', key: null, body: { sensor: 'open' }, headers: { 'x-trigger-key': 'a'.repeat(key.length) },
     });
     assert.equal(sameLengthWrong.status, 401);
+
+    // L7: the key is checked before the body is read or parsed. A wrong or missing key
+    // returns 401 even for a huge invalid body that would otherwise be 413 or 400.
+    const hugeInvalid = await srv.request(`/api/webhooks/${trigger.id}`, {
+      method: 'POST',
+      key: null,
+      raw: `{${'x'.repeat(2 * 1024 * 1024 + 100)}`,
+      headers: { 'x-trigger-key': 'wrong-key', 'content-type': 'application/json' },
+    });
+    assert.equal(hugeInvalid.status, 401, hugeInvalid.text);
+    const missingInvalid = await srv.request(`/api/webhooks/${trigger.id}`, {
+      method: 'POST',
+      key: null,
+      raw: '{not valid json',
+      headers: { 'content-type': 'application/json' },
+    });
+    assert.equal(missingInvalid.status, 401, missingInvalid.text);
+    assert.equal(srv.output().includes('Body must be valid JSON'), false);
 
     const good = await srv.request(`/api/webhooks/${trigger.id}`, {
       method: 'POST', key: null, body: { sensor: 'open', room: 'hall' }, headers: { 'x-trigger-key': key },

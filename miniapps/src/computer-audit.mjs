@@ -304,12 +304,21 @@ export class ComputerAuditStore {
   }
 
   /**
-   * Record one computer action in the audit log.
+   * Record one computer action in the audit log. The stored time always comes from
+   * the server clock; a caller-supplied `at` is ignored. nowMs is only for deterministic tests.
    * @param {Record<string, any>} input
+   * @param {number} [nowMs]
    */
-  recordAudit(input) {
+  recordAudit(input, nowMs) {
     if (!isPlainObject(input)) throw new AppError(400, 'Give the audit entry as a JSON object.');
     rejectUnknown(input, ['app', 'action', 'summary', 'approvedBy', 'hasScreenshot', 'screenshotId', 'isPasswordField', 'at']);
+    let clockMs = Date.now();
+    if (nowMs !== undefined) {
+      if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+        throw new AppError(400, 'nowMs must be a number of milliseconds.');
+      }
+      clockMs = nowMs;
+    }
     const app = checkShortText(input.app, 'app', 120);
     const action = checkShortText(input.action, 'action', 120);
     let summary = '';
@@ -333,13 +342,7 @@ export class ComputerAuditStore {
         throw new AppError(400, 'screenshotId must be text of at most 200 characters, or null.');
       }
     }
-    let at = new Date().toISOString();
-    if (input.at !== undefined) {
-      if (typeof input.at !== 'string' || Number.isNaN(Date.parse(input.at))) {
-        throw new AppError(400, 'at must be a date-time text, for example 2026-12-30T10:00:00.000Z.');
-      }
-      at = new Date(input.at).toISOString();
-    }
+    const at = new Date(clockMs).toISOString();
     const passwordField = input.isPasswordField === true
       || isPasswordLikeText(`${app} ${action} ${summary}`);
     let hasScreenshot = input.hasScreenshot === true;
@@ -501,7 +504,7 @@ export function createComputerAuditService(db) {
   const store = new ComputerAuditStore(db);
   return {
     store,
-    recordAudit: (input) => store.recordAudit(input),
+    recordAudit: (input, nowMs) => store.recordAudit(input, nowMs),
     listAudit: (options) => store.listAudit(options),
     pruneExpiredScreenshots: (nowMs) => store.pruneExpiredScreenshots(nowMs),
     saveTaughtSkill: (input) => store.saveTaughtSkill(input),

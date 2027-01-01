@@ -194,6 +194,13 @@ export function createHandoffService({ store }) {
     }
 
     const previous = chainRows(chainId);
+    if (previous.length > 0 && previous[previous.length - 1].to_chat_id !== fromChatId) {
+      const lastChat = previous[previous.length - 1].to_chat_id;
+      throw new AppError(
+        400,
+        `Handoff blocked: chain continuity error. Chain ${chainId} is at ${lastChat}; ${fromChatId} cannot continue it.`
+      );
+    }
     const seen = new Set();
     for (const row of previous) {
       seen.add(row.from_chat_id);
@@ -201,9 +208,6 @@ export function createHandoffService({ store }) {
     }
     if (seen.has(toChatId)) {
       throw new AppError(400, `Handoff blocked: ${toChatId} is already in this chain (loop).`);
-    }
-    if (seen.has(fromChatId) && previous.length > 0 && previous[previous.length - 1].to_chat_id !== fromChatId) {
-      throw new AppError(400, `Handoff blocked: ${fromChatId} is not the last chat in this chain.`);
     }
 
     let askedDepth = 0;
