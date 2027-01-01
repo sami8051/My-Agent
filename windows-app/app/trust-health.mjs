@@ -328,50 +328,105 @@ function problemReason(name, status, item) {
   return `${name} needs to reconnect before the next task runs.`;
 }
 
+function hasFieldValue(value) {
+  if (typeof value === 'string') return value.trim() !== '';
+  if (typeof value === 'number') return Number.isFinite(value);
+  return false;
+}
+
+// TASK-2Z: a catalog app can say status 'disconnected' without ever being connected.
+// Only treat 'disconnected' as a dropped connection when there is evidence of a prior connection.
+function hasConnectionEvidence(item) {
+  if (!isPlain(item)) return false;
+  for (const key of [
+    'connectionId',
+    'accountId',
+    'accountEmail',
+    'accountName',
+    'connectedAt',
+    'lastConnectedAt',
+  ]) {
+    if (hasFieldValue(item[key])) return true;
+  }
+  if (item.wasConnected === true || item.previouslyConnected === true) return true;
+  for (const key of ['accounts', 'connections']) {
+    if (Array.isArray(item[key]) && item[key].length > 0) return true;
+  }
+  return false;
+}
+
+// When an app carries its own connection list, check that list instead of the catalog item.
+function connectionEntries(item) {
+  for (const key of ['connections', 'accounts']) {
+    const list = item[key];
+    if (Array.isArray(list) && list.length > 0) return list;
+  }
+  return [item];
+}
+
 function evaluateConnectionList(list, kind) {
   const issues = [];
   let totalChecked = 0;
   if (!Array.isArray(list)) return { totalChecked, issues };
   for (const item of list) {
     if (!isPlain(item)) continue;
-    const status = statusOf(item);
-    if (NEVER_CONNECTED_STATUSES.has(status)) continue;
-    const problem = hasExplicitProblem(item);
-    const unhealthy = UNHEALTHY_STATUSES.has(status);
-    if (!problem && !unhealthy) {
-      if (HEALTHY_STATUSES.has(status)) totalChecked += 1;
-      // Unknown or empty status: skip unless it looks unhealthy.
-      continue;
+    for (const entry of connectionEntries(item)) {
+      if (!isPlain(entry)) continue;
+      const status = statusOf(entry);
+      if (NEVER_CONNECTED_STATUSES.has(status)) continue;
+      const problem = hasExplicitProblem(entry);
+      const unhealthy = UNHEALTHY_STATUSES.has(status);
+      if (!problem) {
+        if (status === 'disconnected') {
+          // Ignore a bare catalog 'disconnected' entry with no sign it was ever connected.
+          if (!hasConnectionEvidence(entry)) continue;
+        } else if (!unhealthy) {
+          if (HEALTHY_STATUSES.has(status)) totalChecked += 1;
+          // Unknown or empty status: skip unless it looks unhealthy.
+          continue;
+        }
+      }
+      totalChecked += 1;
+      const id = firstString(
+        entry.id,
+        entry.slug,
+        entry.connectionId,
+        entry.provider,
+        entry.name,
+        entry.accountId,
+        item.id,
+        item.slug,
+        item.name,
+        `${kind}-${issues.length + 1}`,
+      );
+      const name = firstString(
+        entry.name,
+        entry.accountName,
+        entry.accountEmail,
+        entry.label,
+        entry.title,
+        entry.provider,
+        entry.slug,
+        item.name,
+        item.accountName,
+        item.label,
+        item.title,
+        kind === 'app' ? 'Connected app' : 'Channel',
+      );
+      const effectiveStatus =
+        status ||
+        (entry.needsReauth === true || entry.needsReconnect === true || entry.reconnectRequired === true
+          ? 'needs_reconnect'
+          : 'error');
+      issues.push({
+        id,
+        name,
+        kind,
+        status: effectiveStatus,
+        reason: problemReason(name, effectiveStatus, entry),
+        reconnectRoute: kind === 'app' ? '/apps' : '/channels',
+      });
     }
-    totalChecked += 1;
-    const id = firstString(
-      item.id,
-      item.slug,
-      item.connectionId,
-      item.provider,
-      item.name,
-      item.accountId,
-      `${kind}-${issues.length + 1}`,
-    );
-    const name = firstString(
-      item.name,
-      item.accountName,
-      item.accountEmail,
-      item.label,
-      item.title,
-      item.provider,
-      item.slug,
-      kind === 'app' ? 'Connected app' : 'Channel',
-    );
-    const effectiveStatus = status || (item.needsReauth === true || item.needsReconnect === true ? 'needs_reconnect' : 'error');
-    issues.push({
-      id,
-      name,
-      kind,
-      status: effectiveStatus,
-      reason: problemReason(name, effectiveStatus, item),
-      reconnectRoute: kind === 'app' ? '/apps' : '/channels',
-    });
   }
   return { totalChecked, issues };
 }

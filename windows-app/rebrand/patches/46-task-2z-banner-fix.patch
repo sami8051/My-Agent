@@ -1,0 +1,31 @@
+diff --git a/src/web/components/health-banner.css b/src/web/components/health-banner.css
+index cbccb5f..cea17de 100644
+--- a/src/web/components/health-banner.css
++++ b/src/web/components/health-banner.css
+@@ -239,3 +239,12 @@
+     padding: 10px 12px;
+   }
+ }
++
++/* TASK-2Z: keep the banner buttons clear of the Windows titlebar overlay controls. */
++.hb-banner {
++  padding-right: max(164px, calc(100vw - env(titlebar-area-width, 100vw) + 16px));
++}
++.hb-banner-actions,
++.hb-banner button {
++  -webkit-app-region: no-drag;
++}
+diff --git a/vite.config.ts b/vite.config.ts
+index 33cfc59..e4ae6a7 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -146,7 +146,8 @@ function startupAssets(): Plugin {
+       );
+       if (!analytics) this.error('The web build has no analytics client.');
+       files.add(analytics.fileName);
+-      await measure('chat with usage sharing', files, 2_224_000, 616_000);
++      // Task 2Z: +2 KB raw and +2 KB Brotli for the titlebar-safe health banner spacing.
++      await measure('chat with usage sharing', files, 2_226_000, 618_000);
+       for (const file of analytics.dynamicImports) files.add(file);
+       for (const file of Object.keys(bundle))
+         if (/^assets\/survey-card-/.test(file)) files.add(file);
