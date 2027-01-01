@@ -1,0 +1,1131 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index d4b1b1f..13ba61b 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -116,6 +116,13 @@ import {
+ } from './myagent/quick-bar.mjs';
+ import { runUnifiedSearch, validateSearchQuery } from './myagent/search.mjs';
+ import { getDoneHealthSnapshot } from './myagent/trust-health.mjs';
++import {
++  applyCalmPrefsPatch,
++  loadCalmPrefs,
++  recordCalmFeedback,
++  saveCalmPrefs,
++  validateCalmPrefsPatch,
++} from './myagent/calm-prefs.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -3341,6 +3348,10 @@ function backupConfigPath() {
+   return join(app.getPath('userData'), 'backup-config.json');
+ }
+ 
++function calmPrefsPath() {
++  return join(app.getPath('userData'), 'calm-prefs.json');
++}
++
+ function backupOwnerSources() {
+   return [
+     { name: 'profile', path: profileRoot },
+@@ -6281,6 +6292,50 @@ else {
+             : null,
+         });
+       });
++      ipcMain.handle('myagent:calm:get', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const prefs = await loadCalmPrefs(calmPrefsPath());
++        return { ok: true, prefs };
++      });
++      ipcMain.handle('myagent:calm:update', async (event, patch) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const checked = validateCalmPrefsPatch(patch);
++        if (!checked.ok) return { ok: false, message: checked.message };
++        const current = await loadCalmPrefs(calmPrefsPath());
++        const next = applyCalmPrefsPatch(current, checked.patch);
++        try {
++          const saved = await saveCalmPrefs(calmPrefsPath(), next);
++          return { ok: true, prefs: saved };
++        } catch {
++          return { ok: false, message: 'The calm settings could not be saved.' };
++        }
++      });
++      ipcMain.handle('myagent:calm:feedback', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const input =
++          payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
++        const current = await loadCalmPrefs(calmPrefsPath());
++        const result = recordCalmFeedback({
++          action: input.action,
++          topic: input.topic,
++          itemId: input.itemId,
++          title: input.title,
++          now: new Date(),
++          prefs: current,
++        });
++        if (!result.ok) return { ok: false, message: result.message };
++        try {
++          const saved = await saveCalmPrefs(calmPrefsPath(), result.prefs);
++          return {
++            ok: true,
++            prefs: saved,
++            notice: result.notice ?? null,
++            autoPaused: result.autoPaused === true,
++          };
++        } catch {
++          return { ok: false, message: 'Your feedback could not be saved.' };
++        }
++      });
+       ipcMain.handle('myagent:backup:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         const config = readBackupConfig(backupConfigPath());
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 1f22a98..4be5660 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -184,6 +184,11 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   health: {
+     snapshot: () => invoke('myagent:health:snapshot'),
+   },
++  calm: {
++    get: () => invoke('myagent:calm:get'),
++    update: (patch) => invoke('myagent:calm:update', patch),
++    feedback: (payload) => invoke('myagent:calm:feedback', payload),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index 76e00a1..7f6412a 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -23,6 +23,7 @@
+   "/settings/privacy": "Settings > Privacy & data",
+   "/settings/backup": "Settings > Backup & restore",
+   "/settings/quick-bar": "Settings > Quick bar",
++  "/settings/calm": "Settings > Calm & quiet",
+   "/onboarding": "Onboarding",
+   "/you": "You",
+   "/memory": "Memory",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index c0972d7..e0ca660 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -12,6 +12,7 @@
+     "/settings/privacy",
+     "/settings/backup",
+     "/settings/quick-bar",
++    "/settings/calm",
+     "/usage",
+     "/vault"
+   ],
+@@ -38,6 +39,7 @@
+     "/settings/privacy",
+     "/settings/backup",
+     "/settings/quick-bar",
++    "/settings/calm",
+     "/usage",
+     "/vault",
+     "/onboarding",
+diff --git a/src/web/components/account-menu.tsx b/src/web/components/account-menu.tsx
+index ad16daf..18c6e41 100644
+--- a/src/web/components/account-menu.tsx
++++ b/src/web/components/account-menu.tsx
+@@ -11,6 +11,7 @@ export type AccountTab =
+   | 'Privacy & data'
+   | 'Backup & restore'
+   | 'Quick bar'
++  | 'Calm & quiet'
+   | 'Usage'
+   | 'Vault'
+   | 'Phones';
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+index d5d9685..ebddad4 100644
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -23,6 +23,7 @@ import { ComputerUseSettings } from './computer-use-settings';
+ import { ModelSettings } from './models';
+ import { BackupSettings } from '../pages/backup';
+ import { QuickBarSettings } from '../pages/quick-bar';
++import { CalmSettings } from './calm-settings';
+ import { VoiceSettings } from './voice-settings';
+ import { Memory, type MemoryNavigationState } from '../pages/memory';
+ import { GeneralPreferences, QuietHours } from './settings-preferences';
+@@ -470,6 +471,16 @@ export function AccountSettings({
+                   </h2>
+                   <QuickBarSettings />
+                 </section>
++                <section
++                  className="settings-category settings-page"
++                  aria-labelledby={`${id}-calm`}
++                  hidden={section !== 'calm'}
++                >
++                  <h2 id={`${id}-calm`} tabIndex={-1}>
++                    Calm &amp; quiet
++                  </h2>
++                  <CalmSettings />
++                </section>
+                 <section
+                   className="settings-category settings-privacy"
+                   aria-labelledby={`${id}-privacy`}
+diff --git a/src/web/components/calm-feedback-bar.css b/src/web/components/calm-feedback-bar.css
+new file mode 100644
+index 0000000..79c4ad5
+--- /dev/null
++++ b/src/web/components/calm-feedback-bar.css
+@@ -0,0 +1,51 @@
++/* TASK-2U: subtle per-message calm feedback buttons. */
++.cfb-bar {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 6px;
++  margin-top: 6px;
++}
++
++.cfb-button {
++  min-height: 26px;
++  padding: 2px 8px;
++  border: 1px solid transparent;
++  border-radius: var(--control-radius);
++  background: transparent;
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 12px;
++  line-height: 1.4;
++  cursor: pointer;
++}
++
++.cfb-button:hover:not(:disabled) {
++  border-color: var(--color-border-secondary);
++  background: var(--control-hover);
++  color: var(--color-text);
++}
++
++.cfb-button:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++
++.cfb-button:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.cfb-note {
++  flex: 1 1 100%;
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++@media (max-width: 640px) {
++  .cfb-button {
++    padding: 2px 6px;
++  }
++}
+diff --git a/src/web/components/calm-feedback-bar.tsx b/src/web/components/calm-feedback-bar.tsx
+new file mode 100644
+index 0000000..c84a745
+--- /dev/null
++++ b/src/web/components/calm-feedback-bar.tsx
+@@ -0,0 +1,108 @@
++// TASK-2U: subtle one-click calm feedback under proactive, background and
++// Morning brief messages: Less like this, Not on weekends, Later.
++import { useEffect, useRef, useState } from 'react';
++import type { Message, Schedule } from '../../shared/contracts';
++import { usePageData } from '../hooks/use-page-data';
++import { schedulesPath } from '../lib/schedule-reconciliation';
++import { isMorningBriefMessage } from '../lib/morning-brief';
++import {
++  myAgentCalmFeedback,
++  type MyAgentCalmFeedbackAction,
++  type MyAgentCalmTopic,
++} from '../lib/myagent-desktop';
++import './calm-feedback-bar.css';
++
++const CONFIRMATIONS: Record<MyAgentCalmFeedbackAction, string> = {
++  less_like_this: 'Thanks. My Agent will send fewer updates like this.',
++  not_on_weekends: 'Weekend updates are off for this topic.',
++  later: 'Saved for the next Morning brief.',
++  restore_topic: 'Topic updates are on again.',
++};
++
++export function CalmFeedbackBar({
++  topic = 'suggestions',
++  itemId,
++  title = '',
++}: {
++  topic?: MyAgentCalmTopic;
++  itemId: string;
++  title?: string;
++}) {
++  const [busy, setBusy] = useState<MyAgentCalmFeedbackAction | null>(null);
++  const [message, setMessage] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  async function send(action: MyAgentCalmFeedbackAction) {
++    if (busy) return;
++    setBusy(action);
++    setMessage('');
++    const answer = await myAgentCalmFeedback({ action, topic, itemId, title });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setMessage(answer.message || 'Your feedback could not be saved.');
++      return;
++    }
++    if (action === 'less_like_this' && answer.notice) setMessage(answer.notice);
++    else setMessage(CONFIRMATIONS[action]);
++  }
++
++  return (
++    <div className="cfb-bar" role="group" aria-label="Calm feedback" dir="auto">
++      <button
++        type="button"
++        className="cfb-button"
++        disabled={busy !== null}
++        onClick={() => void send('less_like_this')}
++      >
++        Less like this
++      </button>
++      <button
++        type="button"
++        className="cfb-button"
++        disabled={busy !== null}
++        onClick={() => void send('not_on_weekends')}
++      >
++        Not on weekends
++      </button>
++      <button
++        type="button"
++        className="cfb-button"
++        disabled={busy !== null}
++        onClick={() => void send('later')}
++      >
++        Later
++      </button>
++      {message && (
++        <span className="cfb-note" role="status" aria-live="polite" dir="auto">
++          {message}
++        </span>
++      )}
++    </div>
++  );
++}
++
++/** Show the calm feedback bar under proactive, background or scheduled messages. */
++export function MessageCalmFeedbackBar({ message }: { message: Message }) {
++  const schedules = usePageData<Schedule[]>(schedulesPath);
++  if (message.role !== 'assistant') return null;
++  if (isMorningBriefMessage(message, schedules.data)) return null;
++  const isBackground = Boolean(message.scheduleId) || message.work?.kind === 'schedule';
++  if (!isBackground) return null;
++  return (
++    <CalmFeedbackBar
++      topic="suggestions"
++      itemId={message.id}
++      title={message.text.replace(/\s+/g, ' ').trim().slice(0, 120)}
++    />
++  );
++}
++
++export default CalmFeedbackBar;
+diff --git a/src/web/components/calm-settings.css b/src/web/components/calm-settings.css
+new file mode 100644
+index 0000000..672ebd1
+--- /dev/null
++++ b/src/web/components/calm-settings.css
+@@ -0,0 +1,140 @@
++/* TASK-2U: Settings > Calm & quiet. Light and dark themes use the shared tokens. */
++.cs-settings {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++  max-width: 880px;
++  padding-bottom: 32px;
++}
++
++.cs-intro,
++.cs-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.cs-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px 18px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++}
++
++.cs-section h3 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.cs-stepper {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++
++.cs-number {
++  width: 72px;
++  text-align: center;
++}
++
++.cs-times {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 10px 14px;
++}
++
++.cs-field {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++}
++
++.cs-topic-list {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.cs-topic {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 16px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.cs-topic-copy {
++  display: flex;
++  flex: 1 1 160px;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.cs-topic-label {
++  color: var(--color-text);
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.cs-topic-paused {
++  color: var(--warning);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.cs-topic-controls {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px 14px;
++}
++
++.cs-toggle {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.cs-deferred {
++  margin: 0;
++  color: var(--color-text);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.cs-settings button:focus-visible,
++.cs-settings input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++@media (max-width: 640px) {
++  .cs-section {
++    padding: 12px 12px;
++  }
++
++  .cs-topic {
++    padding: 8px 10px;
++  }
++}
+diff --git a/src/web/components/calm-settings.tsx b/src/web/components/calm-settings.tsx
+new file mode 100644
+index 0000000..ab53e0c
+--- /dev/null
++++ b/src/web/components/calm-settings.tsx
+@@ -0,0 +1,368 @@
++// TASK-2U: Settings > Calm & quiet. Topic controls, daily maximum, quiet hours,
++// weekends off, restore for auto-paused topics and the next Morning brief queue.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import { Switch } from '../ui/check-controls';
++import { SettingRow } from '../ui/setting-row';
++import {
++  myAgentCalmFeedback,
++  myAgentCalmGet,
++  myAgentCalmUpdate,
++  type MyAgentCalmPrefs,
++  type MyAgentCalmTopic,
++  type MyAgentCalmTopicPrefs,
++} from '../lib/myagent-desktop';
++import './calm-settings.css';
++
++const TOPIC_ORDER: MyAgentCalmTopic[] = [
++  'calendar',
++  'mail',
++  'tasks',
++  'apps',
++  'finance',
++  'suggestions',
++];
++
++const TOPIC_LABELS: Record<MyAgentCalmTopic, string> = {
++  calendar: 'Calendar',
++  mail: 'Mail',
++  tasks: 'Tasks',
++  apps: 'Apps',
++  finance: 'Finance',
++  suggestions: 'Suggestions',
++};
++
++const FALLBACK_TOPICS = Object.fromEntries(
++  TOPIC_ORDER.map((topic) => [
++    topic,
++    { enabled: true, weekendsOff: false, lessCount: 0, autoPaused: false },
++  ]),
++) as Record<MyAgentCalmTopic, MyAgentCalmTopicPrefs>;
++
++const FALLBACK: MyAgentCalmPrefs = {
++  dailyMax: 3,
++  quietHours: { enabled: true, start: '22:00', end: '08:00' },
++  weekendsOff: false,
++  topics: FALLBACK_TOPICS,
++  deferred: [],
++};
++
++function clampDailyMax(value: number): number {
++  if (!Number.isFinite(value)) return 3;
++  return Math.min(20, Math.max(0, Math.round(value)));
++}
++
++export function CalmSettings() {
++  const [loaded, setLoaded] = useState(false);
++  const [prefs, setPrefs] = useState<MyAgentCalmPrefs>(FALLBACK);
++  const [dailyText, setDailyText] = useState(String(FALLBACK.dailyMax));
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const applyPrefs = useCallback((next: MyAgentCalmPrefs | undefined) => {
++    if (!next) return;
++    setPrefs(next);
++    setDailyText(String(next.dailyMax));
++  }, []);
++
++  const load = useCallback(async () => {
++    const answer = await myAgentCalmGet();
++    if (!mounted.current) return;
++    if (!answer.ok || !answer.prefs) {
++      setError(answer.message || 'The calm settings could not be read.');
++      setLoaded(true);
++      return;
++    }
++    applyPrefs(answer.prefs);
++    setLoaded(true);
++  }, [applyPrefs]);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  async function savePatch(
++    key: string,
++    patch: Record<string, unknown>,
++    confirmation?: string,
++  ): Promise<void> {
++    if (busy) return;
++    setBusy(key);
++    setError('');
++    setNotice('');
++    const answer = await myAgentCalmUpdate(patch);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok || !answer.prefs) {
++      setError(answer.message || 'The calm setting could not be saved.');
++      return;
++    }
++    applyPrefs(answer.prefs);
++    if (confirmation) setNotice(confirmation);
++  }
++
++  async function restoreTopic(topic: MyAgentCalmTopic) {
++    if (busy) return;
++    setBusy(`restore:${topic}`);
++    setError('');
++    setNotice('');
++    const answer = await myAgentCalmFeedback({ action: 'restore_topic', topic });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok || !answer.prefs) {
++      setError(answer.message || 'The topic could not be restored.');
++      return;
++    }
++    applyPrefs(answer.prefs);
++    setNotice(`${TOPIC_LABELS[topic]} updates are on again.`);
++  }
++
++  function changeDailyMax(next: number) {
++    const value = clampDailyMax(next);
++    if (value === prefs.dailyMax) {
++      setDailyText(String(value));
++      return;
++    }
++    void savePatch('dailyMax', { dailyMax: value }, 'The daily maximum is saved.');
++  }
++
++  function commitDailyText() {
++    const parsed = Number.parseInt(dailyText, 10);
++    if (!Number.isFinite(parsed)) {
++      setDailyText(String(prefs.dailyMax));
++      return;
++    }
++    changeDailyMax(parsed);
++  }
++
++  const deferredCount = prefs.deferred.length;
++  const deferredText =
++    deferredCount === 1
++      ? '1 item queued for the next Morning brief.'
++      : `${deferredCount} items queued for the next Morning brief.`;
++
++  return (
++    <section className="cs-settings" aria-label="Calm & quiet">
++      <p className="cs-intro">
++        My Agent keeps proactive updates calm. Messages that pass your daily maximum, arrive during
++        quiet hours, or land on a weekend you turned off wait for the next Morning brief.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && <Notice kind="success">{notice}</Notice>}
++
++      <section className="cs-section" aria-labelledby="cs-limit-heading">
++        <h3 id="cs-limit-heading">Daily maximum</h3>
++        <SettingRow
++          label="Proactive messages per day"
++          description="From 0 to 20. Extra messages wait for the next Morning brief instead of interrupting you."
++        >
++          <div className="cs-stepper">
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              aria-label="Decrease daily maximum"
++              disabled={busy !== null || !loaded || prefs.dailyMax <= 0}
++              onClick={() => changeDailyMax(prefs.dailyMax - 1)}
++            >
++              −
++            </Button>
++            <Input
++              className="cs-number"
++              type="number"
++              min={0}
++              max={20}
++              step={1}
++              inputMode="numeric"
++              aria-label="Daily maximum"
++              dir="auto"
++              disabled={busy !== null || !loaded}
++              value={dailyText}
++              onChange={(event) => setDailyText(event.target.value.replace(/[^\d]/g, ''))}
++              onBlur={commitDailyText}
++              onKeyDown={(event) => {
++                if (event.key === 'Enter') {
++                  event.preventDefault();
++                  commitDailyText();
++                }
++              }}
++            />
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              aria-label="Increase daily maximum"
++              disabled={busy !== null || !loaded || prefs.dailyMax >= 20}
++              onClick={() => changeDailyMax(prefs.dailyMax + 1)}
++            >
++              +
++            </Button>
++          </div>
++        </SettingRow>
++      </section>
++
++      <section className="cs-section" aria-labelledby="cs-quiet-heading">
++        <h3 id="cs-quiet-heading">Quiet hours</h3>
++        <SettingRow
++          label="Pause proactive messages during quiet hours"
++          description="Quiet hours can cross midnight, such as 22:00 to 08:00, or sit inside the day."
++        >
++          <Switch
++            aria-label="Quiet hours"
++            checked={prefs.quietHours.enabled}
++            disabled={busy !== null || !loaded}
++            onCheckedChange={(enabled) =>
++              void savePatch(
++                'quiet-enabled',
++                { quietHours: { ...prefs.quietHours, enabled } },
++                enabled ? 'Quiet hours are on.' : 'Quiet hours are off.',
++              )
++            }
++          />
++        </SettingRow>
++        <div className="cs-times">
++          <label className="cs-field">
++            <span>From</span>
++            <Input
++              type="time"
++              aria-label="Quiet hours start"
++              dir="auto"
++              disabled={busy !== null || !loaded || !prefs.quietHours.enabled}
++              value={prefs.quietHours.start}
++              onChange={(event) => {
++                const start = event.target.value;
++                if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(start)) {
++                  void savePatch('quiet-start', {
++                    quietHours: { ...prefs.quietHours, start },
++                  });
++                }
++              }}
++            />
++          </label>
++          <label className="cs-field">
++            <span>Until</span>
++            <Input
++              type="time"
++              aria-label="Quiet hours end"
++              dir="auto"
++              disabled={busy !== null || !loaded || !prefs.quietHours.enabled}
++              value={prefs.quietHours.end}
++              onChange={(event) => {
++                const end = event.target.value;
++                if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(end)) {
++                  void savePatch('quiet-end', {
++                    quietHours: { ...prefs.quietHours, end },
++                  });
++                }
++              }}
++            />
++          </label>
++        </div>
++      </section>
++
++      <section className="cs-section" aria-labelledby="cs-weekend-heading">
++        <h3 id="cs-weekend-heading">Weekends</h3>
++        <SettingRow
++          label="Not on weekends"
++          description="When this is on, weekend updates wait for the next Morning brief for every topic."
++        >
++          <Switch
++            aria-label="Not on weekends"
++            checked={prefs.weekendsOff}
++            disabled={busy !== null || !loaded}
++            onCheckedChange={(weekendsOff) =>
++              void savePatch(
++                'weekends',
++                { weekendsOff },
++                weekendsOff ? 'Weekends are quiet.' : 'Weekend updates are on.',
++              )
++            }
++          />
++        </SettingRow>
++      </section>
++
++      <section className="cs-section" aria-labelledby="cs-topics-heading">
++        <h3 id="cs-topics-heading">Topics</h3>
++        <p className="cs-note">
++          Turn a topic off to stop its updates, or keep it off on weekends only.
++        </p>
++        <ul className="cs-topic-list">
++          {TOPIC_ORDER.map((topic) => {
++            const entry = prefs.topics[topic];
++            const label = TOPIC_LABELS[topic];
++            return (
++              <li key={topic} className="cs-topic">
++                <div className="cs-topic-copy">
++                  <span className="cs-topic-label">{label}</span>
++                  {entry.autoPaused && (
++                    <span className="cs-topic-paused" dir="auto">
++                      Paused after three declines.
++                    </span>
++                  )}
++                </div>
++                <div className="cs-topic-controls">
++                  <label className="cs-toggle">
++                    <span>Updates</span>
++                    <Switch
++                      aria-label={`${label} updates`}
++                      checked={entry.enabled}
++                      disabled={busy !== null || !loaded}
++                      onCheckedChange={(enabled) =>
++                        void savePatch(`topic-enabled:${topic}`, {
++                          topics: { [topic]: { enabled } },
++                        })
++                      }
++                    />
++                  </label>
++                  <label className="cs-toggle">
++                    <span>Not on weekends</span>
++                    <Switch
++                      aria-label={`${label} not on weekends`}
++                      checked={entry.weekendsOff}
++                      disabled={busy !== null || !loaded}
++                      onCheckedChange={(weekendsOff) =>
++                        void savePatch(`topic-weekend:${topic}`, {
++                          topics: { [topic]: { weekendsOff } },
++                        })
++                      }
++                    />
++                  </label>
++                  {entry.autoPaused && (
++                    <Button
++                      type="button"
++                      variant="outline"
++                      size="sm"
++                      disabled={busy !== null || !loaded}
++                      onClick={() => void restoreTopic(topic)}
++                    >
++                      Restore
++                    </Button>
++                  )}
++                </div>
++              </li>
++            );
++          })}
++        </ul>
++      </section>
++
++      <section className="cs-section" aria-labelledby="cs-brief-heading">
++        <h3 id="cs-brief-heading">Next Morning brief</h3>
++        <p className="cs-deferred" role="status" aria-live="polite" dir="auto">
++          {deferredText}
++        </p>
++      </section>
++    </section>
++  );
++}
++
++export default CalmSettings;
+diff --git a/src/web/components/message.tsx b/src/web/components/message.tsx
+index 2761e1c..b64db6c 100644
+--- a/src/web/components/message.tsx
++++ b/src/web/components/message.tsx
+@@ -64,6 +64,7 @@ const BrowserHandoff = lazy(() =>
+ );
+ import { AudioPlayer } from './media-players';
+ import { MorningBriefCard } from './morning-brief-card';
++import { MessageCalmFeedbackBar } from './calm-feedback-bar';
+ import { ChoiceAnswer } from './choice';
+ import type { AnswerChoicesProps } from './answer-choices';
+ import { ApprovalCard, ApprovalChoiceCard, ApprovalFields, CodeRequestCard } from './action-card';
+@@ -1364,7 +1365,10 @@ export const MessageBubble = memo(function MessageBubble({
+                 />
+               )}
+               {message.role === 'assistant' && !streaming && (
+-                <MorningBriefCard message={message} />
++                <>
++                  <MorningBriefCard message={message} />
++                  <MessageCalmFeedbackBar message={message} />
++                </>
+               )}
+             </div>
+             {!streaming && (
+diff --git a/src/web/components/morning-brief-card.tsx b/src/web/components/morning-brief-card.tsx
+index c76889d..542c896 100644
+--- a/src/web/components/morning-brief-card.tsx
++++ b/src/web/components/morning-brief-card.tsx
+@@ -18,6 +18,7 @@ import {
+   myAgentSharedOnChanged,
+   myAgentSharedSave,
+ } from '../lib/myagent-desktop';
++import { CalmFeedbackBar } from './calm-feedback-bar';
+ import './morning-brief-card.css';
+ 
+ function ticksFrom(values: Record<string, unknown> | null | undefined): Record<string, boolean> {
+@@ -167,6 +168,7 @@ export function MorningBriefCard({ message }: { message: Message }) {
+           {notice}
+         </p>
+       )}
++      <CalmFeedbackBar topic="suggestions" itemId={message.id} title="Morning brief" />
+     </section>
+   );
+ }
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index 1215572..7ae002f 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -8,6 +8,7 @@ const subtitles: Record<string, string> = {
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
+   '/settings/quick-bar': 'Open the Quick bar over any app with a shortcut.',
++  '/settings/calm': 'Topic controls, quiet hours and a calm daily maximum.',
+ };
+ 
+ export const pagesWithOwnHeader = new Set(['/library', '/apps', '/channels', '/phones']);
+diff --git a/src/web/components/settings-nav.tsx b/src/web/components/settings-nav.tsx
+index 3a53504..4a9000e 100644
+--- a/src/web/components/settings-nav.tsx
++++ b/src/web/components/settings-nav.tsx
+@@ -35,6 +35,7 @@ const sectionIcons = {
+   privacy: ShieldCheck,
+   backup: FileArchive,
+   'quick-bar': Workflow,
++  calm: Bell,
+   usage: Gauge,
+   vault: Vault,
+ };
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index eace630..46953ab 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -137,6 +137,16 @@ export type MyAgentDesktopBridge = {
+   health?: {
+     snapshot(): Promise<MyAgentHealthSnapshot>;
+   };
++  calm?: {
++    get(): Promise<MyAgentCalmAnswer>;
++    update(patch: Record<string, unknown>): Promise<MyAgentCalmAnswer>;
++    feedback(payload: {
++      action: MyAgentCalmFeedbackAction;
++      topic: MyAgentCalmTopic;
++      itemId?: string;
++      title?: string;
++    }): Promise<MyAgentCalmAnswer>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -347,6 +357,51 @@ export type MyAgentHealthSnapshot = {
+   message?: string;
+ };
+ 
++export type MyAgentCalmTopic = 'calendar' | 'mail' | 'tasks' | 'apps' | 'finance' | 'suggestions';
++
++export type MyAgentCalmTopicPrefs = {
++  enabled: boolean;
++  weekendsOff: boolean;
++  lessCount: number;
++  autoPaused: boolean;
++};
++
++export type MyAgentCalmQuietHours = {
++  enabled: boolean;
++  start: string;
++  end: string;
++};
++
++export type MyAgentCalmDeferred = {
++  itemId: string;
++  topic: MyAgentCalmTopic;
++  title: string;
++  deferredAt: string;
++  forBriefDate: string;
++};
++
++export type MyAgentCalmPrefs = {
++  dailyMax: number;
++  quietHours: MyAgentCalmQuietHours;
++  weekendsOff: boolean;
++  topics: Record<MyAgentCalmTopic, MyAgentCalmTopicPrefs>;
++  deferred: MyAgentCalmDeferred[];
++};
++
++export type MyAgentCalmFeedbackAction =
++  | 'less_like_this'
++  | 'not_on_weekends'
++  | 'later'
++  | 'restore_topic';
++
++export type MyAgentCalmAnswer = {
++  ok: boolean;
++  prefs?: MyAgentCalmPrefs;
++  notice?: string | null;
++  autoPaused?: boolean;
++  message?: string;
++};
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+@@ -830,6 +885,83 @@ export async function myAgentHealthSnapshot(): Promise<MyAgentHealthSnapshot> {
+   }
+ }
+ 
++type CalmBridge = NonNullable<MyAgentDesktopBridge['calm']>;
++
++function calmBridge(): CalmBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { calm?: CalmBridge } }).myAgentDesktop;
++  return bridge?.calm ?? null;
++}
++
++export async function myAgentCalmGet(): Promise<MyAgentCalmAnswer> {
++  const bridge = calmBridge();
++  if (typeof bridge?.get !== 'function') {
++    return { ok: false, message: 'Calm settings are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.get();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The calm settings could not be read.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The calm settings could not be read.',
++    };
++  }
++}
++
++export async function myAgentCalmUpdate(
++  patch: Record<string, unknown>,
++): Promise<MyAgentCalmAnswer> {
++  const bridge = calmBridge();
++  if (typeof bridge?.update !== 'function') {
++    return { ok: false, message: 'Calm settings are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.update(patch);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The calm setting could not be saved.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The calm setting could not be saved.',
++    };
++  }
++}
++
++export async function myAgentCalmFeedback(payload: {
++  action: MyAgentCalmFeedbackAction;
++  topic: MyAgentCalmTopic;
++  itemId?: string;
++  title?: string;
++}): Promise<MyAgentCalmAnswer> {
++  const bridge = calmBridge();
++  if (typeof bridge?.feedback !== 'function') {
++    return { ok: false, message: 'Calm settings are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.feedback(payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'Your feedback could not be saved.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'Your feedback could not be saved.',
++    };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index 1eba238..f370f84 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -14,6 +14,7 @@ const sidebarKeys: Record<string, string> = {
+   '/vault': '6',
+   '/settings/backup': '0',
+   '/settings/quick-bar': '0',
++  '/settings/calm': '0',
+ };
+ 
+ export const sidebarItems = (sidebarRoutes.sidebar as string[]).map((path) => {
+diff --git a/src/web/lib/settings-sections.ts b/src/web/lib/settings-sections.ts
+index ea09adc..bb105a0 100644
+--- a/src/web/lib/settings-sections.ts
++++ b/src/web/lib/settings-sections.ts
+@@ -14,6 +14,7 @@ const sectionIds: Record<string, string> = {
+   '/settings/privacy': 'privacy',
+   '/settings/backup': 'backup',
+   '/settings/quick-bar': 'quick-bar',
++  '/settings/calm': 'calm',
+   '/usage': 'usage',
+   '/vault': 'vault',
+ };
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index ba4e8d6..0988f24 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -56,6 +56,9 @@ const BackupSettings = lazy(() =>
+ const QuickBarSettings = lazy(() =>
+   import('./pages/quick-bar').then((m) => ({ default: m.QuickBarSettings })),
+ );
++const CalmSettings = lazy(() =>
++  import('./components/calm-settings').then((m) => ({ default: m.CalmSettings })),
++);
+ const PreparedWork = lazy(() =>
+   import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+ );
+@@ -436,6 +439,7 @@ export default function WorkspaceView({
+                   {path === '/reminders' && <TasksReminders />}
+                   {path === '/settings/backup' && <BackupSettings />}
+                   {path === '/settings/quick-bar' && <QuickBarSettings />}
++                  {path === '/settings/calm' && <CalmSettings />}
+                   {['/library', '/artifacts', '/my-apps'].includes(path) && (
+                     <Library key={path} path={path} bots={bots} onAttach={attachInChat} />
+                   )}

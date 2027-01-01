@@ -523,6 +523,7 @@ const myagentParts = [
   'quick-bar.mjs',
   'search.mjs',
   'trust-health.mjs',
+  'calm-prefs.mjs',
   join('miniapps', 'server.mjs'),
 ];
 for (const part of myagentParts) {
