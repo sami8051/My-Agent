@@ -87,6 +87,10 @@ export interface MediaJobFile {
 
 export interface MediaJob {
   id: string;
+  /** The side chat that asked for this job, when known. */
+  botId?: string | null;
+  /** Set to 'main' when the main chat asked for this job. */
+  chatId?: string | null;
   kind: MediaKind;
   status: MediaJobStatus;
   model: string;
@@ -409,6 +413,109 @@ export function jobsOfChat(jobs: MediaJob[], messages: Array<Pick<Message, 'role
     while (sorted[last + 1]?.role === 'assistant') last += 1;
     return at - sorted[last]!.at <= JOB_TURN_MS;
   });
+}
+
+type ChatMessageRef = Pick<Message, 'role' | 'createdAt' | 'attachments' | 'text' | 'displayText'>;
+
+/** True when a message mentions this job or one of its files. */
+function messageReferencesJob(message: ChatMessageRef, job: MediaJob): boolean {
+  const ids = [job.id, ...(job.files ?? []).map((file) => file.id)].filter(Boolean);
+  for (const attachment of message.attachments ?? []) {
+    for (const id of ids) {
+      if (attachment.id === id) return true;
+      const url = attachment.url ?? '';
+      if (url.includes(`/media/${id}/`) || url.endsWith(`/media/${id}`)) return true;
+    }
+  }
+  const text = `${message.text ?? ''}\n${message.displayText ?? ''}`;
+  for (const id of ids) {
+    if (id && text.includes(id)) return true;
+  }
+  return false;
+}
+
+/** The latest timestamp at or before `limit` for a chat, from its messages or its last activity. */
+function latestActivityAt(
+  chat: { messages?: ChatMessageRef[]; lastActivityAt?: string | null },
+  limit: number,
+): number | null {
+  let best: number | null = null;
+  if (chat.messages && chat.messages.length > 0) {
+    for (const message of chat.messages) {
+      const at = Date.parse(message.createdAt);
+      if (!Number.isFinite(at) || at > limit) continue;
+      if (best === null || at > best) best = at;
+    }
+  }
+  if (best !== null) return best;
+  if (chat.lastActivityAt) {
+    const at = Date.parse(chat.lastActivityAt);
+    if (Number.isFinite(at) && at <= limit) return at;
+  }
+  return null;
+}
+
+/**
+ * The jobs of the chat on screen. Every job belongs to at most one chat:
+ * 1. An explicit owner on the job wins.
+ * 2. A message that mentions the job or one of its files owns it.
+ * 3. Otherwise the single chat with the closest message at or before the job's
+ *    start (within 15 minutes) owns it; a job with no such chat belongs only to
+ *    the main chat.
+ */
+export function jobsForActiveChat(input: {
+  jobs: MediaJob[];
+  activeBotId: string | null;
+  activeMessages: ChatMessageRef[];
+  allChats: Array<{
+    botId: string | null;
+    messages?: ChatMessageRef[];
+    lastActivityAt?: string | null;
+  }>;
+}): MediaJob[] {
+  const { jobs, activeBotId, activeMessages, allChats } = input;
+  const chats = allChats.map((chat) => ({
+    ...chat,
+    messages: chat.messages ?? (chat.botId === activeBotId ? activeMessages : undefined),
+  }));
+  const result: MediaJob[] = [];
+  for (const job of jobs) {
+    let owner: string | null | undefined;
+    // Priority 1: explicit owner on the job.
+    if (typeof job.botId === 'string' && job.botId.length > 0) owner = job.botId;
+    else if (job.chatId === 'main') owner = null;
+    // Priority 2: a message that references this job or its file.
+    if (owner === undefined) {
+      for (const chat of chats) {
+        if ((chat.messages ?? []).some((message) => messageReferencesJob(message, job))) {
+          owner = chat.botId;
+          break;
+        }
+      }
+    }
+    // Priority 3: the single closest preceding chat turn.
+    if (owner === undefined) {
+      const jobAt = Date.parse(job.createdAt);
+      if (!Number.isFinite(jobAt)) {
+        owner = activeBotId === null ? null : '__none__';
+      } else {
+        let bestChat: { botId: string | null } | null = null;
+        let bestAt = -Infinity;
+        for (const chat of chats) {
+          const at = latestActivityAt(chat, jobAt);
+          if (at === null) continue;
+          if (jobAt - at > JOB_TURN_MS) continue;
+          if (at > bestAt) {
+            bestAt = at;
+            bestChat = chat;
+          }
+        }
+        owner = bestChat ? bestChat.botId : activeBotId === null ? null : '__none__';
+      }
+    }
+    if (owner === activeBotId) result.push(job);
+  }
+  return result;
 }
 
 /** One notification when a job that took over 20 seconds is ready and the app is not in front. */

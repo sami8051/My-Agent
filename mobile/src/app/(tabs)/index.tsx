@@ -24,7 +24,7 @@ import { SUGGESTION_HELLO } from '../../lib/suggestion-sync';
 import type { ScheduleIdea } from '../../api/types';
 import { JobCard } from '../../components/JobCard';
 import { BackgroundJobCard } from '../../components/BackgroundJobCard';
-import { jobsOfChat, planJobCards } from '../../lib/make';
+import { jobsForActiveChat, planJobCards } from '../../lib/make';
 import {
   extractAnswerAppLinks,
   linkedAppStatus,
@@ -680,8 +680,23 @@ function ChatContent() {
       message,
       at: message.createdAt,
     }));
-    // The main chat lists every made picture and video, a side chat the ones asked for there.
-    const jobs = activeBotId ? jobsOfChat(mediaJobs ?? [], messages) : mediaJobs ?? [];
+    // Every made picture and video belongs to one chat only: the one that asked for it.
+    const jobs = jobsForActiveChat({
+      jobs: mediaJobs ?? [],
+      activeBotId,
+      activeMessages: messages,
+      allChats: [
+        {
+          botId: null,
+          messages: activeBotId === null ? messages : (appState?.messages ?? []),
+        },
+        ...bots.map((bot) => ({
+          botId: bot.id,
+          messages: activeBotId === bot.id ? messages : undefined,
+          lastActivityAt: bot.lastMessage?.at ?? bot.updatedAt ?? null,
+        })),
+      ],
+    });
     for (const plan of planJobCards(jobs, messages)) {
       if (plan.hidden) continue;
       result.push({ kind: 'job', key: `j:${plan.job.id}`, plan, at: plan.job.createdAt } as ChatRow & { at: string });
@@ -702,7 +717,7 @@ function ChatContent() {
       return at - bt;
     });
     return result;
-  }, [messages, outgoing, activeBotId, mediaJobs, composingChat, composingOutgoing, appState?.tasks]);
+  }, [messages, outgoing, activeBotId, mediaJobs, composingChat, composingOutgoing, appState?.tasks, appState?.messages, bots]);
 
   const rowTime = useCallback((row: ChatRow): string | null => {
     if (row.kind === 'message') return row.message.createdAt;

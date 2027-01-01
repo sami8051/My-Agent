@@ -178,6 +178,7 @@ export interface Bot {
   avatar?: string;
   model?: ModelSelection;
   createdAt?: string;
+  updatedAt?: string;
   status: BotStatus;
   question: string | null;
   lastMessage: { from: 'owner' | 'bot'; text: string; at: string } | null;
