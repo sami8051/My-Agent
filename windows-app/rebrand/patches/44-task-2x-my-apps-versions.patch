@@ -1,0 +1,1247 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index a7694c0..78752dd 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -141,6 +141,16 @@ import {
+   unlockAccess,
+   validateAccessTimerPatch,
+ } from './myagent/access-timer.mjs';
++import {
++  exportAppTemplate,
++  getAppVersion,
++  inspectAppTemplateImport,
++  listAppVersions,
++  loadAppVersions,
++  READY_APP_TEMPLATES,
++  recordAppVersion,
++  saveAppVersions,
++} from './myagent/my-apps-versions.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -3378,6 +3388,10 @@ function accessTimerPath() {
+   return join(app.getPath('userData'), 'access-timer.json');
+ }
+ 
++function myAppsVersionsPath() {
++  return join(app.getPath('userData'), 'my-apps-versions.json');
++}
++
+ function backupOwnerSources() {
+   return [
+     { name: 'profile', path: profileRoot },
+@@ -6496,6 +6510,58 @@ else {
+           return { ok: false, message: 'Owner activity could not be saved.' };
+         }
+       });
++      ipcMain.handle('myagent:myapps:readyTemplates', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return { ok: true, templates: READY_APP_TEMPLATES };
++      });
++      ipcMain.handle('myagent:myapps:versions', async (event, appId) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof appId !== 'string' || !appId.trim() || appId.length > 200) {
++          return { ok: false, message: 'Choose an app first.' };
++        }
++        const store = await loadAppVersions(myAppsVersionsPath());
++        return { ok: true, versions: listAppVersions(store, appId.trim()) };
++      });
++      ipcMain.handle('myagent:myapps:saveVersion', async (event, appId, snapshot) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof appId !== 'string' || !appId.trim() || appId.length > 200) {
++          return { ok: false, message: 'Choose an app first.' };
++        }
++        const store = await loadAppVersions(myAppsVersionsPath());
++        const next = recordAppVersion(store, appId.trim(), snapshot, new Date());
++        try {
++          const saved = await saveAppVersions(myAppsVersionsPath(), next);
++          const versions = listAppVersions(saved, appId.trim());
++          return { ok: true, versions, version: versions[0] };
++        } catch {
++          return { ok: false, message: 'The version could not be saved.' };
++        }
++      });
++      ipcMain.handle('myagent:myapps:restoreVersion', async (event, appId, versionId) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof appId !== 'string' || !appId.trim() || appId.length > 200) {
++          return { ok: false, message: 'Choose an app first.' };
++        }
++        if (typeof versionId !== 'string' || !versionId.trim() || versionId.length > 200) {
++          return { ok: false, message: 'Choose a version first.' };
++        }
++        const store = await loadAppVersions(myAppsVersionsPath());
++        const version = getAppVersion(store, appId.trim(), versionId.trim());
++        if (!version) return { ok: false, message: 'That version is not in the history.' };
++        return { ok: true, version, template: version.template };
++      });
++      ipcMain.handle('myagent:myapps:exportTemplate', async (event, app) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        try {
++          return { ok: true, exported: exportAppTemplate(app) };
++        } catch {
++          return { ok: false, message: 'The template could not be exported.' };
++        }
++      });
++      ipcMain.handle('myagent:myapps:previewImport', async (event, raw) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return inspectAppTemplateImport(raw);
++      });
+       ipcMain.handle('myagent:backup:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         const config = readBackupConfig(backupConfigPath());
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index a2dbe44..cd0d0fe 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -204,6 +204,15 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     unlock: () => invoke('myagent:access:unlock'),
+     touch: () => invoke('myagent:access:touch'),
+   },
++  myAppsTemplates: {
++    readyTemplates: () => invoke('myagent:myapps:readyTemplates'),
++    versions: (appId) => invoke('myagent:myapps:versions', appId),
++    saveVersion: (appId, snapshot) => invoke('myagent:myapps:saveVersion', appId, snapshot),
++    restoreVersion: (appId, versionId) =>
++      invoke('myagent:myapps:restoreVersion', appId, versionId),
++    exportTemplate: (app) => invoke('myagent:myapps:exportTemplate', app),
++    previewImport: (raw) => invoke('myagent:myapps:previewImport', raw),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/web/components/my-apps-templates.css b/src/web/components/my-apps-templates.css
+new file mode 100644
+index 0000000..9c277e2
+--- /dev/null
++++ b/src/web/components/my-apps-templates.css
+@@ -0,0 +1,227 @@
++/* TASK-2X: My apps templates panel. Light and dark themes use the shared tokens. */
++.mat-panel {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++  max-width: 920px;
++}
++
++.mat-panel h2 {
++  margin: 0;
++  font-size: 20px;
++  font-weight: 600;
++  line-height: 1.3;
++}
++
++.mat-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.mat-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px 18px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++}
++
++.mat-section h3 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.mat-section-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px 12px;
++}
++
++.mat-tag {
++  padding: 2px 8px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 11px;
++  line-height: 1.4;
++}
++
++.mat-hint {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.mat-ready-list,
++.mat-list {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.mat-ready-card {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px 12px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.mat-ready-icon {
++  font-size: 22px;
++  line-height: 1;
++}
++
++.mat-ready-info {
++  display: flex;
++  flex: 1 1 220px;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.mat-ready-info strong,
++.mat-row-info strong {
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++}
++
++.mat-ready-info span,
++.mat-row-info span {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.mat-ready-actions,
++.mat-row-actions,
++.mat-actions-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.mat-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px 12px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.mat-row-info {
++  display: flex;
++  flex: 1 1 220px;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.mat-preview-card {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 12px 14px;
++  border: 1px solid var(--accent-border);
++  border-radius: 12px;
++  background: var(--color-bg-subtle);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.mat-preview-card strong {
++  font-size: 14px;
++  font-weight: 600;
++}
++
++.mat-preview-meta {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.mat-chips {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.mat-chips li {
++  padding: 2px 8px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 999px;
++  background: var(--color-bg-page);
++  font-size: 12px;
++}
++
++.mat-warnings {
++  margin: 0;
++  padding-left: 18px;
++  color: var(--warning);
++  font-size: 12px;
++  line-height: 1.5;
++}
++
++.mat-field {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.mat-field select,
++.mat-field textarea {
++  width: 100%;
++  padding: 8px 10px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.mat-field textarea {
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++}
++
++.mat-panel button:focus-visible,
++.mat-panel select:focus-visible,
++.mat-panel textarea:focus-visible,
++.mat-panel input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++@media (max-width: 640px) {
++  .mat-section {
++    padding: 12px 12px;
++  }
++}
+diff --git a/src/web/components/my-apps-templates.tsx b/src/web/components/my-apps-templates.tsx
+new file mode 100644
+index 0000000..32ab19c
+--- /dev/null
++++ b/src/web/components/my-apps-templates.tsx
+@@ -0,0 +1,673 @@
++// TASK-2X: My apps undo, copy, share.
++// Ready offline templates, the last 10 versions with preview and one-click
++// restore, export without data, and a checked preview before import.
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import { Button, Notice } from '../ui/ui';
++import {
++  myAgentDesktop,
++  type MyAgentAppTemplate,
++  type MyAgentAppVersionEntry,
++  type MyAgentReadyAppTemplate,
++  type MyAgentTemplatePreview,
++  type MyAppSummary,
++} from '../lib/myagent-desktop';
++import './my-apps-templates.css';
++
++const TEMPLATE_FORMAT = 'myagent-app-template-v1';
++const LOCAL_TEMPLATES_KEY = 'myagent.local-app-templates';
++const CHECK_PREVIEW_LABEL = 'Check & preview';
++
++type SavedLocalTemplate = {
++  id: string;
++  name: string;
++  source: string;
++  savedAt: string;
++  template: MyAgentAppTemplate;
++};
++
++function localTemplates(): SavedLocalTemplate[] {
++  try {
++    const text = window.localStorage.getItem(LOCAL_TEMPLATES_KEY);
++    if (!text) return [];
++    const parsed = JSON.parse(text);
++    return Array.isArray(parsed) ? parsed : [];
++  } catch {
++    return [];
++  }
++}
++
++function saveLocalTemplates(list: SavedLocalTemplate[]) {
++  try {
++    window.localStorage.setItem(LOCAL_TEMPLATES_KEY, JSON.stringify(list.slice(0, 20)));
++  } catch {
++    // Local storage may be off; the template still shows in this window.
++  }
++}
++
++function formatWhen(value: string | null | undefined): string {
++  if (!value) return 'Unknown time';
++  const date = new Date(value);
++  if (Number.isNaN(date.getTime())) return 'Unknown time';
++  return date.toLocaleString();
++}
++
++function templateNames(template: MyAgentAppTemplate) {
++  const fields = Array.isArray(template.fields) ? template.fields : [];
++  const views = Array.isArray(template.views) ? template.views : [];
++  const actions = Array.isArray(template.actions) ? template.actions : [];
++  return { fields, views, actions };
++}
++
++function itemLabel(entry: Record<string, unknown>, fallback: string): string {
++  const label = entry.label ?? entry.name ?? entry.title ?? fallback;
++  return typeof label === 'string' && label ? label : fallback;
++}
++
++function wrapTemplate(template: MyAgentAppTemplate) {
++  return { format: TEMPLATE_FORMAT, template };
++}
++
++function downloadJson(name: string, json: string) {
++  try {
++    const blob = new Blob([json], { type: 'application/json' });
++    const url = URL.createObjectURL(blob);
++    const link = document.createElement('a');
++    link.href = url;
++    link.download = name;
++    link.click();
++    URL.revokeObjectURL(url);
++  } catch {
++    // The JSON stays visible in the panel for a manual copy.
++  }
++}
++
++export function MyAppsTemplates({ apps = [] }: { apps?: MyAppSummary[] }) {
++  const bridge = myAgentDesktop();
++  const [ready, setReady] = useState<MyAgentReadyAppTemplate[]>([]);
++  const [previewTemplate, setPreviewTemplate] = useState<MyAgentAppTemplate | null>(null);
++  const [previewTitle, setPreviewTitle] = useState('');
++  const [selectedAppId, setSelectedAppId] = useState('');
++  const [versions, setVersions] = useState<MyAgentAppVersionEntry[]>([]);
++  const [versionPreview, setVersionPreview] = useState<MyAgentAppVersionEntry | null>(null);
++  const [importRaw, setImportRaw] = useState('');
++  const [importPreview, setImportPreview] = useState<MyAgentTemplatePreview | null>(null);
++  const [importTemplate, setImportTemplate] = useState<MyAgentAppTemplate | null>(null);
++  const [importError, setImportError] = useState('');
++  const [exportJson, setExportJson] = useState('');
++  const [created, setCreated] = useState<SavedLocalTemplate[]>(() => localTemplates());
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const selectedApp = useMemo(
++    () => apps.find((app) => app.id === selectedAppId) || null,
++    [apps, selectedAppId],
++  );
++
++  useEffect(() => {
++    if (apps.length === 0) {
++      setSelectedAppId('');
++      return;
++    }
++    if (!apps.some((app) => app.id === selectedAppId)) {
++      setSelectedAppId(apps[0].id);
++    }
++  }, [apps, selectedAppId]);
++
++  useEffect(() => {
++    if (!bridge) return;
++    let active = true;
++    void (async () => {
++      try {
++        const answer = await bridge.myAppsTemplates?.readyTemplates();
++        if (!active || !mounted.current) return;
++        if (!answer?.ok || !Array.isArray(answer.templates)) {
++          setError(answer?.message || 'Ready templates could not be read.');
++          return;
++        }
++        setReady(answer.templates);
++      } catch (cause) {
++        if (!active || !mounted.current) return;
++        setError(
++          cause instanceof Error && cause.message
++            ? cause.message
++            : 'Ready templates could not be read.',
++        );
++      }
++    })();
++    return () => {
++      active = false;
++    };
++  }, [bridge]);
++
++  const loadVersions = useCallback(
++    async (appId: string) => {
++      if (!bridge || !appId) {
++        setVersions([]);
++        return;
++      }
++      try {
++        const answer = await bridge.myAppsTemplates?.versions(appId);
++        if (!mounted.current) return;
++        if (!answer?.ok) {
++          setError(answer?.message || 'Version history could not be read.');
++          setVersions([]);
++          return;
++        }
++        setVersions(Array.isArray(answer.versions) ? answer.versions : []);
++      } catch (cause) {
++        if (!mounted.current) return;
++        setError(
++          cause instanceof Error && cause.message
++            ? cause.message
++            : 'Version history could not be read.',
++        );
++        setVersions([]);
++      }
++    },
++    [bridge],
++  );
++
++  useEffect(() => {
++    setVersionPreview(null);
++    void loadVersions(selectedAppId);
++  }, [selectedAppId, loadVersions]);
++
++  async function checkTemplate(template: MyAgentAppTemplate) {
++    if (!bridge?.myAppsTemplates) return null;
++    return bridge.myAppsTemplates.previewImport(wrapTemplate(template));
++  }
++
++  async function createFromTemplate(template: MyAgentAppTemplate, source: string) {
++    if (busy) return;
++    setBusy('create');
++    setError('');
++    setNotice('');
++    try {
++      const checked = await checkTemplate(template);
++      if (!mounted.current) return;
++      if (!checked || !checked.ok) {
++        setError(checked && 'message' in checked ? checked.message : 'The template could not be checked.');
++        return;
++      }
++      const item: SavedLocalTemplate = {
++        id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
++        name: checked.template.name,
++        source,
++        savedAt: new Date().toISOString(),
++        template: checked.template,
++      };
++      const next = [item, ...created].slice(0, 20);
++      setCreated(next);
++      saveLocalTemplates(next);
++      setNotice(
++        source === 'ready'
++          ? `${item.name} was created locally from the ready template.`
++          : `${item.name} was imported into your local templates.`,
++      );
++      window.dispatchEvent(
++        new CustomEvent('myagent-app-template-created', {
++          detail: { template: checked.template, source },
++        }),
++      );
++    } catch (cause) {
++      if (!mounted.current) return;
++      setError(cause instanceof Error && cause.message ? cause.message : 'The template could not be created.');
++    } finally {
++      if (mounted.current) setBusy(null);
++    }
++  }
++
++  async function saveVersion() {
++    if (!bridge?.myAppsTemplates || !selectedApp || busy) return;
++    setBusy('save');
++    setError('');
++    setNotice('');
++    try {
++      const snapshot = {
++        name: selectedApp.name,
++        icon: selectedApp.icon || '📱',
++        description: selectedApp.description || '',
++      };
++      const answer = await bridge.myAppsTemplates.saveVersion(selectedApp.id, snapshot);
++      if (!mounted.current) return;
++      if (!answer.ok) {
++        setError(answer.message || 'The version could not be saved.');
++        return;
++      }
++      setVersions(Array.isArray(answer.versions) ? answer.versions : []);
++      setNotice('A new version is saved at the top of the history.');
++    } catch (cause) {
++      if (!mounted.current) return;
++      setError(cause instanceof Error && cause.message ? cause.message : 'The version could not be saved.');
++    } finally {
++      if (mounted.current) setBusy(null);
++    }
++  }
++
++  async function restoreVersion(entry: MyAgentAppVersionEntry) {
++    if (!bridge?.myAppsTemplates || !selectedApp || busy) return;
++    setBusy(`restore-${entry.versionId}`);
++    setError('');
++    setNotice('');
++    try {
++      const answer = await bridge.myAppsTemplates.restoreVersion(selectedApp.id, entry.versionId);
++      if (!mounted.current) return;
++      if (!answer.ok || !answer.template) {
++        setError(answer.message || 'That version could not be restored.');
++        return;
++      }
++      setVersionPreview(answer.version || entry);
++      setNotice(`Restored the version from ${formatWhen(entry.savedAt)}.`);
++      window.dispatchEvent(
++        new CustomEvent('myagent-app-version-restored', {
++          detail: {
++            appId: selectedApp.id,
++            versionId: entry.versionId,
++            template: answer.template,
++          },
++        }),
++      );
++    } catch (cause) {
++      if (!mounted.current) return;
++      setError(cause instanceof Error && cause.message ? cause.message : 'That version could not be restored.');
++    } finally {
++      if (mounted.current) setBusy(null);
++    }
++  }
++
++  async function exportWithoutData() {
++    if (!bridge?.myAppsTemplates || busy) return;
++    const source = selectedApp
++      ? {
++          name: selectedApp.name,
++          icon: selectedApp.icon || '📱',
++          description: selectedApp.description || '',
++        }
++      : previewTemplate;
++    if (!source) {
++      setError('Choose an app or preview a template first.');
++      return;
++    }
++    setBusy('export');
++    setError('');
++    setNotice('');
++    try {
++      const answer = await bridge.myAppsTemplates.exportTemplate(
++        source as unknown as Record<string, unknown>,
++      );
++      if (!mounted.current) return;
++      if (!answer.ok || !answer.exported) {
++        setError(answer.message || 'The template could not be exported.');
++        return;
++      }
++      const json = JSON.stringify(answer.exported, null, 2);
++      setExportJson(json);
++      let copied = false;
++      try {
++        if (navigator.clipboard?.writeText) {
++          await navigator.clipboard.writeText(json);
++          copied = true;
++        }
++      } catch {
++        copied = false;
++      }
++      if (!copied) downloadJson('my-app-template.json', json);
++      setNotice(
++        copied
++          ? 'Clean template copied. It has no personal items.'
++          : 'Clean template saved as a file. It has no personal items.',
++      );
++    } catch (cause) {
++      if (!mounted.current) return;
++      setError(cause instanceof Error && cause.message ? cause.message : 'The template could not be exported.');
++    } finally {
++      if (mounted.current) setBusy(null);
++    }
++  }
++
++  async function checkImport() {
++    if (!bridge?.myAppsTemplates || busy) return;
++    setImportError('');
++    setImportPreview(null);
++    setImportTemplate(null);
++    if (!importRaw.trim()) {
++      setImportError('Paste a template or choose a JSON file first.');
++      return;
++    }
++    setBusy('import-check');
++    try {
++      const answer = await bridge.myAppsTemplates.previewImport(importRaw);
++      if (!mounted.current) return;
++      if (!answer.ok) {
++        setImportError(answer.message || 'The template could not be checked.');
++        return;
++      }
++      setImportPreview(answer.preview);
++      setImportTemplate(answer.template);
++    } catch (cause) {
++      if (!mounted.current) return;
++      setImportError(cause instanceof Error && cause.message ? cause.message : 'The template could not be checked.');
++    } finally {
++      if (mounted.current) setBusy(null);
++    }
++  }
++
++  function chooseImportFile(file: File | null | undefined) {
++    if (!file) return;
++    setImportError('');
++    setImportPreview(null);
++    setImportTemplate(null);
++    const reader = new FileReader();
++    reader.onload = () => setImportRaw(typeof reader.result === 'string' ? reader.result : '');
++    reader.onerror = () => setImportError('The file could not be read.');
++    reader.readAsText(file);
++  }
++
++  async function importTemplateNow() {
++    if (!importTemplate || !importPreview || busy) return;
++    await createFromTemplate(importTemplate, 'import');
++  }
++
++  if (!bridge) {
++    return (
++      <section className="mat-panel" aria-labelledby="mat-heading" dir="auto">
++        <h2 id="mat-heading">My app templates</h2>
++        <Notice kind="info">Open this page in My Agent to use templates and versions.</Notice>
++      </section>
++    );
++  }
++
++  const previewParts = previewTemplate ? templateNames(previewTemplate) : null;
++  const versionParts = versionPreview ? templateNames(versionPreview.template) : null;
++
++  return (
++    <section className="mat-panel" aria-labelledby="mat-heading" dir="auto">
++      <h2 id="mat-heading">My app templates</h2>
++      <p className="mat-intro">
++        Start from a ready template, keep the last 10 versions of each app, export a clean template
++        without personal data, and check an imported file before you use it.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && <Notice kind="success">{notice}</Notice>}
++
++      <section className="mat-section" aria-labelledby="mat-ready-heading">
++        <div className="mat-section-head">
++          <h3 id="mat-ready-heading">Ready templates</h3>
++          <span className="mat-tag">Offline · no public store</span>
++        </div>
++        <p className="mat-hint">
++          These starter apps work offline on this PC. Preview one, then create it locally.
++        </p>
++        <ul className="mat-ready-list">
++          {ready.map((template) => (
++            <li key={template.id} className="mat-ready-card">
++              <span className="mat-ready-icon" aria-hidden="true">
++                {template.icon || '📱'}
++              </span>
++              <div className="mat-ready-info">
++                <strong>{template.name}</strong>
++                <span>{template.description}</span>
++              </div>
++              <div className="mat-ready-actions">
++                <Button
++                  type="button"
++                  variant="outline"
++                  size="sm"
++                  onClick={() => {
++                    setPreviewTemplate(template);
++                    setPreviewTitle(template.name);
++                  }}
++                >
++                  Preview
++                </Button>
++                <Button
++                  type="button"
++                  size="sm"
++                  disabled={busy !== null}
++                  onClick={() => void createFromTemplate(template, 'ready')}
++                >
++                  Create
++                </Button>
++              </div>
++            </li>
++          ))}
++        </ul>
++        {ready.length === 0 && <p className="mat-hint">Loading ready templates…</p>}
++        {previewTemplate && previewParts && (
++          <div className="mat-preview-card" aria-live="polite">
++            <strong>
++              {previewTemplate.icon || '📱'} {previewTemplate.name}
++            </strong>
++            <span>{previewTemplate.description}</span>
++            <span className="mat-preview-meta">
++              {previewTitle}: {previewParts.fields.length}{' '}
++              {previewParts.fields.length === 1 ? 'field' : 'fields'} ·{' '}
++              {previewParts.views.length} {previewParts.views.length === 1 ? 'view' : 'views'} ·{' '}
++              {previewParts.actions.length}{' '}
++              {previewParts.actions.length === 1 ? 'action' : 'actions'}
++            </span>
++            <ul className="mat-chips" aria-label="Fields">
++              {previewParts.fields.map((field, index) => (
++                <li key={`field-${index}`}>{itemLabel(field, `Field ${index + 1}`)}</li>
++              ))}
++            </ul>
++            <ul className="mat-chips" aria-label="Actions">
++              {previewParts.actions.map((action, index) => (
++                <li key={`action-${index}`}>{itemLabel(action, `Action ${index + 1}`)}</li>
++              ))}
++            </ul>
++          </div>
++        )}
++      </section>
++
++      {created.length > 0 && (
++        <section className="mat-section" aria-labelledby="mat-created-heading">
++          <h3 id="mat-created-heading">Created on this PC</h3>
++          <ul className="mat-list">
++            {created.map((entry) => (
++              <li key={entry.id} className="mat-row">
++                <div className="mat-row-info">
++                  <strong>{entry.name}</strong>
++                  <span>
++                    {entry.source === 'ready' ? 'Ready template' : 'Imported template'} ·{' '}
++                    {formatWhen(entry.savedAt)}
++                  </span>
++                </div>
++              </li>
++            ))}
++          </ul>
++        </section>
++      )}
++
++      <section className="mat-section" aria-labelledby="mat-versions-heading">
++        <div className="mat-section-head">
++          <h3 id="mat-versions-heading">Version history (last 10)</h3>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            disabled={!selectedApp || busy !== null}
++            onClick={() => void saveVersion()}
++          >
++            Save version
++          </Button>
++        </div>
++        {apps.length > 0 ? (
++          <label className="mat-field">
++            <span>App</span>
++            <select
++              value={selectedAppId}
++              onChange={(event) => setSelectedAppId(event.target.value)}
++            >
++              {apps.map((app) => (
++                <option key={app.id} value={app.id}>
++                  {app.name}
++                </option>
++              ))}
++            </select>
++          </label>
++        ) : (
++          <p className="mat-hint">Open or make a My app first to keep its versions.</p>
++        )}
++        {versions.length > 0 ? (
++          <ul className="mat-list">
++            {versions.map((entry, index) => (
++              <li key={entry.versionId} className="mat-row">
++                <div className="mat-row-info">
++                  <strong>{entry.summary}</strong>
++                  <span>
++                    Version {versions.length - index} · {formatWhen(entry.savedAt)}
++                  </span>
++                </div>
++                <div className="mat-row-actions">
++                  <Button
++                    type="button"
++                    variant="ghost"
++                    size="sm"
++                    onClick={() => setVersionPreview(entry)}
++                  >
++                    Preview
++                  </Button>
++                  <Button
++                    type="button"
++                    variant="outline"
++                    size="sm"
++                    disabled={busy !== null || !selectedApp}
++                    onClick={() => void restoreVersion(entry)}
++                  >
++                    Restore
++                  </Button>
++                </div>
++              </li>
++            ))}
++          </ul>
++        ) : (
++          selectedApp && <p className="mat-hint">No saved versions yet. Use Save version to keep one.</p>
++        )}
++        {versionPreview && versionParts && (
++          <div className="mat-preview-card" aria-live="polite">
++            <strong>
++              {versionPreview.template.icon || '📱'} {versionPreview.template.name}
++            </strong>
++            <span>{versionPreview.template.description}</span>
++            <span className="mat-preview-meta">
++              Saved {formatWhen(versionPreview.savedAt)} · {versionParts.fields.length}{' '}
++              {versionParts.fields.length === 1 ? 'field' : 'fields'} ·{' '}
++              {versionParts.actions.length}{' '}
++              {versionParts.actions.length === 1 ? 'action' : 'actions'}
++            </span>
++            <ul className="mat-chips" aria-label="Saved version fields">
++              {versionParts.fields.map((field, index) => (
++                <li key={`vfield-${index}`}>{itemLabel(field, `Field ${index + 1}`)}</li>
++              ))}
++            </ul>
++          </div>
++        )}
++      </section>
++
++      <section className="mat-section" aria-labelledby="mat-export-heading">
++        <h3 id="mat-export-heading">Export without data</h3>
++        <p className="mat-hint">
++          Copy a clean template with your app structure only. Entries, pictures, reminders and
++          personal items are removed.
++        </p>
++        <div className="mat-actions-row">
++          <Button
++            type="button"
++            variant="outline"
++            disabled={busy !== null || (!selectedApp && !previewTemplate)}
++            onClick={() => void exportWithoutData()}
++          >
++            Export without data
++          </Button>
++        </div>
++        {exportJson && (
++          <label className="mat-field">
++            <span>Clean template JSON</span>
++            <textarea readOnly rows={6} value={exportJson} dir="ltr" />
++          </label>
++        )}
++      </section>
++
++      <section className="mat-section" aria-labelledby="mat-import-heading">
++        <h3 id="mat-import-heading">Import template</h3>
++        <p className="mat-hint">
++          Paste a template JSON or choose a file, then run Check &amp; preview before Import.
++        </p>
++        <label className="mat-field">
++          <span>Template JSON</span>
++          <textarea
++            rows={5}
++            value={importRaw}
++            dir="ltr"
++            onChange={(event) => {
++              setImportRaw(event.target.value);
++              setImportPreview(null);
++              setImportTemplate(null);
++              setImportError('');
++            }}
++          />
++        </label>
++        <label className="mat-field">
++          <span>Choose a JSON file</span>
++          <input
++            type="file"
++            accept=".json,application/json"
++            onChange={(event) => chooseImportFile(event.target.files?.[0])}
++          />
++        </label>
++        {importError && <Notice kind="error">{importError}</Notice>}
++        <div className="mat-actions-row">
++          <Button
++            type="button"
++            variant="outline"
++            disabled={busy !== null || !importRaw.trim()}
++            onClick={() => void checkImport()}
++          >
++            {CHECK_PREVIEW_LABEL}
++          </Button>
++          <Button
++            type="button"
++            disabled={busy !== null || !importPreview || !importTemplate}
++            onClick={() => void importTemplateNow()}
++          >
++            Import
++          </Button>
++        </div>
++        {importPreview && (
++          <div className="mat-preview-card" aria-live="polite">
++            <strong>
++              {importPreview.icon || '📱'} {importPreview.name}
++            </strong>
++            {importPreview.description && <span>{importPreview.description}</span>}
++            <span className="mat-preview-meta">
++              {importPreview.fieldCount}{' '}
++              {importPreview.fieldCount === 1 ? 'field' : 'fields'} ·{' '}
++              {importPreview.actionCount}{' '}
++              {importPreview.actionCount === 1 ? 'action' : 'actions'}
++            </span>
++            {importPreview.warnings.length > 0 && (
++              <ul className="mat-warnings">
++                {importPreview.warnings.map((warning, index) => (
++                  <li key={`warn-${index}`}>{warning}</li>
++                ))}
++              </ul>
++            )}
++          </div>
++        )}
++      </section>
++    </section>
++  );
++}
++
++export default MyAppsTemplates;
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index a867a91..2c50e8f 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -162,6 +162,17 @@ export type MyAgentDesktopBridge = {
+     unlock(): Promise<MyAgentAccessAnswer>;
+     touch(): Promise<MyAgentAccessAnswer>;
+   };
++  myAppsTemplates?: {
++    readyTemplates(): Promise<MyAgentReadyTemplatesAnswer>;
++    versions(appId: string): Promise<MyAgentAppVersionsAnswer>;
++    saveVersion(
++      appId: string,
++      snapshot: Record<string, unknown>,
++    ): Promise<MyAgentAppVersionsAnswer>;
++    restoreVersion(appId: string, versionId: string): Promise<MyAgentAppRestoreAnswer>;
++    exportTemplate(app: Record<string, unknown>): Promise<MyAgentTemplateExportAnswer>;
++    previewImport(raw: string | Record<string, unknown>): Promise<MyAgentTemplateImportAnswer>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -488,6 +499,71 @@ export type MyAgentAccessAnswer = {
+   message?: string;
+ };
+ 
++export type MyAgentAppTemplate = {
++  name: string;
++  icon: string;
++  description: string;
++  fields: Array<Record<string, unknown>>;
++  views: Array<Record<string, unknown>>;
++  actions: Array<Record<string, unknown>>;
++};
++
++export type MyAgentReadyAppTemplate = MyAgentAppTemplate & { id: string };
++
++export type MyAgentAppVersionEntry = {
++  versionId: string;
++  appId: string;
++  savedAt: string;
++  summary: string;
++  template: MyAgentAppTemplate;
++};
++
++export type MyAgentAppTemplateExport = {
++  format: string;
++  exportedAt: string;
++  template: MyAgentAppTemplate;
++};
++
++export type MyAgentReadyTemplatesAnswer = {
++  ok: boolean;
++  templates?: MyAgentReadyAppTemplate[];
++  message?: string;
++};
++
++export type MyAgentAppVersionsAnswer = {
++  ok: boolean;
++  versions?: MyAgentAppVersionEntry[];
++  version?: MyAgentAppVersionEntry;
++  message?: string;
++};
++
++export type MyAgentAppRestoreAnswer = {
++  ok: boolean;
++  version?: MyAgentAppVersionEntry;
++  template?: MyAgentAppTemplate;
++  message?: string;
++};
++
++export type MyAgentTemplateExportAnswer = {
++  ok: boolean;
++  exported?: MyAgentAppTemplateExport;
++  message?: string;
++};
++
++export type MyAgentTemplatePreview = {
++  name: string;
++  icon: string;
++  description: string;
++  fieldCount: number;
++  actionCount: number;
++  strippedDataCount: number;
++  warnings: string[];
++};
++
++export type MyAgentTemplateImportAnswer =
++  | { ok: true; preview: MyAgentTemplatePreview; template: MyAgentAppTemplate }
++  | { ok: false; message: string };
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+diff --git a/src/web/pages/library.tsx b/src/web/pages/library.tsx
+index dc5429c..70befea 100644
+--- a/src/web/pages/library.tsx
++++ b/src/web/pages/library.tsx
+@@ -7,6 +7,7 @@ import { Button, Notice, Toggle, ToggleGroup } from '../ui/ui';
+ import { myAgentDesktop } from '../lib/myagent-desktop';
+ import { loadMyApps, openMyApp, pinMyApp, useMyApps, type MyApp } from '../lib/my-apps';
+ import { navigate } from '../lib/navigation';
++import { MyAppsTemplates } from '../components/my-apps-templates';
+ import './my-apps.css';
+ import './library.css';
+ 
+@@ -259,6 +260,7 @@ export function Library({
+           {tabs}
+           {openBar}
+           {appTiles}
++          <MyAppsTemplates apps={apps} />
+         </div>
+       </div>
+     );
+diff --git a/src/web/pages/my-apps.tsx b/src/web/pages/my-apps.tsx
+index 2c2fe29..46fa92e 100644
+--- a/src/web/pages/my-apps.tsx
++++ b/src/web/pages/my-apps.tsx
+@@ -3,6 +3,7 @@ import { Button, Notice } from '../ui/ui';
+ import { navigate } from '../lib/navigation';
+ import { myAgentDesktop, type MyAppSummary, type MyAppsList } from '../lib/myagent-desktop';
+ import { openMyApp } from '../lib/my-apps';
++import { MyAppsTemplates } from '../components/my-apps-templates';
+ import './my-apps.css';
+ 
+ function errorText(cause: unknown, fallback: string) {
+@@ -150,6 +151,8 @@ export function MyApps() {
+           })}
+         </ul>
+       )}
++
++      <MyAppsTemplates apps={apps} />
+     </section>
+   );
+ }
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 3fb9925..4a565bb 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -1,5 +1,15 @@
+ import { plainText } from '../shared/plain-text';
+-import { lazy, Suspense, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
++import {
++  lazy,
++  Suspense,
++  type ComponentType,
++  type LazyExoticComponent,
++  type ReactNode,
++  useEffect,
++  useMemo,
++  useRef,
++  useState,
++} from 'react';
+ import { ArrowLeft } from './ui/common-icons';
+ import { ChatTop, BotNav, PanelProvider, NewBotDialog, Toasts, newBot } from './components/bots';
+ import {
+@@ -34,32 +44,31 @@ import { resolveBrowserRegion, setDateFormat } from './lib/date-format';
+ import { useBrowserTimeZone } from './hooks/use-browser-time-zone';
+ import { subscribeDesktopFocusMessage } from './lib/desktop';
+ 
+-const Chat = lazy(() => import('./pages/chat').then((m) => ({ default: m.Chat })));
+-const BotChat = lazy(() => import('./pages/bot-chat').then((m) => ({ default: m.BotChat })));
+-const NewChatRoute = lazy(() =>
+-  import('./pages/new-chat-route').then((m) => ({ default: m.NewChatRoute })),
+-);
+-const Apps = lazy(() => import('./pages/apps').then((m) => ({ default: m.Apps })));
+-const Channels = lazy(() => import('./pages/channels').then((m) => ({ default: m.Channels })));
+-const Phones = lazy(() => import('./pages/phones').then((m) => ({ default: m.Phones })));
+-const Library = lazy(() => import('./pages/library').then((m) => ({ default: m.Library })));
+-const Scheduled = lazy(() => import('./pages/tasks').then((m) => ({ default: m.Scheduled })));
+-const TasksReminders = lazy(() =>
+-  import('./pages/tasks-reminders').then((m) => ({ default: m.TasksReminders })),
+-);
+-const SearchPage = lazy(() =>
+-  import('./pages/search').then((m) => ({ default: m.SearchPage })),
+-);
++function lazyNamed<M, K extends keyof M>(
++  load: () => Promise<M>,
++  name: K,
++): LazyExoticComponent<Extract<M[K], ComponentType<any>>> {
++  return lazy(() =>
++    load().then((module) => ({
++      default: module[name] as Extract<M[K], ComponentType<any>>,
++    })),
++  );
++}
++
++const Chat = lazyNamed(() => import('./pages/chat'), 'Chat');
++const BotChat = lazyNamed(() => import('./pages/bot-chat'), 'BotChat');
++const NewChatRoute = lazyNamed(() => import('./pages/new-chat-route'), 'NewChatRoute');
++const Apps = lazyNamed(() => import('./pages/apps'), 'Apps');
++const Channels = lazyNamed(() => import('./pages/channels'), 'Channels');
++const Phones = lazyNamed(() => import('./pages/phones'), 'Phones');
++const Library = lazyNamed(() => import('./pages/library'), 'Library');
++const Scheduled = lazyNamed(() => import('./pages/tasks'), 'Scheduled');
++const TasksReminders = lazyNamed(() => import('./pages/tasks-reminders'), 'TasksReminders');
++const SearchPage = lazyNamed(() => import('./pages/search'), 'SearchPage');
+ const PeoplePage = lazy(() => import('./pages/people'));
+-const BackupSettings = lazy(() =>
+-  import('./pages/backup').then((m) => ({ default: m.BackupSettings })),
+-);
+-const QuickBarSettings = lazy(() =>
+-  import('./pages/quick-bar').then((m) => ({ default: m.QuickBarSettings })),
+-);
+-const CalmSettings = lazy(() =>
+-  import('./components/calm-settings').then((m) => ({ default: m.CalmSettings })),
+-);
++const BackupSettings = lazyNamed(() => import('./pages/backup'), 'BackupSettings');
++const QuickBarSettings = lazyNamed(() => import('./pages/quick-bar'), 'QuickBarSettings');
++const CalmSettings = lazyNamed(() => import('./components/calm-settings'), 'CalmSettings');
+ const AccessTimerSettings = lazy(() =>
+   import('./components/access-timer-settings').then((m) => ({
+     default: m.AccessTimerSettings,
+@@ -68,9 +77,7 @@ const AccessTimerSettings = lazy(() =>
+ const AccessPausedBanner = lazy(() =>
+   import('./components/access-paused-banner').then((m) => ({ default: m.AccessPausedBanner })),
+ );
+-const PreparedWork = lazy(() =>
+-  import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+-);
++const PreparedWork = lazyNamed(() => import('./pages/prepared'), 'PreparedWork');
+ const MeetNods = lazy(() => import('./components/meet-nods'));
+ 
+ function useSavedDateFormat() {

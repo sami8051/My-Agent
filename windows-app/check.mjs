@@ -526,6 +526,7 @@ const myagentParts = [
   'calm-prefs.mjs',
   'people-privacy.mjs',
   'access-timer.mjs',
+  'my-apps-versions.mjs',
   join('miniapps', 'server.mjs'),
 ];
 for (const part of myagentParts) {
