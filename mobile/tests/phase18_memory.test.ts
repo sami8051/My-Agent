@@ -856,18 +856,18 @@ test('memory screen confirms destructive actions and previews added skills first
   assert.equal(memory.includes('onPress={() => void runImport('), false);
 });
 
-test('version is 1.9.4 (versionCode 44) in package.json, app.json, build.gradle and the pinned tests', () => {
+test('version is 1.9.5 (versionCode 45) in package.json, app.json, build.gradle and the pinned tests', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string; dependencies: Record<string, string> };
-  assert.equal(pkg.version, '1.9.4');
+  assert.equal(pkg.version, '1.9.5');
   assert.equal('expo-document-picker' in pkg.dependencies, true);
   assert.equal('expo-sharing' in pkg.dependencies, true);
   assert.equal('expo-file-system' in pkg.dependencies, true);
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.4');
-  assert.equal(appJson.expo.android.versionCode, 44);
+  assert.equal(appJson.expo.version, '1.9.5');
+  assert.equal(appJson.expo.android.versionCode, 45);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 44'));
-  assert.ok(gradle.includes('versionName "1.9.4"'));
+  assert.ok(gradle.includes('versionCode 45'));
+  assert.ok(gradle.includes('versionName "1.9.5"'));
   for (const file of [
     'tests/phase19t.test.ts',
     'tests/phase19w.test.ts',
@@ -876,7 +876,7 @@ test('version is 1.9.4 (versionCode 44) in package.json, app.json, build.gradle 
     'tests/phase18_channels.test.ts',
   ]) {
     const source = read(file);
-    assert.ok(source.includes('1.9.4'), `${file} pins version 1.9.4`);
-    assert.ok(source.includes('44'), `${file} pins versionCode 44`);
+    assert.ok(source.includes('1.9.5'), `${file} pins version 1.9.5`);
+    assert.ok(source.includes('45'), `${file} pins versionCode 45`);
   }
 });

@@ -850,6 +850,20 @@ function SettingsContent() {
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Phone tools</Heading>
+          <Secondary>Calendar, alarms and Health Connect (off by default)</Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Phone tools"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/phone-tools')}
+              accessibilityHint="Opens Calendar, alarms and Health Connect switches and recent activity"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>Channels</Heading>
           <Secondary>{channelsLine}</Secondary>
           <View style={{ flexDirection: 'row' }}>
