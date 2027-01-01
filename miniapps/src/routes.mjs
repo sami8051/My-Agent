@@ -14,6 +14,7 @@ import { createToolboxService } from './toolbox-service.mjs';
 import { createHandoffService } from './handoff.mjs';
 import { createObsidianService } from './obsidian.mjs';
 import { createTriggersService } from './triggers.mjs';
+import { createComputerAuditService } from './computer-audit.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAITERS = 20;
@@ -306,6 +307,7 @@ export function createRoutes({ store, settings, signal, media }) {
   const handoffs = createHandoffService({ store });
   const obsidian = createObsidianService({ store });
   const triggers = createTriggersService(store.db);
+  const computerAudit = createComputerAuditService(store.db);
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
@@ -611,6 +613,54 @@ export function createRoutes({ store, settings, signal, media }) {
     return sendJson(res, 200, { event });
   }
 
+  async function handleComputerApi(req, res, url, parts, method) {
+    if (parts.length === 3 && parts[2] === 'audit') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const limitText = url.searchParams.get('limit');
+        let limit = 100;
+        if (limitText !== null) {
+          if (!/^\d+$/.test(limitText)) throw new AppError(400, 'limit must be a whole number from 1 to 500.');
+          limit = Number(limitText);
+        }
+        const app = url.searchParams.get('app');
+        const entries = computerAudit.listAudit({ limit, app });
+        return sendJson(res, 200, { entries, count: entries.length });
+      }
+      const body = await readJson(req, [
+        'app', 'action', 'summary', 'approvedBy', 'hasScreenshot', 'screenshotId', 'isPasswordField', 'at',
+      ]);
+      const entry = computerAudit.recordAudit(body);
+      return sendJson(res, 201, { entry });
+    }
+    if (parts.length === 4 && parts[2] === 'audit' && parts[3] === 'prune') {
+      requireMethod(method, ['POST']);
+      await readJsonOptional(req, []);
+      const cleared = computerAudit.pruneExpiredScreenshots();
+      return sendJson(res, 200, { ok: true, cleared });
+    }
+    if (parts.length === 3 && parts[2] === 'skills') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const skills = computerAudit.listTaughtSkills();
+        return sendJson(res, 200, { skills, count: skills.length });
+      }
+      const body = await readJson(req, ['name', 'description', 'steps', 'durationMs']);
+      const saved = computerAudit.saveTaughtSkill(body);
+      return sendJson(res, 201, { skill: saved.skill, warnings: saved.warnings });
+    }
+    if (parts.length === 4 && parts[2] === 'skills') {
+      requireMethod(method, ['PATCH', 'DELETE']);
+      const id = parts[3];
+      if (method === 'DELETE') {
+        return sendJson(res, 200, computerAudit.deleteTaughtSkill(id));
+      }
+      const body = await readJson(req, ['name', 'description', 'markdown', 'steps']);
+      return sendJson(res, 200, { skill: computerAudit.updateTaughtSkill(id, body) });
+    }
+    throw new AppError(404, 'Not found.');
+  }
+
   async function handleObsidianApi(req, res, parts, method) {
     if (parts.length === 3 && parts[2] === 'settings') {
       requireMethod(method, ['GET', 'PATCH']);
@@ -649,6 +699,10 @@ export function createRoutes({ store, settings, signal, media }) {
 
     if (parts.length >= 2 && parts[1] === 'triggers') {
       return handleTriggersApi(req, res, url, parts, method);
+    }
+
+    if (parts.length >= 2 && parts[1] === 'computer') {
+      return handleComputerApi(req, res, url, parts, method);
     }
 
     if (parts.length === 2 && parts[1] === 'shared-settings') {

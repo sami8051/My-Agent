@@ -14,6 +14,7 @@ import { createToolboxService } from './toolbox-service.mjs';
 import { createHandoffService, MAX_HANDOFF_DEPTH } from './handoff.mjs';
 import { createObsidianService, MAX_SEARCH_RESULTS } from './obsidian.mjs';
 import { createTriggersService } from './triggers.mjs';
+import { createComputerAuditService, MAX_TEACH_STEPS, REDACTED_PASSWORD_STEP } from './computer-audit.mjs';
 
 const KNOWN_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const NEWEST_VERSION = KNOWN_VERSIONS[0];
@@ -793,6 +794,45 @@ export const TOOLS = [
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
+  {
+    name: 'computer_audit_list',
+    description: 'Read the computer use audit log, newest first: app, action, summary, approvedBy, hasScreenshot, screenshotId and isPasswordField. Password and secret fields never keep a screenshot and never store typed text. Screenshots are kept for 7 days. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'How many entries to return, 1 to 200. Default 50.' },
+        app: { type: 'string', maxLength: 120, description: 'Only entries for this app name.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'teach_skill_compile',
+    description: `Compile recorded computer steps from "show it once" into an editable Markdown skill and save it. The recording has at most 10 minutes and ${MAX_TEACH_STEPS} steps. Password and secret field steps never keep typed text: they become "${REDACTED_PASSWORD_STEP}" with no screenshot. The Markdown lists each step and ends with a safety note: sending, paying and deleting still ask for approval, and password steps are always typed by the owner.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Name of the skill, 1 to 80 characters.' },
+        description: { type: 'string', maxLength: 500, description: 'Short description of what the skill does, at most 500 characters.' },
+        steps: {
+          type: 'array',
+          description: 'Recorded steps, oldest first. Each step has action, optional app, target, text or value, fieldType, isPasswordField and screenshot.',
+          items: { type: 'object', description: 'One recorded step.' },
+        },
+        durationMs: { type: 'number', minimum: 0, description: 'Length of the recording in milliseconds. At most 10 minutes; longer sessions are cut safely with a warning.' },
+      },
+      required: ['name', 'steps'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'teach_skill_list',
+    description: 'List saved taught skills from "show it once", newest first, with id, name, description, editable Markdown, steps, durationMs and times. Read only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
 ];
 
 /**
@@ -869,6 +909,7 @@ export function createMcp({ store, signal, media }) {
   const handoffs = createHandoffService({ store });
   const obsidian = createObsidianService({ store });
   const triggers = createTriggersService(store.db);
+  const computerAudit = createComputerAuditService(store.db);
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
   /** @param {any} app */
@@ -1538,6 +1579,38 @@ export function createMcp({ store, signal, media }) {
       const limit = args.limit === undefined ? 50 : wholeNumber(args.limit, 'limit', 1, 200);
       const events = triggers.listEvents(triggerId, limit);
       return { count: events.length, events };
+    },
+
+    computer_audit_list(args) {
+      rejectUnknown(args, ['limit', 'app']);
+      const limit = args.limit === undefined ? 50 : wholeNumber(args.limit, 'limit', 1, 200);
+      let app = null;
+      if (args.app !== undefined && args.app !== null) {
+        if (typeof args.app !== 'string' || args.app.trim() === '') {
+          throw new AppError(400, 'app must be the name of an app, 1 to 120 characters.');
+        }
+        if (args.app.length > 120) throw new AppError(400, 'app must be at most 120 characters.');
+        app = args.app.trim();
+      }
+      const entries = computerAudit.listAudit({ limit, app });
+      return { count: entries.length, entries };
+    },
+
+    teach_skill_compile(args) {
+      rejectUnknown(args, ['name', 'description', 'steps', 'durationMs']);
+      const saved = computerAudit.saveTaughtSkill({
+        name: args.name,
+        description: args.description,
+        steps: args.steps,
+        durationMs: args.durationMs,
+      });
+      return { skill: saved.skill, warnings: saved.warnings };
+    },
+
+    teach_skill_list(args) {
+      rejectUnknown(args, []);
+      const skills = computerAudit.listTaughtSkills();
+      return { count: skills.length, skills };
     },
   };
 
