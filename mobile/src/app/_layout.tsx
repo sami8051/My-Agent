@@ -1,12 +1,19 @@
 import React, { useEffect } from 'react';
 import { View } from 'react-native';
-import { Stack, router } from 'expo-router';
+import { Stack, router, usePathname } from 'expo-router';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Notifications from 'expo-notifications';
 import '../notifications/background';
 import { claimNotificationResponseToken, handleReminderNotificationResponse } from '../notifications';
 import { notificationResponseToken } from '../lib/reminder-press.ts';
 import { paymentRequestIdFromLink } from '../lib/payments.ts';
+import {
+  consumePendingShare,
+  getActiveShare,
+  normalizeIncomingShare,
+  setActiveShare,
+  subscribeShareEvents,
+} from '../lib/share-target';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import * as SystemUI from 'expo-system-ui';
@@ -63,6 +70,7 @@ export default function RootLayout() {
         <ThemeProvider>
           <AppProvider>
             <NotificationTaps />
+            <ShareIntake />
             <View style={{ flex: 1 }}>
               <SideMenuProvider>
                 <RootNavigator />
@@ -76,6 +84,46 @@ export default function RootLayout() {
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
+}
+
+/** Takes a share from Android and opens the calm share screen (TASK-19-SHARE). */
+function ShareIntake() {
+  const { sessionReady } = useApp();
+  const pathname = usePathname();
+
+  useEffect(() => {
+    const handle = (raw: unknown) => {
+      const share = normalizeIncomingShare(raw);
+      if (!share) return;
+      setActiveShare(share);
+      router.push('/share');
+    };
+    return subscribeShareEvents(handle);
+  }, []);
+
+  // Read a share that started the app (or arrived before the session was ready).
+  useEffect(() => {
+    let cancelled = false;
+    void consumePendingShare().then((payload) => {
+      if (cancelled) return;
+      const share = normalizeIncomingShare(payload);
+      if (!share) return;
+      setActiveShare(share);
+      router.push('/share');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionReady]);
+
+  // A share kept while signed out opens as soon as the owner is connected.
+  useEffect(() => {
+    if (!sessionReady || pathname !== '/') return;
+    if (!getActiveShare()) return;
+    router.push('/share');
+  }, [sessionReady, pathname]);
+
+  return null;
 }
 
 /** Tapping a reminder opens its app (or the main chat); tapping a message opens that chat. */
