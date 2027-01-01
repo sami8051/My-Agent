@@ -41,6 +41,7 @@ const TOOL_NAMES = [
   'computer_audit_list', 'teach_skill_compile', 'teach_skill_list',
   'space_profile_list', 'space_share_grant', 'space_share_revoke', 'space_shared_with_me',
   'peer_agent_send', 'peer_agent_inbox',
+  'shared_space_create', 'shared_space_list', 'shared_space_invite', 'shared_space_post',
 ];
 
 test('MCP handshake: initialize, notifications, ping and instructions', async () => {
@@ -101,7 +102,7 @@ test('tools/list has every tool with descriptions, closed schemas and hints', as
   assert.equal(res.status, 200);
   const tools = res.body.result.tools;
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [...TOOL_NAMES].sort());
-  assert.equal(tools.length, 57);
+  assert.equal(tools.length, 61);
   for (const tool of tools) {
     assert.equal(typeof tool.description, 'string');
     assert.ok(tool.description.length > 20, `${tool.name} needs a description`);

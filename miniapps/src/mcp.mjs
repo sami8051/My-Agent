@@ -921,6 +921,72 @@ export const TOOLS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: 'shared_space_create',
+    description: 'Create a Meta Muse-style Shared Space owned by one profile. Give name and optional description. Members get one of three roles: can_view (view only), can_use (view, add and check items, post notes and files, propose external actions) or can_edit_code (also edit app code and structure). Only the owner can manage members or delete the space. Returns the shared space.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Name of the shared space, 1 to 120 characters.' },
+        description: { type: 'string', description: 'Short description of the shared space, up to 2000 characters.' },
+        ownerProfileId: { type: 'string', description: 'Profile that owns the shared space. Default owner.' },
+        profileId: { type: 'string', description: 'Alias for ownerProfileId.' },
+        actorProfileId: { type: 'string', description: 'Alias for ownerProfileId.' },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'shared_space_list',
+    description: 'List the Shared Spaces a profile owns or belongs to, with role (owner, can_view, can_use or can_edit_code), memberCount and itemCount. Give profileId or actorProfileId; default owner. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile whose Shared Spaces are listed. Default owner.' },
+        actorProfileId: { type: 'string', description: 'Alias for profileId.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'shared_space_invite',
+    description: 'Invite a profile to a Shared Space and give it a role: can_view, can_use (default) or can_edit_code. Only the space owner can invite members. Membership never grants another profile access to personal credentials, Gmail, Calendar or Vault. Returns the new member.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spaceId: { type: 'string', description: 'Id of the Shared Space from shared_space_create or shared_space_list.' },
+        targetProfileId: { type: 'string', description: 'Profile to invite, such as member-....' },
+        memberProfileId: { type: 'string', description: 'Alias for targetProfileId.' },
+        role: { type: 'string', enum: ['can_view', 'can_use', 'can_edit_code'], description: 'can_view, can_use (default) or can_edit_code.' },
+        actorProfileId: { type: 'string', description: 'Profile that invites the member. Must be the space owner. Default owner.' },
+        profileId: { type: 'string', description: 'Alias for actorProfileId.' },
+      },
+      required: ['spaceId', 'targetProfileId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'shared_space_post',
+    description: 'Post an item to a Shared Space: a note, a file or a my_app item. A can_view member cannot post. A can_use member can post notes and files but not app code. Only the owner or a can_edit_code member can post a my_app item. Returns the new shared space item.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spaceId: { type: 'string', description: 'Id of the Shared Space from shared_space_create or shared_space_list.' },
+        kind: { type: 'string', enum: ['my_app', 'note', 'file'], description: 'my_app, note (default) or file.' },
+        title: { type: 'string', description: 'Title of the shared item, 1 to 200 characters.' },
+        content: { type: 'string', description: 'Content of the shared item, at most 200 KB of text.' },
+        actorProfileId: { type: 'string', description: 'Profile that posts the item. Default owner.' },
+        profileId: { type: 'string', description: 'Alias for actorProfileId.' },
+      },
+      required: ['spaceId', 'title'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
 ];
 
 /**
@@ -1752,6 +1818,46 @@ export function createMcp({ store, signal, media }) {
         limit: args.limit,
       });
       return { profileId, count: messages.length, messages };
+    },
+
+    shared_space_create(args) {
+      rejectUnknown(args, ['name', 'description', 'ownerProfileId', 'profileId', 'actorProfileId']);
+      const space = spaces.createSharedSpace({
+        name: args.name,
+        description: args.description,
+        ownerProfileId: args.ownerProfileId ?? args.profileId ?? args.actorProfileId,
+      });
+      return { space };
+    },
+
+    shared_space_list(args) {
+      rejectUnknown(args, ['profileId', 'actorProfileId']);
+      const profileId = args.profileId ?? args.actorProfileId ?? 'owner';
+      const list = spaces.listSharedSpaces(profileId);
+      return { profileId, count: list.length, spaces: list };
+    },
+
+    shared_space_invite(args) {
+      rejectUnknown(args, ['spaceId', 'targetProfileId', 'memberProfileId', 'role', 'actorProfileId', 'profileId']);
+      const member = spaces.inviteSharedSpaceMember({
+        spaceId: args.spaceId,
+        actorProfileId: args.actorProfileId ?? args.profileId,
+        targetProfileId: args.targetProfileId ?? args.memberProfileId,
+        role: args.role,
+      });
+      return { member };
+    },
+
+    shared_space_post(args) {
+      rejectUnknown(args, ['spaceId', 'kind', 'title', 'content', 'actorProfileId', 'profileId']);
+      const item = spaces.postSharedSpaceItem({
+        spaceId: args.spaceId,
+        actorProfileId: args.actorProfileId ?? args.profileId,
+        kind: args.kind,
+        title: args.title,
+        content: args.content,
+      });
+      return { item };
     },
   };
 

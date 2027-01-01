@@ -697,6 +697,106 @@ export function createRoutes({ store, settings, signal, media }) {
       return value;
     };
 
+    if (parts[2] === 'shared') {
+      const actorFromQuery = queryOne('actorProfileId', 'profileId');
+      if (parts.length === 3) {
+        requireMethod(method, ['GET', 'POST']);
+        if (method === 'GET') {
+          const profileId = actorFromQuery ?? 'owner';
+          const sharedSpaces = spaces.listSharedSpaces(profileId);
+          return sendJson(res, 200, { profileId, spaces: sharedSpaces, count: sharedSpaces.length });
+        }
+        const body = await readJson(req, ['name', 'description', 'profileId', 'actorProfileId', 'ownerProfileId']);
+        const space = spaces.createSharedSpace({
+          ownerProfileId: body.ownerProfileId ?? body.profileId ?? body.actorProfileId,
+          name: body.name,
+          description: body.description,
+        });
+        return sendJson(res, 201, { space });
+      }
+      if (parts.length === 4) {
+        requireMethod(method, ['DELETE']);
+        const body = await readJsonOptional(req, ['actorProfileId', 'profileId', 'ownerProfileId']);
+        const actorProfileId = actorFromQuery ?? body.actorProfileId ?? body.profileId ?? body.ownerProfileId ?? 'owner';
+        const space = spaces.deleteSharedSpace(parts[3], actorProfileId);
+        return sendJson(res, 200, { ok: true, space });
+      }
+      if (parts.length === 5 && parts[4] === 'members') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['actorProfileId', 'profileId', 'targetProfileId', 'memberProfileId', 'role']);
+        const member = spaces.inviteSharedSpaceMember({
+          spaceId: parts[3],
+          actorProfileId: body.actorProfileId ?? body.profileId ?? 'owner',
+          targetProfileId: body.targetProfileId ?? body.memberProfileId,
+          role: body.role,
+        });
+        return sendJson(res, 201, { member });
+      }
+      if (parts.length === 6 && parts[4] === 'members') {
+        requireMethod(method, ['PATCH', 'DELETE']);
+        if (method === 'PATCH') {
+          const body = await readJson(req, ['actorProfileId', 'profileId', 'role']);
+          const member = spaces.updateSharedSpaceMember({
+            spaceId: parts[3],
+            actorProfileId: actorFromQuery ?? body.actorProfileId ?? body.profileId ?? 'owner',
+            targetProfileId: parts[5],
+            role: body.role,
+          });
+          return sendJson(res, 200, { member });
+        }
+        const body = await readJsonOptional(req, ['actorProfileId', 'profileId']);
+        const actorProfileId = actorFromQuery ?? body.actorProfileId ?? body.profileId ?? 'owner';
+        const removed = spaces.removeSharedSpaceMember({
+          spaceId: parts[3],
+          actorProfileId,
+          targetProfileId: parts[5],
+        });
+        return sendJson(res, 200, { ok: true, removed });
+      }
+      if (parts.length === 5 && parts[4] === 'items') {
+        requireMethod(method, ['GET', 'POST']);
+        if (method === 'GET') {
+          const profileId = actorFromQuery ?? 'owner';
+          const items = spaces.listSharedSpaceItems(parts[3], profileId);
+          return sendJson(res, 200, { spaceId: parts[3], profileId, items, count: items.length });
+        }
+        const body = await readJson(req, ['actorProfileId', 'profileId', 'kind', 'title', 'content']);
+        const item = spaces.postSharedSpaceItem({
+          spaceId: parts[3],
+          actorProfileId: body.actorProfileId ?? body.profileId ?? 'owner',
+          kind: body.kind,
+          title: body.title,
+          content: body.content,
+        });
+        return sendJson(res, 201, { item });
+      }
+      if (parts.length === 6 && parts[4] === 'items') {
+        requireMethod(method, ['PATCH']);
+        const body = await readJson(req, ['actorProfileId', 'profileId', 'title', 'content']);
+        const item = spaces.updateSharedSpaceItem({
+          spaceId: parts[3],
+          itemId: parts[5],
+          actorProfileId: body.actorProfileId ?? body.profileId ?? 'owner',
+          title: body.title,
+          content: body.content,
+        });
+        return sendJson(res, 200, { item });
+      }
+      if (parts.length === 5 && parts[4] === 'proposals') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['actorProfileId', 'profileId', 'targetProfileId', 'summary', 'title']);
+        const proposal = spaces.proposeSharedSpaceAction({
+          spaceId: parts[3],
+          actorProfileId: body.actorProfileId ?? body.profileId ?? 'owner',
+          targetProfileId: body.targetProfileId,
+          summary: body.summary,
+          title: body.title,
+        });
+        return sendJson(res, 201, { proposal, item: proposal });
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
     if (parts.length === 3 && parts[2] === 'profiles') {
       requireMethod(method, ['GET', 'POST']);
       if (method === 'GET') {
