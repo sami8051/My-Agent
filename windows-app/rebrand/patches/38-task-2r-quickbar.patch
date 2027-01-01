@@ -1,0 +1,1089 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -5,6 +5,7 @@
+   clipboard,
+   desktopCapturer,
+   dialog,
++  globalShortcut,
+   ipcMain,
+   Menu,
+   nativeImage,
+@@ -105,6 +106,14 @@
+   readBackupConfig,
+   saveBackupConfig,
+ } from './myagent/backup.mjs';
++import {
++  DEFAULT_SHORTCUT_LABEL,
++  validateShortcut,
++  readQuickBarConfig,
++  saveQuickBarConfig,
++  validateCropRect,
++  buildQuickBarHtml,
++} from './myagent/quick-bar.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -426,6 +435,9 @@
+ let myAppViewState;
+ let phoneCodeWindow;
+ let phoneCodeTimer;
++let quickBarWindow;
++let quickBarShortcut = '';
++let quickBarRegistrationError = '';
+ let pendingPagePath;
+ let appSessionGuardsApplied = false;
+ const guardedCodeSessions = new Set();
+@@ -1477,6 +1489,15 @@
+   );
+ }
+ 
++function isQuickBar(event) {
++  return Boolean(
++    quickBarWindow &&
++      !quickBarWindow.isDestroyed() &&
++      event.sender === quickBarWindow.webContents &&
++      event.senderFrame === event.sender.mainFrame,
++  );
++}
++
+ function isTrustedAppFrame(sender, details) {
+   return Boolean(
+     engineBound &&
+@@ -2958,6 +2979,333 @@
+   });
+ }
+ 
++const QUICK_BAR_WIDTH = 460;
++const QUICK_BAR_HEIGHT = 230;
++const QUICK_BAR_PREVIEW_HEIGHT = 640;
++const QUICK_BAR_SEND_TIMEOUT_MS = 120_000;
++const QUICK_BAR_MAX_TEXT = 8000;
++const QUICK_BAR_MAX_IMAGE_CHARS = 40 * 1024 * 1024;
++const QUICK_BAR_MAX_PNG_BYTES = 20 * 1024 * 1024;
++
++function quickBarConfigPath() {
++  return join(app.getPath('userData'), 'quick-bar-config.json');
++}
++
++function quickBarStatus() {
++  const config = readQuickBarConfig(quickBarConfigPath());
++  const checked = validateShortcut(config.shortcut);
++  return {
++    ok: true,
++    config,
++    shortcut: config.shortcut,
++    label: checked.ok ? checked.label : DEFAULT_SHORTCUT_LABEL,
++    registered: Boolean(quickBarShortcut) && quickBarShortcut === config.shortcut,
++    error: quickBarRegistrationError || undefined,
++  };
++}
++
++function refreshQuickBarShortcut() {
++  const config = readQuickBarConfig(quickBarConfigPath());
++  const previous = quickBarShortcut;
++  quickBarShortcut = '';
++  quickBarRegistrationError = '';
++  if (previous) {
++    try {
++      globalShortcut.unregister(previous);
++    } catch {}
++  }
++  if (testInstall) return;
++  if (!config.enabled) return;
++  try {
++    const registered = globalShortcut.register(config.shortcut, () => {
++      toggleQuickBar();
++    });
++    if (registered && globalShortcut.isRegistered(config.shortcut)) {
++      quickBarShortcut = config.shortcut;
++    } else {
++      quickBarRegistrationError = 'That shortcut is used by another app. Choose another one.';
++    }
++  } catch {
++    quickBarRegistrationError = 'That shortcut cannot be used on this PC. Choose another one.';
++  }
++}
++
++function hideQuickBar() {
++  const window = quickBarWindow;
++  quickBarWindow = undefined;
++  if (window && !window.isDestroyed()) {
++    try {
++      window.destroy();
++    } catch {}
++  }
++}
++
++function toggleQuickBar() {
++  if (quickBarWindow && !quickBarWindow.isDestroyed() && quickBarWindow.isVisible()) {
++    hideQuickBar();
++    return;
++  }
++  showQuickBar();
++}
++
++function showQuickBar() {
++  if (quitting) return { ok: false, message: 'My Agent is closing.' };
++  if (quickBarWindow && !quickBarWindow.isDestroyed()) {
++    quickBarWindow.show();
++    quickBarWindow.focus();
++    return { ok: true };
++  }
++  const html = buildQuickBarHtml();
++  const url = htmlDataUrl(html);
++  const quickSession = session.fromPartition(CODE_PARTITION);
++  if (!guardedCodeSessions.has(CODE_PARTITION)) {
++    guardedCodeSessions.add(CODE_PARTITION);
++    applyAppSessionGuards(quickSession);
++  }
++  const window = new BrowserWindow({
++    width: QUICK_BAR_WIDTH,
++    height: QUICK_BAR_HEIGHT,
++    show: false,
++    frame: false,
++    alwaysOnTop: true,
++    skipTaskbar: true,
++    resizable: false,
++    minimizable: false,
++    maximizable: false,
++    fullscreenable: false,
++    title: 'Quick bar',
++    backgroundColor: nativeTheme.shouldUseDarkColors ? darkBackground : lightBackground,
++    webPreferences: codeWindowWebPreferences(join(desktopRoot, 'preload', 'quick-bar.cjs')),
++  });
++  quickBarWindow = window;
++  window.setMenuBarVisibility(false);
++  window.setAlwaysOnTop(true, 'floating');
++  applyAppViewGuards(window.webContents, {
++    currentUrl: () => url,
++    onClose: () => hideQuickBar(),
++  });
++  window.on('closed', () => {
++    if (quickBarWindow === window) quickBarWindow = undefined;
++  });
++  window.once('ready-to-show', () => {
++    if (!window.isDestroyed()) {
++      window.show();
++      window.focus();
++    }
++  });
++  void window.loadURL(url).catch((error) => {
++    void writeDiagnostic(`The quick bar could not open. ${error.message}`).catch(() => {});
++  });
++  return { ok: true };
++}
++
++async function quickBarCapture() {
++  const window = quickBarWindow;
++  if (!window || window.isDestroyed()) {
++    return { ok: false, message: 'The quick bar is not open.' };
++  }
++  const display = screen.getPrimaryDisplay();
++  const scale =
++    Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
++  let width = Math.round(display.size.width * scale);
++  let height = Math.round(display.size.height * scale);
++  const maxSide = 4096;
++  if (width > maxSide || height > maxSide) {
++    const ratio = Math.min(maxSide / width, maxSide / height);
++    width = Math.max(1, Math.round(width * ratio));
++    height = Math.max(1, Math.round(height * ratio));
++  }
++  let answer = { ok: false, message: 'The screen could not be captured.' };
++  window.hide();
++  await new Promise((resolve) => setTimeout(resolve, 180));
++  try {
++    const sources = await desktopCapturer.getSources({
++      types: ['screen'],
++      thumbnailSize: { width, height },
++    });
++    const source =
++      sources.find((item) => String(item.display_id) === String(display.id)) || sources[0];
++    const image = source && source.thumbnail;
++    if (!image || image.isEmpty()) {
++      answer = { ok: false, message: 'The screen could not be captured.' };
++    } else {
++      const size = image.getSize();
++      if (!size.width || !size.height) {
++        answer = { ok: false, message: 'The screen could not be captured.' };
++      } else {
++        answer = {
++          ok: true,
++          imageDataUrl: image.toDataURL(),
++          width: size.width,
++          height: size.height,
++        };
++      }
++    }
++  } catch {
++    answer = { ok: false, message: 'The screen could not be captured.' };
++  }
++  if (!window.isDestroyed()) {
++    window.setBounds({
++      width: QUICK_BAR_WIDTH,
++      height: answer.ok ? QUICK_BAR_PREVIEW_HEIGHT : QUICK_BAR_HEIGHT,
++    });
++    window.show();
++    window.focus();
++  }
++  return answer;
++}
++
++function quickBarEngineError(data, fallback) {
++  if (data && typeof data.error === 'string' && data.error.trim() && data.error.length <= 300) {
++    return data.error.trim();
++  }
++  return fallback;
++}
++
++async function quickBarSend(payload) {
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    return { ok: false, message: 'The quick bar request is not valid.' };
++  }
++  if (Object.keys(payload).some((key) => !['text', 'imageDataUrl', 'crop'].includes(key))) {
++    return { ok: false, message: 'The quick bar request is not valid.' };
++  }
++  if (payload.text !== undefined && typeof payload.text !== 'string') {
++    return { ok: false, message: 'The message must be text.' };
++  }
++  const text = typeof payload.text === 'string' ? payload.text.trim() : '';
++  if (text.length > QUICK_BAR_MAX_TEXT) {
++    return { ok: false, message: 'The message is too long.' };
++  }
++  const hasImage = payload.imageDataUrl !== undefined;
++  if (payload.crop !== undefined && !hasImage) {
++    return { ok: false, message: 'Choose a picture to crop first.' };
++  }
++  if (hasImage) {
++    if (
++      typeof payload.imageDataUrl !== 'string' ||
++      !payload.imageDataUrl.startsWith('data:image/png;base64,') ||
++      payload.imageDataUrl.length > QUICK_BAR_MAX_IMAGE_CHARS
++    ) {
++      return { ok: false, message: 'The screen picture is not valid.' };
++    }
++  }
++  if (!text && !hasImage) {
++    return { ok: false, message: 'Type a message or look at my screen first.' };
++  }
++  if (!localEngineTarget()) {
++    return { ok: false, message: 'My Agent is not ready yet. Try again in a moment.' };
++  }
++  try {
++    const attachmentIds = [];
++    if (hasImage) {
++      let image = nativeImage.createFromDataURL(payload.imageDataUrl);
++      if (!image || image.isEmpty()) {
++        return { ok: false, message: 'The screen picture is not valid.' };
++      }
++      const size = image.getSize();
++      if (payload.crop !== undefined) {
++        const checked = validateCropRect(payload.crop, size.width, size.height);
++        if (!checked.ok) return { ok: false, message: checked.message };
++        image = image.crop(checked.rect);
++        if (!image || image.isEmpty()) {
++          return { ok: false, message: 'The crop area is not valid.' };
++        }
++      }
++      const png = image.toPNG();
++      if (!png || !png.length || png.length > QUICK_BAR_MAX_PNG_BYTES) {
++        return { ok: false, message: 'The screen picture is too large.' };
++      }
++      const form = new FormData();
++      form.append('file', new Blob([png], { type: 'image/png' }), 'screen.png');
++      const upload = await engineRequest('/api/uploads', {
++        method: 'POST',
++        body: form,
++        signal: AbortSignal.timeout(30_000),
++      });
++      const uploaded = await upload.json().catch(() => null);
++      if (!upload.ok || !uploaded || typeof uploaded.id !== 'string') {
++        return {
++          ok: false,
++          message: quickBarEngineError(uploaded, 'The screen picture could not be sent.'),
++        };
++      }
++      attachmentIds.push(uploaded.id);
++    }
++    const response = await engineRequest('/api/messages', {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({ text, attachmentIds, clientMessageId: randomUUID() }),
++      signal: AbortSignal.timeout(30_000),
++    });
++    const sent = await response.json().catch(() => null);
++    if (!response.ok) {
++      return { ok: false, message: quickBarEngineError(sent, 'My Agent could not take the message.') };
++    }
++    const turnId = sent && typeof sent.turnId === 'string' ? sent.turnId : '';
++    const deadline = Date.now() + QUICK_BAR_SEND_TIMEOUT_MS;
++    let lastAssistant = '';
++    while (Date.now() < deadline) {
++      await new Promise((resolve) => setTimeout(resolve, 600));
++      if (!localEngineTarget()) {
++        return { ok: false, message: 'My Agent stopped while it was answering.' };
++      }
++      let stateAnswer = null;
++      try {
++        const stateResponse = await engineRequest('/api/state', {
++          signal: AbortSignal.timeout(8000),
++        });
++        if (stateResponse.ok) stateAnswer = await stateResponse.json().catch(() => null);
++      } catch {
++        stateAnswer = null;
++      }
++      if (!stateAnswer || !Array.isArray(stateAnswer.turns) || !Array.isArray(stateAnswer.messages)) {
++        continue;
++      }
++      const turn = turnId
++        ? stateAnswer.turns.find((item) => item && item.id === turnId)
++        : undefined;
++      const answers = stateAnswer.messages.filter(
++        (item) =>
++          item &&
++          item.role === 'assistant' &&
++          (!turnId || item.turnId === turnId) &&
++          typeof item.text === 'string' &&
++          item.text.trim(),
++      );
++      if (answers.length) lastAssistant = answers[answers.length - 1].text;
++      if (!turn) {
++        if (!turnId && lastAssistant) return { ok: true, reply: lastAssistant };
++        continue;
++      }
++      if (turn.status === 'succeeded') {
++        return { ok: true, reply: lastAssistant || 'Done.' };
++      }
++      if (turn.status === 'waiting') {
++        return {
++          ok: true,
++          reply: lastAssistant || 'My Agent needs your answer. Open My Agent to continue.',
++        };
++      }
++      if (turn.status === 'failed') {
++        const reason =
++          typeof turn.error === 'string' && turn.error.trim()
++            ? turn.error.trim().slice(0, 300)
++            : lastAssistant || 'My Agent could not answer.';
++        return { ok: false, message: reason };
++      }
++      if (turn.status === 'cancelled') {
++        return { ok: false, message: 'The request was stopped.' };
++      }
++    }
++    return {
++      ok: false,
++      message: 'My Agent is taking longer than expected. Open My Agent to see the answer.',
++    };
++  } catch {
++    return { ok: false, message: 'My Agent could not answer. Try again.' };
++  }
++}
++
+ async function myAgentAboutInfo() {
+   let nod = app.getVersion();
+   try {
+@@ -5103,6 +5451,12 @@
+     if (quitting) return;
+     void quitApp().catch((error) => void writeDiagnostic(error.message).catch(() => {}));
+   });
++  app.on('will-quit', () => {
++    quickBarShortcut = '';
++    try {
++      globalShortcut.unregisterAll();
++    } catch {}
++  });
+   void app
+     .whenReady()
+     .then(async () => {
+@@ -6039,6 +6393,49 @@
+           password = '';
+         }
+       });
++      ipcMain.handle('myagent:quickbar:status', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return quickBarStatus();
++      });
++      ipcMain.handle('myagent:quickbar:save-config', async (event, patch) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
++          return { ok: false, message: 'The quick bar setting is not valid.' };
++        }
++        if (Object.keys(patch).some((key) => !['enabled', 'shortcut'].includes(key))) {
++          return { ok: false, message: 'One quick bar setting is not allowed.' };
++        }
++        const next = {};
++        if (patch.enabled !== undefined) next.enabled = patch.enabled;
++        if (patch.shortcut !== undefined) next.shortcut = patch.shortcut;
++        const saved = saveQuickBarConfig(quickBarConfigPath(), next);
++        if (!saved.ok) return saved;
++        refreshQuickBarShortcut();
++        return { ...quickBarStatus(), ok: true, config: saved.config };
++      });
++      ipcMain.handle('myagent:quickbar:open', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return showQuickBar();
++      });
++      ipcMain.handle('myagent:quickbar:capture', async (event) => {
++        if (!isQuickBar(event)) throw new Error('This action is unavailable.');
++        return quickBarCapture();
++      });
++      ipcMain.handle('myagent:quickbar:send', async (event, payload) => {
++        if (!isQuickBar(event)) throw new Error('This action is unavailable.');
++        return quickBarSend(payload);
++      });
++      ipcMain.handle('myagent:quickbar:close', async (event) => {
++        if (!isQuickBar(event)) throw new Error('This action is unavailable.');
++        hideQuickBar();
++        return { ok: true };
++      });
++      ipcMain.handle('myagent:quickbar:open-main', async (event) => {
++        if (!isQuickBar(event)) throw new Error('This action is unavailable.');
++        hideQuickBar();
++        showEngine();
++        return { ok: true };
++      });
+       ipcMain.handle('myagent:apps:list', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         if (!phoneAccess) return { ok: false, error: 'My apps is starting. Try again in a moment.' };
+@@ -6107,6 +6504,7 @@
+         if (!saved.serverUrl && !welcomePassed && saved.welcome) localSetupObservation = {};
+         update({ remote: Boolean(saved.serverUrl) });
+         applyPreferences(saved);
++        refreshQuickBarShortcut();
+         if (!testInstall) {
+           void applyKeeperPreference({
+             enabled: saved.launchAtLogin === true,
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -173,6 +173,11 @@
+     verify: (payload) => invoke('myagent:backup:verify', payload),
+     restore: (payload) => invoke('myagent:backup:restore', payload),
+   },
++  quickBar: {
++    status: () => invoke('myagent:quickbar:status'),
++    saveConfig: (patch) => invoke('myagent:quickbar:save-config', patch),
++    open: () => invoke('myagent:quickbar:open'),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -21,6 +21,7 @@
+   "/settings/phones": "Settings > Phones",
+   "/settings/privacy": "Settings > Privacy & data",
+   "/settings/backup": "Settings > Backup & restore",
++  "/settings/quick-bar": "Settings > Quick bar",
+   "/onboarding": "Onboarding",
+   "/you": "You",
+   "/memory": "Memory",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -11,6 +11,7 @@
+     "/settings/phones",
+     "/settings/privacy",
+     "/settings/backup",
++    "/settings/quick-bar",
+     "/usage",
+     "/vault"
+   ],
+@@ -35,6 +36,7 @@
+     "/settings/phones",
+     "/settings/privacy",
+     "/settings/backup",
++    "/settings/quick-bar",
+     "/usage",
+     "/vault",
+     "/onboarding",
+diff --git a/src/web/components/account-menu.tsx b/src/web/components/account-menu.tsx
+--- a/src/web/components/account-menu.tsx
++++ b/src/web/components/account-menu.tsx
+@@ -10,6 +10,7 @@
+   | 'Computer use'
+   | 'Privacy & data'
+   | 'Backup & restore'
++  | 'Quick bar'
+   | 'Usage'
+   | 'Vault'
+   | 'Phones';
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -22,6 +22,7 @@
+ import { ComputerUseSettings } from './computer-use-settings';
+ import { ModelSettings } from './models';
+ import { BackupSettings } from '../pages/backup';
++import { QuickBarSettings } from '../pages/quick-bar';
+ import { VoiceSettings } from './voice-settings';
+ import { Memory, type MemoryNavigationState } from '../pages/memory';
+ import { GeneralPreferences, QuietHours } from './settings-preferences';
+@@ -460,6 +461,16 @@
+                   <BackupSettings />
+                 </section>
+                 <section
++                  className="settings-category settings-page"
++                  aria-labelledby={`${id}-quick-bar`}
++                  hidden={section !== 'quick-bar'}
++                >
++                  <h2 id={`${id}-quick-bar`} tabIndex={-1}>
++                    Quick bar
++                  </h2>
++                  <QuickBarSettings />
++                </section>
++                <section
+                   className="settings-category settings-privacy"
+                   aria-labelledby={`${id}-privacy`}
+                   hidden={section !== 'privacy'}
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -6,6 +6,7 @@
+   '/tasks': 'Every schedule in one place.',
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
++  '/settings/quick-bar': 'Open the Quick bar over any app with a shortcut.',
+ };
+ 
+ export const pagesWithOwnHeader = new Set(['/library', '/apps', '/channels', '/phones']);
+diff --git a/src/web/components/settings-nav.tsx b/src/web/components/settings-nav.tsx
+--- a/src/web/components/settings-nav.tsx
++++ b/src/web/components/settings-nav.tsx
+@@ -14,6 +14,7 @@
+   ShieldCheck,
+   Smartphone,
+   Vault,
++  Workflow,
+ } from '../ui/common-icons';
+ import { usePageData } from '../hooks/use-page-data';
+ import { modelsNeedAttention, type ModelsResponse } from '../../shared/models';
+@@ -33,6 +34,7 @@
+   phones: Smartphone,
+   privacy: ShieldCheck,
+   backup: FileArchive,
++  'quick-bar': Workflow,
+   usage: Gauge,
+   vault: Vault,
+ };
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -120,6 +120,11 @@
+       confirmed: boolean;
+     }): Promise<MyAgentBackupResult>;
+   };
++  quickBar?: {
++    status(): Promise<MyAgentQuickBarStatus>;
++    saveConfig(patch: { enabled?: boolean; shortcut?: string }): Promise<MyAgentQuickBarAnswer>;
++    open(): Promise<{ ok: boolean; message?: string }>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -215,6 +220,23 @@
+   message?: string;
+ };
+ 
++export type MyAgentQuickBarConfig = {
++  enabled: boolean;
++  shortcut: string;
++};
++
++export type MyAgentQuickBarStatus = {
++  ok: boolean;
++  config?: MyAgentQuickBarConfig;
++  shortcut?: string;
++  label?: string;
++  registered?: boolean;
++  error?: string;
++  message?: string;
++};
++
++export type MyAgentQuickBarAnswer = MyAgentQuickBarStatus;
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+@@ -560,6 +582,79 @@
+     };
+   }
+ }
++
++type QuickBarBridge = NonNullable<MyAgentDesktopBridge['quickBar']>;
++
++function quickBarBridge(): QuickBarBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { quickBar?: QuickBarBridge } })
++    .myAgentDesktop;
++  return bridge?.quickBar ?? null;
++}
++
++export async function myAgentQuickBarStatus(): Promise<MyAgentQuickBarStatus> {
++  const bridge = quickBarBridge();
++  if (typeof bridge?.status !== 'function') {
++    return { ok: false, message: 'The quick bar is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.status();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The quick bar settings could not be read.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The quick bar settings could not be read.',
++    };
++  }
++}
++
++export async function myAgentQuickBarSaveConfig(
++  patch: Record<string, unknown>,
++): Promise<MyAgentQuickBarAnswer> {
++  const bridge = quickBarBridge();
++  if (typeof bridge?.saveConfig !== 'function') {
++    return { ok: false, message: 'The quick bar is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.saveConfig(patch as { enabled?: boolean; shortcut?: string });
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The quick bar setting could not be saved.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The quick bar setting could not be saved.',
++    };
++  }
++}
++
++export async function myAgentQuickBarOpen(): Promise<{ ok: boolean; message?: string }> {
++  const bridge = quickBarBridge();
++  if (typeof bridge?.open !== 'function') {
++    return { ok: false, message: 'The quick bar is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.open();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The quick bar could not be opened.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The quick bar could not be opened.',
++    };
++  }
++}
+ 
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -12,6 +12,7 @@
+   '/usage': '5',
+   '/vault': '6',
+   '/settings/backup': '0',
++  '/settings/quick-bar': '0',
+ };
+ 
+ export const sidebarItems = (sidebarRoutes.sidebar as string[]).map((path) => {
+diff --git a/src/web/lib/settings-sections.ts b/src/web/lib/settings-sections.ts
+--- a/src/web/lib/settings-sections.ts
++++ b/src/web/lib/settings-sections.ts
+@@ -13,6 +13,7 @@
+   '/settings/phones': 'phones',
+   '/settings/privacy': 'privacy',
+   '/settings/backup': 'backup',
++  '/settings/quick-bar': 'quick-bar',
+   '/usage': 'usage',
+   '/vault': 'vault',
+ };
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -49,6 +49,9 @@
+ const BackupSettings = lazy(() =>
+   import('./pages/backup').then((m) => ({ default: m.BackupSettings })),
+ );
++const QuickBarSettings = lazy(() =>
++  import('./pages/quick-bar').then((m) => ({ default: m.QuickBarSettings })),
++);
+ const PreparedWork = lazy(() =>
+   import('./pages/prepared').then((m) => ({ default: m.PreparedWork })),
+ );
+@@ -426,6 +429,7 @@
+                   {path === '/phones' && <Phones />}
+                   {path === '/reminders' && <TasksReminders />}
+                   {path === '/settings/backup' && <BackupSettings />}
++                  {path === '/settings/quick-bar' && <QuickBarSettings />}
+                   {['/library', '/artifacts', '/my-apps'].includes(path) && (
+                     <Library key={path} path={path} bots={bots} onAttach={attachInChat} />
+                   )}
+diff --git a/desktop/preload/quick-bar.cjs b/desktop/preload/quick-bar.cjs
+new file mode 100644
+--- /dev/null
++++ b/desktop/preload/quick-bar.cjs
+@@ -0,0 +1,17 @@
++const { contextBridge, ipcRenderer } = require('electron');
++
++const invoke = (channel, ...values) =>
++  ipcRenderer.invoke(channel, ...values).catch((error) => {
++    throw new Error(
++      String(error?.message).replace(/^Error invoking remote method '[^']+': (?:\\w*Error: )?/, ''),
++    );
++  });
++
++// The Quick Bar gets only four actions. The engine address and its local
++// token stay in the main process; the page never sees them.
++contextBridge.exposeInMainWorld('myAgentQuickBar', {
++  capture: () => invoke('myagent:quickbar:capture'),
++  send: (payload) => invoke('myagent:quickbar:send', payload),
++  close: () => invoke('myagent:quickbar:close'),
++  openMain: () => invoke('myagent:quickbar:open-main'),
++});
+diff --git a/src/web/pages/quick-bar.css b/src/web/pages/quick-bar.css
+new file mode 100644
+--- /dev/null
++++ b/src/web/pages/quick-bar.css
+@@ -0,0 +1,91 @@
++.quick-bar-settings {
++  display: flex;
++  flex-direction: column;
++  gap: 18px;
++  max-width: 880px;
++  padding-bottom: 32px;
++}
++
++.qb-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++
++.qb-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.qb-section h2 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.qb-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.qb-hint {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.qb-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 16px;
++}
++
++.qb-copy {
++  display: flex;
++  flex: 1 1 260px;
++  flex-direction: column;
++  gap: 3px;
++  min-width: 0;
++}
++
++.qb-label {
++  color: var(--color-text);
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.qb-form {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++}
++
++.qb-field {
++  display: flex;
++  flex: 0 1 240px;
++  flex-direction: column;
++  gap: 5px;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++}
++
++.qb-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
+diff --git a/src/web/pages/quick-bar.tsx b/src/web/pages/quick-bar.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/web/pages/quick-bar.tsx
+@@ -0,0 +1,233 @@
++// TASK-2R: Settings > Quick bar.
++// Switch the floating Quick Bar on or off, change its shortcut, and open it
++// once to try it. "Look at my screen" always shows a preview first and sends
++// only when the owner clicks Send.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import { Switch } from '../ui/check-controls';
++import {
++  myAgentQuickBarOpen,
++  myAgentQuickBarSaveConfig,
++  myAgentQuickBarStatus,
++  type MyAgentQuickBarAnswer,
++} from '../lib/myagent-desktop';
++import './quick-bar.css';
++
++const DEFAULT_SHORTCUT = 'CommandOrControl+Alt+Space';
++const DEFAULT_LABEL = 'Ctrl+Alt+Space';
++
++const FALLBACK: MyAgentQuickBarAnswer = {
++  ok: false,
++  config: { enabled: true, shortcut: DEFAULT_SHORTCUT },
++  shortcut: DEFAULT_SHORTCUT,
++  label: DEFAULT_LABEL,
++  registered: false,
++};
++
++export function QuickBarSettings() {
++  const [loaded, setLoaded] = useState(false);
++  const [config, setConfig] = useState(FALLBACK.config ?? { enabled: true, shortcut: DEFAULT_SHORTCUT });
++  const [label, setLabel] = useState(DEFAULT_LABEL);
++  const [registered, setRegistered] = useState(false);
++  const [shortcutText, setShortcutText] = useState(DEFAULT_LABEL);
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const applyAnswer = useCallback((answer: MyAgentQuickBarAnswer) => {
++    if (answer.config) setConfig(answer.config);
++    if (answer.label) setLabel(answer.label);
++    setRegistered(answer.registered === true);
++  }, []);
++
++  const load = useCallback(async () => {
++    const answer = await myAgentQuickBarStatus();
++    if (!mounted.current) return;
++    if (!answer.ok) {
++      setError(answer.message || 'The quick bar settings could not be read.');
++      setLoaded(true);
++      return;
++    }
++    applyAnswer(answer);
++    if (answer.config) setShortcutText(answer.label || answer.config.shortcut);
++    setLoaded(true);
++  }, [applyAnswer]);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  async function changeEnabled(enabled: boolean) {
++    if (busy) return;
++    setBusy('enabled');
++    setError('');
++    setNotice('');
++    const saved = await myAgentQuickBarSaveConfig({ enabled });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!saved.ok) {
++      setError(saved.message || 'The quick bar setting could not be saved.');
++      return;
++    }
++    applyAnswer(saved);
++    if (saved.config) setShortcutText(saved.label || saved.config.shortcut);
++    setNotice(enabled ? 'The Quick bar is on.' : 'The Quick bar is off.');
++  }
++
++  async function saveShortcut() {
++    if (busy) return;
++    setBusy('shortcut');
++    setError('');
++    setNotice('');
++    const saved = await myAgentQuickBarSaveConfig({ shortcut: shortcutText });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!saved.ok) {
++      setError(saved.message || 'The shortcut could not be saved.');
++      return;
++    }
++    applyAnswer(saved);
++    if (saved.config) setShortcutText(saved.label || saved.config.shortcut);
++    if (saved.error) setError(saved.error);
++    else setNotice('Shortcut saved.');
++  }
++
++  async function resetShortcut() {
++    if (busy) return;
++    setBusy('reset');
++    setError('');
++    setNotice('');
++    const saved = await myAgentQuickBarSaveConfig({ shortcut: DEFAULT_SHORTCUT });
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!saved.ok) {
++      setError(saved.message || 'The shortcut could not be reset.');
++      return;
++    }
++    applyAnswer(saved);
++    if (saved.config) setShortcutText(saved.label || saved.config.shortcut);
++    if (saved.error) setError(saved.error);
++    else setNotice(`Shortcut reset to ${DEFAULT_LABEL}.`);
++  }
++
++  async function openNow() {
++    if (busy) return;
++    setBusy('open');
++    setError('');
++    setNotice('');
++    const answer = await myAgentQuickBarOpen();
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The Quick bar could not be opened.');
++      return;
++    }
++    setNotice('The Quick bar is open.');
++  }
++
++  return (
++    <section className="quick-bar-settings" aria-label="Quick bar">
++      <p className="qb-intro">
++        The Quick bar is a small window over all your apps. Press the shortcut to open it, type a
++        message, or choose Look at my screen. Look at my screen always shows a preview first and
++        sends the picture only when you click Send.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && <Notice kind="success">{notice}</Notice>}
++
++      <section className="qb-section" aria-labelledby="qb-enable-heading">
++        <h2 id="qb-enable-heading">Quick bar</h2>
++        <div className="qb-row">
++          <div className="qb-copy">
++            <span className="qb-label">Use the Quick bar shortcut</span>
++            <p className="qb-note">
++              When it is on, My Agent listens for the shortcut while it is running.
++            </p>
++          </div>
++          <Switch
++            checked={config.enabled}
++            disabled={busy !== null || !loaded}
++            aria-label="Quick bar"
++            onCheckedChange={(enabled) => void changeEnabled(enabled)}
++          />
++        </div>
++      </section>
++
++      <section className="qb-section" aria-labelledby="qb-shortcut-heading">
++        <h2 id="qb-shortcut-heading">Shortcut</h2>
++        <p className="qb-note">
++          Use at least one modifier, such as Ctrl or Alt, and one key. For example Ctrl+Alt+Space.
++        </p>
++        <form
++          className="qb-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void saveShortcut();
++          }}
++        >
++          <label className="qb-field">
++            <span>Shortcut</span>
++            <Input
++              dir="auto"
++              aria-label="Quick bar shortcut"
++              maxLength={64}
++              autoComplete="off"
++              spellCheck={false}
++              disabled={busy !== null || !loaded}
++              value={shortcutText}
++              onChange={(event) => setShortcutText(event.target.value)}
++            />
++          </label>
++          <div className="qb-actions">
++            <Button type="submit" variant="outline" size="sm" disabled={busy !== null || !loaded}>
++              {busy === 'shortcut' ? 'Saving...' : 'Save shortcut'}
++            </Button>
++            <Button
++              type="button"
++              variant="ghost"
++              size="sm"
++              disabled={busy !== null || !loaded}
++              onClick={() => void resetShortcut()}
++            >
++              Reset to Ctrl+Alt+Space
++            </Button>
++          </div>
++        </form>
++        <p className="qb-hint">
++          {registered
++            ? `Active shortcut: ${label}`
++            : config.enabled
++              ? 'The shortcut is not active right now.'
++              : 'The shortcut is off.'}
++        </p>
++      </section>
++
++      <section className="qb-section" aria-labelledby="qb-try-heading">
++        <h2 id="qb-try-heading">Try it now</h2>
++        <p className="qb-note">
++          Open the Quick bar once to check how it looks. Press Escape or click Close to hide it.
++        </p>
++        <div className="qb-actions">
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            disabled={busy !== null || !loaded}
++            onClick={() => void openNow()}
++          >
++            {busy === 'open' ? 'Opening...' : 'Open Quick bar now'}
++          </Button>
++        </div>
++      </section>
++    </section>
++  );
++}
