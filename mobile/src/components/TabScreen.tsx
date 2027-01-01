@@ -52,6 +52,7 @@ export function TabScreen({
   onStatusPress,
   menuItems,
   menuTitle,
+  headerRight,
   children,
 }: {
   title?: string;
@@ -65,6 +66,7 @@ export function TabScreen({
   onStatusPress?: () => void;
   menuItems?: import('./FloatingMenu').FloatingMenuItem[];
   menuTitle?: string;
+  headerRight?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const { online, refreshNow, appStatus } = useApp();
@@ -83,6 +85,7 @@ export function TabScreen({
       onStatusPress={onStatusPress}
       menuItems={menuItems}
       menuTitle={menuTitle}
+      headerRight={headerRight}
     />
   );
   return (

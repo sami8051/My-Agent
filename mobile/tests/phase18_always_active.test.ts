@@ -300,18 +300,18 @@ test('always-active helpers, notifications, AppProvider and settings are wired',
 });
 
 // ---------------------------------------------------------------------------
-// 5. Version 1.9.5 (versionCode 45)
+// 5. Version 1.9.6 (versionCode 46)
 // ---------------------------------------------------------------------------
 
-test('version is 1.9.5 (versionCode 45) in package.json, app.json and build.gradle', () => {
+test('version is 1.9.6 (versionCode 46) in package.json, app.json and build.gradle', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.9.5');
+  assert.equal(pkg.version, '1.9.6');
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.5');
-  assert.equal(appJson.expo.android.versionCode, 45);
+  assert.equal(appJson.expo.version, '1.9.6');
+  assert.equal(appJson.expo.android.versionCode, 46);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 45'));
-  assert.ok(gradle.includes('versionName "1.9.5"'));
+  assert.ok(gradle.includes('versionCode 46'));
+  assert.ok(gradle.includes('versionName "1.9.6"'));
 });
 
 // ---------------------------------------------------------------------------

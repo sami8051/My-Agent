@@ -249,8 +249,8 @@ test('build.gradle uses optional external release signing and falls back to debu
   assert.ok(gradle.includes('keyPassword releaseSigningProps.getProperty("keyPassword")'));
   assert.ok(gradle.includes('if (hasReleaseSigning)'));
   assert.ok(gradle.includes('signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug'));
-  assert.ok(gradle.includes('versionCode 45'));
-  assert.ok(gradle.includes('versionName "1.9.5"'));
+  assert.ok(gradle.includes('versionCode 46'));
+  assert.ok(gradle.includes('versionName "1.9.6"'));
   // No password or key path is ever printed.
   assert.ok(!/println[^\n]*(storePassword|keyPassword|releaseKeystorePropsPath|keystore\.properties)/.test(gradle));
 });

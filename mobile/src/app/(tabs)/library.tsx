@@ -12,7 +12,7 @@ import {
 import { Image } from 'expo-image';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Check, ChevronRight, ExternalLink, MoreVertical, Pin, Share2, SlidersHorizontal, X } from 'lucide-react-native';
+import { Check, ChevronRight, ExternalLink, MoreVertical, Pin, Plus, Share2, SlidersHorizontal, X } from 'lucide-react-native';
 
 import { RequireSession, TabScreen } from '../../components/TabScreen';
 import { BottomFade } from '../../components/BottomFade';
@@ -968,9 +968,19 @@ function LibraryContent() {
 }
 
 export default function LibraryScreen() {
+  const { colors } = useTheme();
   return (
     <RequireSession>
-      <TabScreen title="Library">
+      <TabScreen
+        title="Library"
+        headerRight={
+          <IconButton
+            label="Create"
+            onPress={() => router.push('/create')}
+            icon={<Plus size={22} color={colors.ink} strokeWidth={1.75} />}
+          />
+        }
+      >
         <KeyboardAvoider>
           <LibraryContent />
         </KeyboardAvoider>

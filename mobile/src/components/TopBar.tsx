@@ -85,6 +85,7 @@ export function TopBar({
   onStatusPress,
   menuItems,
   menuTitle,
+  headerRight,
 }: {
   ringState: RingState;
   title?: string;
@@ -99,6 +100,8 @@ export function TopBar({
   /** Rows of the three-dots menu at the right of the page header. */
   menuItems?: FloatingMenuItem[];
   menuTitle?: string;
+  /** One clean action at the right of the page header, before the menu. */
+  headerRight?: React.ReactNode;
 }) {
   const { colors } = useTheme();
   const {
@@ -414,6 +417,7 @@ export function TopBar({
               <SquarePen size={22} color={colors.ink} strokeWidth={1.75} />
             </PressButton>
           ) : null}
+          {headerRight ?? null}
           {menuItems && menuItems.length > 0 ? (
             <PressButton
               accessibilityRole="button"

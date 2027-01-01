@@ -1282,6 +1282,40 @@ export class ApiClient {
     return this.request<TrustView>('/api/trust', { signal });
   }
 
+  // --- Tools it added (TASK-19-CREATE-TOOLBOX) ----------------------------
+
+  /** GET /api/toolbox: installed tools, askBeforeAdding and the stale count. */
+  getToolbox(signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/toolbox', { signal });
+  }
+
+  /** PATCH /api/toolbox/settings: turns the "Ask me before adding" switch on or off. */
+  setToolboxAskBeforeAdding(askBeforeAdding: boolean): Promise<unknown> {
+    return this.request<unknown>('/api/toolbox/settings', {
+      method: 'PATCH',
+      body: { askBeforeAdding },
+    });
+  }
+
+  /** POST /api/toolbox/:id/approve: approves a pending or paused tool. */
+  approveToolboxTool(id: string): Promise<unknown> {
+    return this.request<unknown>(`/api/toolbox/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+    });
+  }
+
+  /** DELETE /api/toolbox/:id: removes one installed tool. */
+  removeToolboxTool(id: string): Promise<unknown> {
+    return this.request<unknown>(`/api/toolbox/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** POST /api/toolbox/prune: removes tools unused for 60 days or more. */
+  pruneToolbox(): Promise<unknown> {
+    return this.request<unknown>('/api/toolbox/prune', { method: 'POST' });
+  }
+
   /** GET /api/trust/entries/:id/steps: paged step details of one entry. */
   getTrustEntrySteps(id: string, offset = 0, signal?: AbortSignal): Promise<TrustStepPage> {
     const query = offset > 0 ? `?offset=${encodeURIComponent(String(offset))}` : '';

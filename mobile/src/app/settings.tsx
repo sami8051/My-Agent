@@ -864,6 +864,20 @@ function SettingsContent() {
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Tools it added</Heading>
+          <Secondary>Tools and skills My Agent added, with approval, removal and unused cleanup</Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Tools it added"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/toolbox')}
+              accessibilityHint="Opens installed tools and skills with approval and removal"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>Channels</Heading>
           <Secondary>{channelsLine}</Secondary>
           <View style={{ flexDirection: 'row' }}>
