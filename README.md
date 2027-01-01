@@ -66,7 +66,21 @@ private network. Only what a model or a connected app needs is sent to that serv
 
 ## Install
 
-There is no ready-made download yet, so you build both apps from this repository. The commands are for PowerShell.
+### Download (recommended)
+
+Download the latest pre-release from [GitHub Releases](https://github.com/sami8051/My-Agent/releases):
+
+- **Windows (10 or 11, 64-bit, WSL 2):** download `My-Agent-Setup.exe` and `My-Agent-Runtime-win32-x64.tar.gz` into the **same folder**, plus `SHA256SUMS`.
+  - Verify checksums in PowerShell: `Get-FileHash My-Agent-Setup.exe, My-Agent-Runtime-win32-x64.tar.gz` and compare with `SHA256SUMS`.
+  - Run `My-Agent-Setup.exe`. **Note:** the Windows installer is currently **unsigned**, so Windows SmartScreen may show "Windows protected your PC" — choose **More info**, then **Run anyway**.
+  - Start **My Agent** from the desktop. The first launch prepares its local Linux workspace and can take a few minutes.
+- **Android:** download `My-Agent-1.8.7.apk`, verify its SHA-256 against `SHA256SUMS`, copy it to your phone and install it (or run `adb install -r My-Agent-1.8.7.apk`).
+
+---
+
+### Build from source
+
+If you prefer to build both apps yourself (commands are for PowerShell):
 
 ### 1. Get the code
 

@@ -4,6 +4,7 @@
 import type { ArtifactEntry } from '../api/types.ts';
 import { localDateKey } from './reminders-plan.ts';
 import { formatRelative } from './format.ts';
+import { filePreviewKind } from './files.ts';
 
 export interface LibraryPrefs {
   /** Entry ids pinned by the owner, kept on the phone. */
@@ -51,6 +52,44 @@ export function previewKind(entry: ArtifactEntry): PreviewKind {
     return 'doc';
   }
   return 'other';
+}
+
+/**
+ * True only for plain UTF-8 text, Markdown, CSV/TSV, JSON and code files.
+ * Binary documents (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, DOC, XLS, PPT)
+ * never pass, so a card never reads raw %PDF or PK bytes as text.
+ */
+export function canReadTextSnippet(entry: ArtifactEntry): boolean {
+  const artifact = entry.artifact;
+  if (!artifact) return false;
+  const mime = (artifact.mimeType || '').toLowerCase().split(';')[0]?.trim() ?? '';
+  const name = (artifact.name || '').toLowerCase();
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : '';
+  const binaryExtensions = new Set([
+    'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'pps', 'ppsx', 'odt', 'ods', 'odp', 'rtf', 'key',
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'mp3', 'm4a', 'wav', 'ogg', 'mp4', 'webm', 'mov',
+    'mkv', 'zip', 'gz',
+  ]);
+  if (binaryExtensions.has(ext)) return false;
+  if (
+    mime === 'application/pdf' ||
+    mime.startsWith('image/') ||
+    mime.startsWith('audio/') ||
+    mime.startsWith('video/') ||
+    mime.includes('spreadsheet') ||
+    mime.includes('excel') ||
+    mime.includes('powerpoint') ||
+    mime.includes('presentation') ||
+    mime === 'application/msword' ||
+    mime === 'application/rtf' ||
+    mime === 'text/rtf' ||
+    mime.includes('openxmlformats') ||
+    mime.includes('opendocument')
+  ) {
+    return false;
+  }
+  const kind = filePreviewKind(artifact.mimeType, artifact.name);
+  return kind === 'text' || kind === 'table' || kind === 'code';
 }
 
 /** Splits entries into pinned (in the pinned order) and the rest (their own order). */

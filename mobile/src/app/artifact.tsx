@@ -11,9 +11,10 @@ import {
 } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { Play } from 'lucide-react-native';
 
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
-import { ScreenHeader, Button, ErrorState, Secondary, goBackSafe, openServerLink } from '../components/ui';
+import { ScreenHeader, Button, ChoiceChip, ErrorState, Secondary, goBackSafe, openServerLink } from '../components/ui';
 import {
   buildHostPageDetails,
   injectReplyScript,
@@ -48,28 +49,50 @@ import {
   VERSION_CONFLICT_MESSAGE,
   canSaveEdit,
   deleteFileQuestion,
-  filePreviewKind,
+  documentViewerMode,
   fileVersionLabel,
+  isJsonFile,
   parseDelimited,
-  previewSupport,
 } from '../lib/files';
 import { serverUrlFor } from '../lib/address';
 import { getBaseUrl } from '../api/session';
 import { isImageMime, pictureFromArtifact, type PictureContext } from '../lib/picture';
 import { registerPictureRow } from '../lib/picture-row';
+import { formatJsonPreview, readZipTextEntries } from '../lib/document-viewer';
+import {
+  parseDocxEntries,
+  parseOdpEntries,
+  parseOdsEntries,
+  parseOdtEntries,
+  parsePptxEntries,
+  parseRtfText,
+  parseXlsxEntries,
+  type ParsedDocument,
+  type ParsedPresentation,
+  type ParsedWorkbook,
+} from '../lib/office-doc';
+import {
+  PdfDocumentView,
+  RichDocumentView,
+  SlidesView,
+  SpreadsheetView,
+} from '../components/DocumentViewers';
+import { VoicePlayer } from '../components/MessageView';
+import { Markdown } from '../components/Markdown';
+import { registerVideoRow } from '../lib/video-row';
+import { videoFromArtifact, type VideoContext } from '../lib/video';
 
 const TEXT_PREVIEW_LIMIT = 40_000;
 const MONO = Platform.select({ android: 'monospace', ios: 'Menlo', default: 'monospace' });
 
-function isHtmlFile(mimeType: string, name: string): boolean {
-  return mimeType.toLowerCase().split(';')[0]?.trim() === 'text/html' || /\.html?$/i.test(name);
-}
-
-function isTextType(mimeType: string, name: string): boolean {
-  if (isHtmlFile(mimeType, name)) return false;
-  const kind = filePreviewKind(mimeType, name);
-  return kind === 'text' || kind === 'table' || kind === 'code';
-}
+const ZIP_PREFIXES: Record<string, string[]> = {
+  docx: ['word/document.xml', 'word/numbering.xml'],
+  odt: ['content.xml'],
+  xlsx: ['xl/workbook.xml', 'xl/_rels/', 'xl/sharedStrings.xml', 'xl/worksheets/'],
+  ods: ['content.xml'],
+  pptx: ['ppt/presentation.xml', 'ppt/_rels/', 'ppt/slides/', 'ppt/notesSlides/'],
+  odp: ['content.xml'],
+};
 
 const HTML_PAGE_THEME: PageTheme = {
   light: {
@@ -129,6 +152,12 @@ function htmlHandlers(session: HtmlStorageSession | null): BridgeHandlers {
   };
 }
 
+function truncatePreview(text: string): string {
+  return text.length > TEXT_PREVIEW_LIMIT
+    ? `${text.slice(0, TEXT_PREVIEW_LIMIT)}\n\n… The rest of the file is cut in this preview. Open it in another app to read all of it.`
+    : text;
+}
+
 function ArtifactContent() {
   const params = useLocalSearchParams<{
     id?: string;
@@ -163,12 +192,11 @@ function ArtifactContent() {
     url,
   };
 
-  const isImage = isImageMime(mimeType, name);
-  const isHtml = isHtmlFile(mimeType, name);
-  const isText = isTextType(mimeType, name);
-  const previewKind = filePreviewKind(mimeType, name);
-  const support = previewSupport(previewKind);
-  const editable = previewKind === 'text' || previewKind === 'table' || previewKind === 'code';
+  const viewer = documentViewerMode(mimeType, name);
+  const mode = viewer.mode;
+  const isHtml = mode === 'html';
+  const editable = mode === 'markdown' || mode === 'table' || mode === 'code' || mode === 'text';
+  const isJson = isJsonFile(mimeType, name);
   const [activeId, setActiveId] = useState(artifact.id);
   const [currentName, setCurrentName] = useState(name);
   const [record, setRecord] = useState<Artifact | null>(null);
@@ -186,15 +214,42 @@ function ArtifactContent() {
   const safeUrl = url && baseUrl ? serverUrlFor(baseUrl, url) : null;
   const [localUri, setLocalUri] = useState<string | null>(null);
   const [textPreview, setTextPreview] = useState<string | null>(null);
+  const [richDocument, setRichDocument] = useState<ParsedDocument | null>(null);
+  const [workbook, setWorkbook] = useState<ParsedWorkbook | null>(null);
+  const [presentation, setPresentation] = useState<ParsedPresentation | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(isImage || isText || isHtml);
+  const [previewLoading, setPreviewLoading] = useState(true);
+  const [markdownView, setMarkdownView] = useState<'formatted' | 'raw'>('formatted');
+  const [jsonView, setJsonView] = useState<'formatted' | 'raw'>('formatted');
   const [busyAction, setBusyAction] = useState<'open' | 'share' | null>(null);
   const webViewRef = useRef<WebViewHandle | null>(null);
   const gateRef = useRef(createBridgeGate());
   const storageSessionRef = useRef<HtmlStorageSession | null>(null);
 
+  const needsPreview =
+    mode === 'pdf' ||
+    mode === 'image' ||
+    mode === 'html' ||
+    mode === 'docx' ||
+    mode === 'odt' ||
+    mode === 'rtf' ||
+    mode === 'xlsx' ||
+    mode === 'ods' ||
+    mode === 'pptx' ||
+    mode === 'odp' ||
+    mode === 'markdown' ||
+    mode === 'table' ||
+    mode === 'code' ||
+    mode === 'text';
+
   useEffect(() => {
     let cancelled = false;
+    setPreviewError(null);
+    setTextPreview(null);
+    setRichDocument(null);
+    setWorkbook(null);
+    setPresentation(null);
+    setLocalUri(null);
     if (!url) {
       setPreviewLoading(false);
       setPreviewError('This file has no address.');
@@ -205,12 +260,17 @@ function ArtifactContent() {
       setPreviewError('This file link is not on your server, so it was not opened.');
       return undefined;
     }
+    if (!needsPreview) {
+      setPreviewLoading(false);
+      return undefined;
+    }
+    setPreviewLoading(true);
     (async () => {
       try {
-        if (isImage) {
+        if (mode === 'pdf' || mode === 'image') {
           const file = await downloadArtifact(artifact);
           if (!cancelled) setLocalUri(file.uri);
-        } else if (isHtml) {
+        } else if (mode === 'html') {
           const [html, stored] = await Promise.all([
             readArtifactText(artifact),
             readHtmlStorage(baseUrl ?? '', artifact.id),
@@ -219,15 +279,30 @@ function ArtifactContent() {
             setHtmlText(html);
             setHtmlStorage(stored);
           }
-        } else if (isText) {
+        } else if (mode === 'rtf') {
+          const rtf = await readArtifactText(artifact);
+          if (!cancelled) setRichDocument(parseRtfText(rtf));
+        } else if (
+          mode === 'docx' ||
+          mode === 'odt' ||
+          mode === 'xlsx' ||
+          mode === 'ods' ||
+          mode === 'pptx' ||
+          mode === 'odp'
+        ) {
+          const file = await downloadArtifact(artifact);
+          if (cancelled) return;
+          const entries = await readZipTextEntries(file.uri, ZIP_PREFIXES[mode] ?? []);
+          if (cancelled) return;
+          if (mode === 'docx') setRichDocument(parseDocxEntries(entries));
+          else if (mode === 'odt') setRichDocument(parseOdtEntries(entries));
+          else if (mode === 'xlsx') setWorkbook(parseXlsxEntries(entries));
+          else if (mode === 'ods') setWorkbook(parseOdsEntries(entries));
+          else if (mode === 'pptx') setPresentation(parsePptxEntries(entries));
+          else setPresentation(parseOdpEntries(entries));
+        } else if (mode === 'markdown' || mode === 'table' || mode === 'code' || mode === 'text') {
           const text = await readArtifactText(artifact);
-          if (!cancelled) {
-            setTextPreview(
-              text.length > TEXT_PREVIEW_LIMIT
-                ? `${text.slice(0, TEXT_PREVIEW_LIMIT)}\n\n… The rest of the file is cut in this preview. Share or open it to read all of it.`
-                : text,
-            );
-          }
+          if (!cancelled) setTextPreview(truncatePreview(text));
         }
       } catch (error) {
         if (!cancelled) {
@@ -242,7 +317,7 @@ function ArtifactContent() {
     };
     // The artifact params do not change while this screen is open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, safeUrl, isImage, isHtml, isText]);
+  }, [url, safeUrl, mode, artifact.id, baseUrl]);
 
   // One storage session per open HTML file. Leaving the screen writes the latest values at once.
   useEffect(() => {
@@ -327,6 +402,22 @@ function ArtifactContent() {
     const row = registerPictureRow({ pictures: [picture], source: 'library' });
     router.push({ pathname: '/image', params: { row: row.id, id: picture.id } });
   }, [artifact, baseUrl, name, serverUrl, title]);
+
+  const openVideo = useCallback(() => {
+    const context: VideoContext = {
+      baseUrl: serverUrl ?? baseUrl,
+      origin: 'Library',
+      botId: null,
+      createdAt: null,
+    };
+    const video = videoFromArtifact(artifact, context);
+    if (!video) {
+      alert('Could not play the video', 'This video is not on your server.');
+      return;
+    }
+    const row = registerVideoRow({ videos: [video], source: 'library' });
+    router.push({ pathname: '/video', params: { row: row.id, id: video.id } });
+  }, [artifact, baseUrl, serverUrl]);
 
   const runAction = useCallback(
     async (action: 'open' | 'share') => {
@@ -434,14 +525,23 @@ function ArtifactContent() {
     ]);
   }, [activeId, api, currentName]);
 
+  const tableSheet = useMemo(
+    () => (mode === 'table' && textPreview !== null ? parseDelimited(textPreview) : []),
+    [mode, textPreview],
+  );
+  const jsonInfo = useMemo(
+    () => (isJson && textPreview !== null ? formatJsonPreview(textPreview) : null),
+    [isJson, textPreview],
+  );
+
   const actionButtons = (
     <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
       <Button
-        label="Open"
+        label="Open in another app"
         onPress={() => void runAction('open')}
         loading={busyAction === 'open'}
         disabled={busyAction === 'share'}
-        style={{ flex: 1, minWidth: 140 }}
+        style={{ flex: 1, minWidth: 160 }}
         accessibilityHint="Opens the file in another app on this phone"
       />
       <Button
@@ -478,6 +578,171 @@ function ArtifactContent() {
     </View>
   );
 
+  const metaBlock = (
+    <View style={{ gap: 2 }}>
+      <Text style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>{currentName}</Text>
+      <Secondary>
+        {viewer.label} · {mimeType} · {formatBytes(record?.size ?? size)}
+        {record?.version ? ` · ${fileVersionLabel(record.version.version)}` : ''}
+      </Secondary>
+    </View>
+  );
+
+  const documentCardStyle = {
+    borderWidth: hairline,
+    borderColor: colors.line,
+    borderRadius: radii.card,
+    backgroundColor: colors.surface,
+    padding: spacing.md,
+  } as const;
+
+  const monospaceCard = (text: string) => (
+    <View style={documentCardStyle}>
+      <Text selectable style={{ fontFamily: MONO, fontSize: 14, lineHeight: 20, color: colors.ink }}>
+        {text}
+      </Text>
+    </View>
+  );
+
+  const unsupportedCard = (
+    <View style={{ ...documentCardStyle, gap: spacing.xs }}>
+      <Text style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>{viewer.label}</Text>
+      <Secondary>
+        {viewer.reason ?? 'This file cannot be shown inside My Agent. Open it in another app on your phone, or share it.'}
+      </Secondary>
+    </View>
+  );
+
+  const renderPreview = () => {
+    if (previewLoading && mode !== 'pdf') {
+      return (
+        <View style={{ paddingVertical: spacing.xxl, alignItems: 'center', gap: spacing.md }}>
+          <ActivityIndicator color={colors.accent} accessibilityLabel="Loading preview" />
+          <Secondary>Loading preview…</Secondary>
+        </View>
+      );
+    }
+    if (previewError) return <ErrorState message={previewError} />;
+    if (mode === 'image' && localUri) {
+      return (
+        <Pressable
+          accessibilityRole="imagebutton"
+          accessibilityLabel={`Open ${name} in the viewer`}
+          onPress={openInViewer}
+          style={{
+            borderWidth: hairline,
+            borderColor: colors.line,
+            borderRadius: radii.card,
+            overflow: 'hidden',
+            backgroundColor: colors.surfaceSage,
+          }}
+        >
+          <Image
+            source={{ uri: localUri }}
+            style={{ width: '100%', height: 320 }}
+            resizeMode="contain"
+            accessibilityLabel={`Preview of ${name}. Tap to open in the viewer.`}
+            accessibilityRole="image"
+          />
+        </Pressable>
+      );
+    }
+    if (mode === 'docx' || mode === 'odt' || mode === 'rtf') {
+      return richDocument ? <RichDocumentView document={richDocument} /> : null;
+    }
+    if (mode === 'xlsx' || mode === 'ods') {
+      return workbook ? <SpreadsheetView sheets={workbook.sheets} /> : null;
+    }
+    if (mode === 'pptx' || mode === 'odp') {
+      return presentation ? <SlidesView slides={presentation.slides} /> : null;
+    }
+    if (mode === 'table' && textPreview !== null) {
+      return (
+        <SpreadsheetView
+          sheets={[
+            {
+              name: 'Table',
+              rows: tableSheet,
+              rowCount: tableSheet.length,
+              colCount: tableSheet.reduce((max, row) => Math.max(max, row.length), 0),
+            },
+          ]}
+        />
+      );
+    }
+    if (mode === 'markdown' && textPreview !== null) {
+      return (
+        <View style={{ gap: spacing.sm }}>
+          <View style={{ flexDirection: 'row', gap: spacing.sm }}>
+            <ChoiceChip label="Formatted" selected={markdownView === 'formatted'} onPress={() => setMarkdownView('formatted')} />
+            <ChoiceChip label="Raw" selected={markdownView === 'raw'} onPress={() => setMarkdownView('raw')} />
+          </View>
+          {markdownView === 'formatted' ? (
+            <View style={documentCardStyle}>
+              <Markdown text={textPreview} />
+            </View>
+          ) : (
+            monospaceCard(textPreview)
+          )}
+        </View>
+      );
+    }
+    if (mode === 'code' && isJson && textPreview !== null) {
+      const formatted = jsonInfo?.valid ? jsonInfo.formatted : textPreview;
+      return (
+        <View style={{ gap: spacing.sm }}>
+          <View style={{ flexDirection: 'row', gap: spacing.sm }}>
+            <ChoiceChip label="Formatted" selected={jsonView === 'formatted'} onPress={() => setJsonView('formatted')} />
+            <ChoiceChip label="Raw" selected={jsonView === 'raw'} onPress={() => setJsonView('raw')} />
+          </View>
+          {jsonInfo && !jsonInfo.valid ? (
+            <Secondary>This JSON could not be parsed, so the raw text is shown.</Secondary>
+          ) : null}
+          {monospaceCard(jsonView === 'formatted' ? formatted : textPreview)}
+        </View>
+      );
+    }
+    if (mode === 'code' || mode === 'text') {
+      return textPreview !== null ? monospaceCard(textPreview) : null;
+    }
+    if (mode === 'audio') {
+      return (
+        <View style={{ alignItems: 'flex-start' }}>
+          <VoicePlayer artifact={artifact} />
+        </View>
+      );
+    }
+    if (mode === 'video') {
+      return (
+        <View style={{ ...documentCardStyle, gap: spacing.md }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+            <View
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: 24,
+                backgroundColor: colors.surfaceSage,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Play size={22} color={colors.accent} fill={colors.accent} strokeWidth={1.75} />
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.medium }} numberOfLines={1}>
+                {name}
+              </Text>
+              <Secondary>{formatBytes(size)}</Secondary>
+            </View>
+          </View>
+          <Button label="Play video" fullWidth={false} onPress={openVideo} accessibilityHint="Opens the video player in My Agent" />
+        </View>
+      );
+    }
+    if (mode === 'legacy-office' || mode === 'unsupported') return unsupportedCard;
+    return null;
+  };
+
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top', 'left', 'right', 'bottom']}>
       <ScreenHeader title={title} onBack={goBackSafe} />
@@ -488,8 +753,11 @@ function ArtifactContent() {
             <Secondary>Loading preview…</Secondary>
           </View>
         ) : previewError ? (
-          <View style={{ padding: spacing.lg }}>
-            <ErrorState message={previewError} />
+          <View style={{ flex: 1 }}>
+            <View style={{ padding: spacing.lg }}>
+              <ErrorState message={previewError} />
+            </View>
+            <View style={{ paddingHorizontal: spacing.lg }}>{actionButtons}</View>
           </View>
         ) : hostHtml ? (
           <View style={{ flex: 1 }}>
@@ -527,96 +795,42 @@ function ArtifactContent() {
         ) : (
           <View style={{ flex: 1 }} />
         )
-      ) : (
-        <ScrollView contentContainerStyle={{ padding: spacing.lg, gap: spacing.lg }}>
-          <View style={{ gap: 2 }}>
-            <Text style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>{currentName}</Text>
-            <Secondary>
-              {mimeType} · {formatBytes(record?.size ?? size)}
-              {record?.version ? ` · ${fileVersionLabel(record.version.version)}` : ''}
-            </Secondary>
+      ) : mode === 'pdf' ? (
+        <View style={{ flex: 1 }}>
+          <View style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, gap: 2 }}>
+            {metaBlock}
           </View>
-
           {previewLoading ? (
-            <View style={{ paddingVertical: spacing.xxl, alignItems: 'center', gap: spacing.md }}>
+            <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: spacing.md }}>
               <ActivityIndicator color={colors.accent} accessibilityLabel="Loading preview" />
               <Secondary>Loading preview…</Secondary>
             </View>
           ) : previewError ? (
-            <ErrorState message={previewError} />
-          ) : isImage && localUri ? (
-            <Pressable
-              accessibilityRole="imagebutton"
-              accessibilityLabel={`Open ${name} in the viewer`}
-              onPress={openInViewer}
-              style={{
-                borderWidth: hairline,
-                borderColor: colors.line,
-                borderRadius: radii.card,
-                overflow: 'hidden',
-                backgroundColor: colors.surfaceSage,
-              }}
-            >
-              <Image
-                source={{ uri: localUri }}
-                style={{ width: '100%', height: 320 }}
-                resizeMode="contain"
-                accessibilityLabel={`Preview of ${name}. Tap to open in the viewer.`}
-                accessibilityRole="image"
-              />
-            </Pressable>
-          ) : isText && textPreview !== null && previewKind === 'table' ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={true} style={{ borderWidth: hairline, borderColor: colors.line, borderRadius: radii.card, backgroundColor: colors.surface }}>
-              <View>
-                {parseDelimited(textPreview).slice(0, 200).map((row, rowIndex) => (
-                  <View key={rowIndex} style={{ flexDirection: 'row', borderTopWidth: rowIndex === 0 ? 0 : hairline, borderColor: colors.line }}>
-                    {row.map((cell, cellIndex) => (
-                      <View key={cellIndex} style={{ minWidth: 110, paddingHorizontal: spacing.sm, paddingVertical: 8 }}>
-                        <Text selectable style={{ ...typeScale.caption, color: rowIndex === 0 ? colors.ink : colors.inkMuted, fontFamily: rowIndex === 0 ? fonts.semibold : fonts.body }}>
-                          {cell}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                ))}
-              </View>
-            </ScrollView>
-          ) : isText && textPreview !== null ? (
-            <View
-              style={{
-                borderWidth: hairline,
-                borderColor: colors.line,
-                borderRadius: radii.card,
-                backgroundColor: colors.surface,
-                padding: spacing.md,
-              }}
-            >
-              <Text
-                selectable
-                style={{ fontFamily: MONO, fontSize: 14, lineHeight: 20, color: colors.ink }}
-              >
-                {textPreview}
-              </Text>
+            <View style={{ flex: 1, padding: spacing.lg }}>
+              <ErrorState message={previewError} />
             </View>
+          ) : localUri ? (
+            <PdfDocumentView localUri={localUri} onOpenExternal={() => void runAction('open')} />
           ) : (
-            <View
-              style={{
-                borderWidth: hairline,
-                borderColor: colors.line,
-                borderRadius: radii.card,
-                backgroundColor: colors.surface,
-                padding: spacing.lg,
-                gap: spacing.xs,
-              }}
-            >
-              <Text style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>
-                No preview for this file type
-              </Text>
-              <Secondary>
-                {support.missing || 'This file cannot be shown inside My Agent. Open it in another app on your phone, or share it.'}
-              </Secondary>
-            </View>
+            <View style={{ flex: 1 }} />
           )}
+          <View
+            style={{
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.sm,
+              borderTopWidth: hairline,
+              borderColor: colors.line,
+              backgroundColor: colors.background,
+            }}
+          >
+            {actionButtons}
+          </View>
+        </View>
+      ) : (
+        <ScrollView contentContainerStyle={{ padding: spacing.lg, gap: spacing.lg }}>
+          {metaBlock}
+
+          {renderPreview()}
 
           {actionButtons}
 

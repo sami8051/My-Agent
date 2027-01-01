@@ -17,7 +17,7 @@ make_icon = __import__("make-icon")
 GROUND = (22, 23, 19, 255)  # the app's own dark ground, #161713
 source = Image.open(BRAND / "clay-source.png").convert("RGBA")
 box = source.getchannel("A").getbbox()
-figure = make_icon.warm_ball(source).crop(box)
+figure = source.crop(box)  # keep the green orb everywhere
 opening = source.crop(box)  # the opening picture turns into the logo in the app, with its green ball
 
 

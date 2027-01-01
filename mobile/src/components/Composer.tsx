@@ -4,6 +4,7 @@ import {
   Image,
   Linking,
   PanResponder,
+  Platform,
   Pressable,
   Text,
   TextInput,
@@ -45,6 +46,7 @@ import { allMessages, isAgentWorking } from '../lib/chat-state';
 import { replyAttachment } from '../lib/side-menu';
 import { formatTimer, truncate } from '../lib/format';
 import { directionStyle, isPersianText } from '../lib/direction';
+import { shouldSyncNativeText } from '../lib/composer-input';
 import { fitName } from '../lib/bidi';
 import { composerPlaceholder } from '../lib/chat-avatar';
 import { speechActionRowLabels, speechRowLayout } from '../lib/speech-row';
@@ -276,6 +278,35 @@ export function Composer() {
 
   // A new chat and each chat own their attachments; leaving one drops them.
   const composerChatKey = `${composingChat ? 'new' : chat.activeBotId ?? 'main'}`;
+  const lastTypedDraftRef = useRef(draft);
+  const lastSyncedDraftRef = useRef(draft);
+  const prevExternalDraftRef = useRef(draft);
+  const lastInputChatKeyRef = useRef(composerChatKey);
+  const [localEmpty, setLocalEmpty] = useState(!draft);
+  const [localRtl, setLocalRtl] = useState(isPersianText(draft));
+  // The field is uncontrolled (TASK-18-POLISH 2): only a real programmatic
+  // change (clear after send, fillComposer, voice insert, chat switch) reaches
+  // the native EditText. Typing echoes and stale streaming re-renders never
+  // overwrite the active IME composing span.
+  useEffect(() => {
+    const sync = shouldSyncNativeText({
+      externalDraft: draft,
+      prevExternalDraft: prevExternalDraftRef.current,
+      lastTypedDraft: lastTypedDraftRef.current,
+      lastSyncedDraft: lastSyncedDraftRef.current,
+      chatKey: composerChatKey,
+      prevChatKey: lastInputChatKeyRef.current,
+    });
+    if (sync) {
+      inputRef.current?.setNativeProps({ text: draft });
+      lastSyncedDraftRef.current = draft;
+      lastTypedDraftRef.current = draft;
+      setLocalEmpty(!draft);
+      setLocalRtl(isPersianText(draft));
+    }
+    prevExternalDraftRef.current = draft;
+    lastInputChatKeyRef.current = composerChatKey;
+  }, [draft, composerChatKey]);
   const lastComposerChatKey = useRef(composerChatKey);
   useEffect(() => {
     if (lastComposerChatKey.current === composerChatKey) return;
@@ -1320,7 +1351,7 @@ export function Composer() {
               </View>
             ) : null}
             <View style={{ position: 'relative' }}>
-              {!draft ? (
+              {localEmpty ? (
                 <View
                   pointerEvents="none"
                   accessible={false}
@@ -1354,8 +1385,14 @@ export function Composer() {
               ) : null}
               <TextInput
                 ref={inputRef}
-                value={draft}
+                defaultValue={draft}
                 onChangeText={(value) => {
+                  lastTypedDraftRef.current = value;
+                  lastSyncedDraftRef.current = value;
+                  const nowEmpty = !value;
+                  const nowRtl = isPersianText(value);
+                  setLocalEmpty((current) => (current === nowEmpty ? current : nowEmpty));
+                  setLocalRtl((current) => (current === nowRtl ? current : nowRtl));
                   setDraft(value);
                   if (value.trim()) noteTyping();
                 }}
@@ -1365,9 +1402,12 @@ export function Composer() {
                 style={{
                   ...typeScale.message,
                   color: colors.ink,
-                  fontFamily: isPersianText(draft) ? fonts.persian : fonts.body,
-                  writingDirection: directionStyle(draft).writingDirection,
-                  textAlign: directionStyle(draft).textAlign,
+                  // On Android Vazirmatn draws both Latin and Persian letters,
+                  // so the Typeface never changes mid-typing.
+                  fontFamily:
+                    Platform.OS === 'android' ? fonts.persian : localRtl ? fonts.persian : fonts.body,
+                  writingDirection: localRtl ? 'rtl' : 'ltr',
+                  textAlign: localRtl ? 'right' : 'left',
                   minHeight: touchTarget,
                   maxHeight: 166,
                   paddingHorizontal: spacing.md,

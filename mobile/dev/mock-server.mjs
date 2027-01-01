@@ -507,6 +507,308 @@ function makeChartPng() {
   return encodePng(w, h, buf);
 }
 
+// ---------------------------------------------------------------------------
+// Sample documents for the in-app viewer (TASK-DOCS-VIEWER 5)
+// Built at startup with built-in zlib: no binary fixtures in git.
+// ---------------------------------------------------------------------------
+
+function makeZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
+    const compressed = zlib.deflateRawSync(raw);
+    const crc = crc32(raw);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x21, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    localParts.push(local, nameBuf, compressed);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0x21, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+    offset += local.length + nameBuf.length + compressed.length;
+  }
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function makeSamplePdf() {
+  const page1 = [
+    'BT',
+    '/F1 26 Tf',
+    '72 720 Td',
+    '(Quarterly Summary) Tj',
+    '/F1 13 Tf',
+    '0 -32 Td',
+    '(Revenue grew steadily this quarter, and the team finished every planned milestone.) Tj',
+    'ET',
+  ].join('\n');
+  const page2 = [
+    'BT',
+    '/F1 26 Tf',
+    '72 720 Td',
+    '(Highlights) Tj',
+    '/F1 13 Tf',
+    '0 -32 Td',
+    '(1. New customers joined in January.) Tj',
+    '0 -18 Td',
+    '(2. The roadmap is ready for review.) Tj',
+    'ET',
+  ].join('\n');
+  const objects = [];
+  objects[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objects[2] = '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>';
+  objects[3] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>';
+  objects[4] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>';
+  objects[5] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+  objects[6] = `<< /Length ${Buffer.byteLength(page1, 'latin1')} >>\nstream\n${page1}\nendstream`;
+  objects[7] = `<< /Length ${Buffer.byteLength(page2, 'latin1')} >>\nstream\n${page2}\nendstream`;
+  let pdf = '%PDF-1.4\n%\xE2\xE3\xCF\xD3\n';
+  const offsets = [0];
+  for (let index = 1; index <= 7; index++) {
+    offsets[index] = Buffer.byteLength(pdf, 'latin1');
+    pdf += `${index} 0 obj\n${objects[index]}\nendobj\n`;
+  }
+  const xrefOffset = Buffer.byteLength(pdf, 'latin1');
+  pdf += 'xref\n0 8\n0000000000 65535 f \n';
+  for (let index = 1; index <= 7; index++) {
+    pdf += `${String(offsets[index]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
+}
+
+function makeSampleDocx() {
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Project Brief</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">This project brings the quarterly plan into one clear place. </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>Everyone can read it in the app.</w:t></w:r></w:p>
+<w:p><w:r><w:t>گزارش خلاصه پروژه و مراحل بعدی</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Review the scope with the team.</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Share the draft with the owner.</w:t></w:r></w:p>
+<w:tbl>
+<w:tr><w:tc><w:p><w:r><w:t>Phase</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Due</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>Planning</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Sam</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>January</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>Launch</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Alex</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>March</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl>
+<w:p><w:r><w:br w:type="page"/></w:r></w:p>
+<w:p><w:r><w:t>Thank you for reading.</w:t></w:r></w:p>
+<w:sectPr/></w:body></w:document>`;
+  const numberingXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>`;
+  return makeZip([
+    {
+      name: '[Content_Types].xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>`,
+    },
+    {
+      name: '_rels/.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+    },
+    {
+      name: 'word/_rels/document.xml.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`,
+    },
+    { name: 'word/document.xml', data: documentXml },
+    { name: 'word/numbering.xml', data: numberingXml },
+  ]);
+}
+
+function makeSampleXlsx() {
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Monthly" sheetId="2" r:id="rId2"/></sheets></workbook>`;
+  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`;
+  const sharedStrings = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="8" uniqueCount="8"><si><t>Category</t></si><si><t>Amount</t></si><si><t>Rent</t></si><si><t>Food</t></si><si><t>Total</t></si><si><t>Month</t></si><si><t>January</t></si><si><t>February</t></si></sst>`;
+  const sheet1 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>1200</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>450</v></c></row><row r="4"><c r="A4" t="s"><v>4</v></c><c r="B4"><f>SUM(B2:B3)</f><v>1650</v></c></row></sheetData></worksheet>`;
+  const sheet2 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>5</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>6</v></c><c r="B2"><v>1400</v></c></row><row r="3"><c r="A3" t="s"><v>7</v></c><c r="B3"><v>1550</v></c></row></sheetData></worksheet>`;
+  return makeZip([
+    {
+      name: '[Content_Types].xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>`,
+    },
+    {
+      name: '_rels/.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    },
+    { name: 'xl/workbook.xml', data: workbookXml },
+    { name: 'xl/_rels/workbook.xml.rels', data: relsXml },
+    { name: 'xl/sharedStrings.xml', data: sharedStrings },
+    { name: 'xl/worksheets/sheet1.xml', data: sheet1 },
+    { name: 'xl/worksheets/sheet2.xml', data: sheet2 },
+  ]);
+}
+
+const PPTX_NS = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
+
+function pptxShape(id, name, phType, paragraphs, title = false) {
+  const ph = phType ? `<p:ph${phType === 'body' ? ' type="body"' : ` type="${phType}"`}/>` : '';
+  const body = paragraphs
+    .map((paragraph) => {
+      const bullet = title ? '' : '<a:pPr lvl="0"/>';
+      return `<a:p>${bullet}<a:r><a:t>${paragraph}</a:t></a:r></a:p>`;
+    })
+    .join('');
+  return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>${ph}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>${body}</p:txBody></p:sp>`;
+}
+
+function pptxSlide(title, bullets, table = null) {
+  const shapes = [pptxShape(2, 'Title 1', 'title', [title], true), pptxShape(3, 'Content 1', 'body', bullets)];
+  if (table) {
+    const rows = table
+      .map((row) => `<a:tr h="370840">${row.map((cell) => `<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>${cell}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>`).join('')}</a:tr>`)
+      .join('');
+    shapes.push(`<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="Table 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="457200" y="3200400"/><a:ext cx="6858000" cy="1600200"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/><a:tblGrid/><a:tr><a:trPlaceholder/></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`.replace(/<a:tbl>.*<\/a:tbl>/, `<a:tbl><a:tblPr/><a:tblGrid/>${rows}</a:tbl>`));
+  }
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld ${PPTX_NS}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${shapes.join('')}</p:spTree></p:cSld></p:sld>`;
+}
+
+function pptxNotes(text) {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes ${PPTX_NS}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${pptxShape(2, 'Notes', 'body', [text])}</p:spTree></p:cSld></p:notes>`;
+}
+
+function makeSamplePptx() {
+  const presentation = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation ${PPTX_NS}><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/></p:sldIdLst></p:presentation>`;
+  const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/></Relationships>`;
+  const slide1Rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>`;
+  return makeZip([
+    {
+      name: '[Content_Types].xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/slides/slide3.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/></Types>`,
+    },
+    {
+      name: '_rels/.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
+    },
+    { name: 'ppt/presentation.xml', data: presentation },
+    { name: 'ppt/_rels/presentation.xml.rels', data: rels },
+    {
+      name: 'ppt/slides/slide1.xml',
+      data: pptxSlide('Product Roadmap', ['Launch in January', 'Beta in March', 'Review in May']),
+    },
+    {
+      name: 'ppt/slides/slide2.xml',
+      data: pptxSlide('Milestones', ['January: first release', 'March: beta testers', 'May: full launch']),
+    },
+    {
+      name: 'ppt/slides/slide3.xml',
+      data: pptxSlide('Summary', ['Clear plan for every quarter'], [
+        ['Quarter', 'Goal'],
+        ['Q1', 'Launch'],
+        ['Q2', 'Growth'],
+      ]),
+    },
+    { name: 'ppt/slides/_rels/slide1.xml.rels', data: slide1Rels },
+    { name: 'ppt/notesSlides/notesSlide1.xml', data: pptxNotes('Welcome everyone to the roadmap review.') },
+  ]);
+}
+
+const sampleAttachmentRefs = [];
+
+function makeSampleDocuments() {
+  const meetingNotes =
+    '# Meeting Notes\n\n' +
+    '## Decisions\n\n' +
+    '- **Launch date** is set for January.\n' +
+    '- Use `npm run mock` to start the test server.\n\n' +
+    '### Next steps\n\n' +
+    'We will share the draft with the team this week.\n\n' +
+    'گزارش جلسه امروز آماده شد و مراحل بعدی مشخص است.\n';
+  return [
+    {
+      title: 'Quarterly Summary',
+      type: 'docs',
+      name: 'quarterly-summary.pdf',
+      mimeType: 'application/pdf',
+      buffer: makeSamplePdf(),
+    },
+    {
+      title: 'Project Brief',
+      type: 'docs',
+      name: 'project-brief.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      buffer: makeSampleDocx(),
+    },
+    {
+      title: 'Budget 2027',
+      type: 'data',
+      name: 'budget-2027.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer: makeSampleXlsx(),
+    },
+    {
+      title: 'Product Roadmap',
+      type: 'slides',
+      name: 'roadmap-deck.pptx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      buffer: makeSamplePptx(),
+    },
+    {
+      title: 'Meeting Notes',
+      type: 'docs',
+      name: 'meeting-notes.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from(meetingNotes, 'utf8'),
+    },
+  ];
+}
+
 function seed() {
   let runMessage;
   let inboxAnswer;
@@ -516,8 +818,24 @@ function seed() {
   // and the next question are a full hour apart (TASK-19C 6): the chat shows a
   // time line before every new pair and before the first message.
   const SEED_PAIR_GAP_MS = 3600_000 + 10_000;
+  let runMessageTime = nowIso(-3 * 3600_000);
+  let runScheduledTime = nowIso(-3 * 3600_000 - 60_000);
+  const seedNow = Date.now();
+  const seedMidnight = new Date(seedNow);
+  seedMidnight.setHours(0, 0, 0, 0);
+  const seedDayStart = seedMidnight.getTime();
+  // Just after midnight the last pairs would cross midnight and get an extra
+  // day-boundary time line; keep the last pairs before midnight instead.
+  const seedBeforeMidnight = seedNow - seedDayStart < 3 * 3600_000;
   for (let i = 1; i <= 24; i++) {
-    const base = Date.now() - (25 - i) * SEED_PAIR_GAP_MS;
+    const base = seedBeforeMidnight
+      ? seedDayStart - 10_000 - (25 - i) * SEED_PAIR_GAP_MS
+      : Date.now() - (25 - i) * SEED_PAIR_GAP_MS;
+    if (i === 23) {
+      // The scheduled run sits 40 s before Earlier question 23, as TASK-19C 6 expects.
+      runMessageTime = new Date(base - 40_000).toISOString();
+      runScheduledTime = new Date(base - 60_000).toISOString();
+    }
     state.messages.push(
       {
         id: randomUUID(),
@@ -586,7 +904,7 @@ function seed() {
     role: 'assistant',
     text: 'Your inbox has 3 messages that need a reply today: from Dana, from the bank, and a meeting invite from Sam.',
     turnId: 'run-turn-1',
-    createdAt: nowIso(-3 * 3600_000),
+    createdAt: runMessageTime,
     attachments: [],
     presentation: {
       version: 1,
@@ -610,9 +928,9 @@ function seed() {
       scheduleId: '22222222-2222-4222-8222-222222222222',
       title: 'Morning inbox check',
       turnId: 'run-turn-1',
-      scheduledFor: nowIso(-3 * 3600_000 - 60_000),
+      scheduledFor: runScheduledTime,
       timeZone: 'UTC',
-      createdAt: nowIso(-3 * 3600_000),
+      createdAt: runMessageTime,
       status: 'succeeded',
       error: null,
       observation: null,
@@ -770,6 +1088,35 @@ function seed() {
       url: `/api/artifacts/${pngId}/content`,
     },
   });
+
+  // Sample PDF, DOCX, XLSX, PPTX and Markdown files for the in-app viewer.
+  const sampleDocuments = makeSampleDocuments();
+  sampleAttachmentRefs.length = 0;
+  for (let index = 0; index < sampleDocuments.length; index++) {
+    const sample = sampleDocuments[index];
+    const contentId = randomUUID();
+    const artifact = {
+      id: contentId,
+      name: sample.name,
+      mimeType: sample.mimeType,
+      size: sample.buffer.length,
+      url: `/api/artifacts/${contentId}/content`,
+    };
+    state.artifactFiles.set(contentId, {
+      buffer: sample.buffer,
+      mimeType: sample.mimeType,
+      name: sample.name,
+    });
+    state.artifacts.push({
+      id: contentId,
+      title: sample.title,
+      type: sample.type,
+      version: 1,
+      createdAt: nowIso(-(index + 1) * 45 * 60_000),
+      artifact,
+    });
+    sampleAttachmentRefs.push({ ...artifact });
+  }
 
   }
 
@@ -3146,10 +3493,11 @@ if (!EMPTY) {
     {
       id: 'aaaa0000-5555-4111-8111-111111111118',
       role: 'assistant',
-      text: 'I updated the week planner and made a small notes app.',
+      text:
+        'I updated the week planner and made a small notes app.\n\nHere are the documents I prepared for you — tap one to read it inside My Agent.',
       turnId: 'seed-app-turn-2',
       createdAt: new Date(t0).toISOString(),
-      attachments: [],
+      attachments: sampleAttachmentRefs.map((artifact) => ({ ...artifact })),
     },
   );
 }

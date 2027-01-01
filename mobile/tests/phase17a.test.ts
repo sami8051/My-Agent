@@ -364,11 +364,10 @@ test('item 7: file kinds, preview support and missing packages are named', () =>
   assert.equal(filePreviewKind('text/x-python', 'main.py'), 'code');
   assert.equal(filePreviewKind('image/png', 'pic.png'), 'image');
   const pdf = previewSupport('pdf');
-  assert.equal(pdf.available, false);
-  assert.ok(pdf.missing);
+  assert.equal(pdf.available, true);
   assert.equal(previewSupport('table').available, true);
   assert.equal(previewSupport('code').available, true);
-  assert.equal(previewSupport('slides').available, false);
+  assert.equal(previewSupport('slides').available, true);
 });
 
 test('item 7: delimited tables are parsed with quotes and a file edit guards against a newer version', () => {

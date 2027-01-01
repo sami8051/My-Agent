@@ -39,6 +39,7 @@ import {
   type LibrarySegment,
 } from '../../lib/library-apps';
 import {
+  canReadTextSnippet,
   changedToday,
   isNewEntry,
   libraryTime,
@@ -48,6 +49,7 @@ import {
   splitPinned,
   withoutChanged,
 } from '../../lib/library';
+import { artifactRouteParams } from '../../lib/document-viewer';
 import { bottomBarClearance } from '../../lib/bottom-bar';
 import { markLibraryOpened, pinLibraryEntry, useLibraryPrefs } from '../../state/library-prefs';
 import { deleteChatQuestion } from '../../lib/chat-delete';
@@ -187,9 +189,12 @@ function ChangedCard({
   const { makeImageSource, readArtifactText } = useApp();
   const [lines, setLines] = useState<string[]>([]);
   const kind = previewKind(entry);
+  const readable = canReadTextSnippet(entry);
+  const extension =
+    entry.artifact.name.includes('.') ? entry.artifact.name.slice(entry.artifact.name.lastIndexOf('.') + 1).toUpperCase() : typeLabels[entry.type].toUpperCase();
 
   useEffect(() => {
-    if (kind !== 'doc') return undefined;
+    if (!readable) return undefined;
     let cancelled = false;
     void readArtifactText(entry.artifact)
       .then((text) => {
@@ -199,7 +204,7 @@ function ChangedCard({
     return () => {
       cancelled = true;
     };
-  }, [entry.artifact, kind, readArtifactText]);
+  }, [entry.artifact, readable, readArtifactText]);
 
   return (
     <Pressable
@@ -224,7 +229,7 @@ function ChangedCard({
             contentFit="cover"
             accessibilityLabel={entry.title}
           />
-        ) : kind === 'doc' ? (
+        ) : readable ? (
           <View style={{ padding: spacing.sm, alignSelf: 'stretch' }}>
             {(lines.length ? lines : ['…']).map((line, index) => (
               <Text
@@ -237,7 +242,23 @@ function ChangedCard({
             ))}
           </View>
         ) : (
-          <FileTile type={entry.type} imageUrl={null} />
+          <View style={{ alignItems: 'center', justifyContent: 'center', gap: 4 }}>
+            <FileTile type={entry.type} imageUrl={null} />
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1,
+                borderRadius: radii.pill,
+                backgroundColor: colors.background,
+                borderWidth: hairline,
+                borderColor: colors.line,
+              }}
+            >
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted, fontFamily: fonts.semibold }}>
+                {extension}
+              </Text>
+            </View>
+          </View>
         )}
         {isNew ? (
           <View
@@ -516,7 +537,7 @@ function LibraryContent() {
                   key={`changed:${entry.id}`}
                   entry={entry}
                   isNew={isNewEntry(entry, prefs.opened)}
-                  onPress={() => openSheetEntry(entry)}
+                  onPress={() => openEntry(entry)}
                 />
               ))}
             </ScrollView>
@@ -569,14 +590,21 @@ function LibraryContent() {
     }
   }
 
-  const openEntry = (entry: ArtifactEntry) => {
+  // Hoisted so the header (Changed today) and rows can open files inside the app.
+  function openEntry(entry: ArtifactEntry) {
     if (isVideoFile(entry.artifact.mimeType, entry.artifact.name)) {
       openVideoEntry(entry);
       return;
     }
-    // Pictures and documents open as a sheet over the page (TASK-18A 3).
-    openSheetEntry(entry);
-  };
+    if (isImageMime(entry.artifact.mimeType, entry.artifact.name) || previewKind(entry) === 'image') {
+      // Pictures keep the sheet preview over the page (TASK-18A 3).
+      openSheetEntry(entry);
+      return;
+    }
+    // Every document and file opens in the in-app document viewer (TASK-DOCS-VIEWER 4).
+    markLibraryOpened(entry.id);
+    router.push(artifactRouteParams(entry.artifact, entry.title));
+  }
 
   if (items === null && !error && segment !== 'apps') {
     return (

@@ -39,6 +39,7 @@ import { alert } from '../lib/alert';
 import { ownerName } from '../lib/bidi';
 import { formatBytes, truncate } from '../lib/format';
 import { isAudioFile } from '../lib/files';
+import { artifactRouteParams } from '../lib/document-viewer';
 import { audioClock, audioPosition, audioProgress, voiceToggleAction } from '../lib/voice-player';
 import { markdownPlainText } from '../lib/markdown';
 import { canAnswerApproval } from '../lib/payloads';
@@ -130,7 +131,7 @@ function collectChatVideos(messages: Message[], context: VideoContext): VideoDes
 }
 
 /** Small voice message player: play/pause, length and position (TASK-19D 4). */
-function VoicePlayer({ artifact }: { artifact: Artifact }) {
+export function VoicePlayer({ artifact }: { artifact: Artifact }) {
   const { colors } = useTheme();
   const { makeImageSource } = useApp();
   const source = useMemo(() => makeImageSource(artifact.url), [artifact.url, makeImageSource]);
@@ -239,7 +240,7 @@ function VoicePlayer({ artifact }: { artifact: Artifact }) {
 
 function AttachmentView({ artifact }: { artifact: Artifact }) {
   const { colors } = useTheme();
-  const { openArtifact, shareArtifact } = useApp();
+  const { shareArtifact } = useApp();
   if (isAudioFile(artifact.mimeType, artifact.name)) {
     return <VoicePlayer artifact={artifact} />;
   }
@@ -262,7 +263,7 @@ function AttachmentView({ artifact }: { artifact: Artifact }) {
         accessibilityRole="button"
         accessibilityLabel={`Open file ${artifact.name}`}
         onPress={() => {
-          void openArtifact(artifact).catch((error: Error) => alert('Could not open the file', error.message));
+          router.push(artifactRouteParams(artifact));
         }}
         style={{ flex: 1, paddingVertical: spacing.sm }}
       >
@@ -288,6 +289,58 @@ function AttachmentView({ artifact }: { artifact: Artifact }) {
 // ---------------------------------------------------------------------------
 // Approval card
 // ---------------------------------------------------------------------------
+
+// Compact pill/rounded action for the single-row approval bar (TASK-18-POLISH 1).
+function ApprovalButton({
+  label,
+  tone,
+  grow = false,
+  onPress,
+  accessibilityHint,
+}: {
+  label: string;
+  tone: 'primary' | 'warning' | 'outline' | 'ghost';
+  grow?: boolean;
+  onPress: () => void;
+  accessibilityHint?: string;
+}) {
+  const { colors } = useTheme();
+  const palette =
+    tone === 'warning'
+      ? { bg: colors.error, fg: colors.onPrimary, border: colors.error }
+      : tone === 'primary'
+        ? { bg: colors.primary, fg: colors.onPrimary, border: colors.primary }
+        : tone === 'outline'
+          ? { bg: 'transparent', fg: colors.ink, border: colors.line }
+          : { bg: 'transparent', fg: colors.accent, border: 'transparent' };
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityHint={accessibilityHint}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        ...(grow ? { flex: 1 } : null),
+        minHeight: 38,
+        paddingHorizontal: tone === 'ghost' ? 8 : 12,
+        borderRadius: 10,
+        borderWidth: hairline,
+        borderColor: palette.border,
+        backgroundColor: palette.bg,
+        alignItems: 'center',
+        justifyContent: 'center',
+        opacity: pressed ? 0.8 : 1,
+      })}
+    >
+      <Text
+        numberOfLines={1}
+        style={{ fontSize: 13, lineHeight: 18, fontFamily: fonts.semibold, color: palette.fg }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
 
 function ApprovalCard({ message }: { message: Message }) {
   const { colors } = useTheme();
@@ -331,15 +384,15 @@ function ApprovalCard({ message }: { message: Message }) {
           flexDirection: 'row',
           alignItems: 'center',
           gap: spacing.sm,
-          minHeight: 48,
-          backgroundColor: colors.attentionSurface,
+          minHeight: 40,
+          backgroundColor: colors.surface,
           borderWidth: hairline,
           borderColor: colors.line,
           borderRadius: radii.card,
           paddingHorizontal: spacing.md,
         }}
       >
-        <AppLogo name={approval.app} slug={approval.slug} size={20} />
+        {approval.app ? <AppLogo name={approval.app} slug={approval.slug} size={18} /> : null}
         <Text style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }}>
           {resultLine}
           {approval.app ? ` · ${approval.app}` : ''}
@@ -351,25 +404,37 @@ function ApprovalCard({ message }: { message: Message }) {
   return (
     <View
       style={{
-        backgroundColor: colors.attentionSurface,
+        backgroundColor: colors.surface,
         borderWidth: hairline,
-        borderColor: colors.attention,
+        borderColor: colors.line,
+        borderLeftWidth: 3,
+        borderLeftColor: colors.attention,
         borderRadius: radii.card,
-        padding: spacing.md,
-        gap: spacing.sm,
+        padding: 10,
+        gap: 6,
       }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-        <AppLogo name={approval.app} slug={approval.slug} size={26} />
-        <Ring state={answerable ? 'needs_you' : approval.state === 'done' ? 'done' : approval.state === 'declined' ? 'failed' : 'waiting'} size={20} decorative />
-        <Text style={{ ...typeScale.caption, color: colors.attention, flex: 1 }}>
-          {answerable ? 'Needs you' : approval.state === 'expired' ? 'Expired' : approval.state === 'uncertain' ? 'Not sure it worked' : sending ?? 'Approval'}
-          {approval.app ? ` · ${approval.app}` : ''}
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        {approval.app ? <AppLogo name={approval.app} slug={approval.slug} size={18} /> : null}
+        <Text
+          numberOfLines={2}
+          style={{ ...typeScale.secondaryMedium, fontFamily: fonts.semibold, color: colors.ink, flex: 1 }}
+        >
+          {approval.title}
         </Text>
+        <View
+          style={{
+            backgroundColor: colors.attentionSurface,
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: radii.pill,
+          }}
+        >
+          <Text style={{ ...typeScale.caption, fontSize: 11, lineHeight: 14, color: colors.attention }}>
+            {answerable ? 'Needs you' : approval.state === 'expired' ? 'Expired' : approval.state === 'uncertain' ? 'Not sure it worked' : sending ?? 'Approval'}
+          </Text>
+        </View>
       </View>
-      <Text style={{ ...typeScale.heading, color: colors.attention, fontFamily: fonts.semibold }}>
-        {approval.title}
-      </Text>
       {preview.head.length ? (
         <View>
           {preview.head.map((field, index) => (
@@ -378,13 +443,15 @@ function ApprovalCard({ message }: { message: Message }) {
               style={{
                 flexDirection: 'row',
                 gap: spacing.sm,
-                paddingVertical: 4,
+                paddingVertical: 2,
                 borderTopWidth: index === 0 ? 0 : hairline,
-                borderColor: colors.attention,
+                borderColor: colors.line,
               }}
             >
-              <Text style={{ ...typeScale.secondary, color: colors.attention, width: 76 }}>{field.label}</Text>
-              <Text selectable style={{ ...typeScale.secondary, color: colors.ink, flex: 1 }}>
+              <Text style={{ ...typeScale.secondary, fontSize: 13, lineHeight: 18, color: colors.attention, width: 76 }}>
+                {field.label}
+              </Text>
+              <Text selectable style={{ ...typeScale.secondary, fontSize: 13, lineHeight: 18, color: colors.ink, flex: 1 }}>
                 {field.value}
               </Text>
             </View>
@@ -392,11 +459,11 @@ function ApprovalCard({ message }: { message: Message }) {
         </View>
       ) : null}
       {approval.cardQuestion ? (
-        <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{approval.cardQuestion}</Text>
+        <Text style={{ ...typeScale.secondary, color: colors.ink }}>{approval.cardQuestion}</Text>
       ) : null}
       {body ? (
-        <View style={{ backgroundColor: colors.surface, borderRadius: radii.card, padding: spacing.md, gap: spacing.xs }}>
-          <Text selectable style={{ ...typeScale.secondary, color: colors.ink }}>
+        <View style={{ backgroundColor: colors.background, borderRadius: radii.card, padding: spacing.sm, gap: 2 }}>
+          <Text selectable style={{ ...typeScale.secondary, fontSize: 13, lineHeight: 18, color: colors.ink }}>
             {showAll || !body.canFold ? preview.body : body.text}
           </Text>
           {body.canFold && !showAll ? (
@@ -404,57 +471,62 @@ function ApprovalCard({ message }: { message: Message }) {
               accessibilityRole="button"
               accessibilityLabel={`Show all, ${body.hidden} more lines`}
               onPress={() => setShowAll(true)}
-              style={{ minHeight: 40, justifyContent: 'center', alignSelf: 'flex-start' }}
+              style={{ minHeight: 36, justifyContent: 'center', alignSelf: 'flex-start' }}
             >
               <Text style={{ ...typeScale.secondaryMedium, color: colors.accent }}>Show all</Text>
             </Pressable>
           ) : null}
           {approval.bodyCut ? (
-            <Text style={{ ...typeScale.secondary, color: colors.attention }}>
+            <Text style={{ ...typeScale.caption, color: colors.attention }}>
               Only the beginning is shown. Ask My Agent for the full text before you decide.
             </Text>
           ) : null}
         </View>
       ) : null}
-      {approval.reason ? (
-        <Text style={{ ...typeScale.secondary, color: colors.attention }}>
-          {askReasonText(approval.reason)}
-          {approval.trustCheck ? ` ${trustCheckText(approval.trustCheck)}.` : ''}
-        </Text>
-      ) : null}
-      {approval.failure ? (
-        <Text style={{ ...typeScale.caption, color: colors.error }}>{approval.failure}</Text>
-      ) : null}
-      {!failed && approval.state !== 'uncertain' && approval.state !== 'working' ? (
-        <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{approvalQuietLine(approval)}</Text>
+      {approval.reason || approval.trustCheck || approval.failure || (!failed && approval.state !== 'uncertain' && approval.state !== 'working') ? (
+        <View style={{ gap: 2 }}>
+          {approval.reason ? (
+            <Text style={{ ...typeScale.caption, color: colors.attention }}>
+              {askReasonText(approval.reason)}
+              {approval.trustCheck ? ` ${trustCheckText(approval.trustCheck)}.` : ''}
+            </Text>
+          ) : approval.trustCheck ? (
+            <Text style={{ ...typeScale.caption, color: colors.attention }}>
+              {trustCheckText(approval.trustCheck)}.
+            </Text>
+          ) : null}
+          {approval.failure ? (
+            <Text style={{ ...typeScale.caption, color: colors.error }}>{approval.failure}</Text>
+          ) : null}
+          {!failed && approval.state !== 'uncertain' && approval.state !== 'working' ? (
+            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>{approvalQuietLine(approval)}</Text>
+          ) : null}
+        </View>
       ) : null}
       {answerable ? (
-        <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-          <Button
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <ApprovalButton
             label={action.label}
+            tone={action.warning ? 'warning' : 'primary'}
+            grow
             onPress={() => {
               feelHaptic('start');
               approve(message, true);
             }}
-            disabled={!answerable}
-            style={{ flex: 1, minWidth: 110, ...(action.warning ? { backgroundColor: colors.error, borderColor: colors.error } : {}) }}
           />
-          <Button
+          <ApprovalButton
             label="Don't"
-            variant="outline"
+            tone="outline"
             onPress={() => {
               feelHaptic('decline');
               approve(message, false);
             }}
-            disabled={!answerable}
-            style={{ flex: 1, minWidth: 110, borderColor: colors.attention }}
           />
-          <Button
+          <ApprovalButton
             label="Change…"
-            variant="ghost"
-            fullWidth={false}
-            onPress={() => fillComposer(approvalChangeQuote(approval))}
+            tone="ghost"
             accessibilityHint="Quotes this card in the message field. It approves nothing."
+            onPress={() => fillComposer(approvalChangeQuote(approval))}
           />
         </View>
       ) : null}
