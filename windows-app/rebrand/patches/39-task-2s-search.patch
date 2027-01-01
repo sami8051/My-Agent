@@ -1,0 +1,811 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index a885cec..72fe12f 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -114,6 +114,7 @@ import {
+   validateCropRect,
+   buildQuickBarHtml,
+ } from './myagent/quick-bar.mjs';
++import { runUnifiedSearch, validateSearchQuery } from './myagent/search.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -6244,6 +6245,28 @@ else {
+           safePayload,
+         );
+       });
++      ipcMain.handle('myagent:search:query', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const safePayload =
++          payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
++        const checked = validateSearchQuery(safePayload);
++        if (!checked.ok) return checked;
++        return runUnifiedSearch({
++          engineCall: async (apiPath, options = {}) => {
++            const response = await engineRequest(apiPath, options);
++            const json = await response.json().catch(() => null);
++            return { ok: response.ok, status: response.status, json };
++          },
++          serviceCall: phoneAccess
++            ? (method, apiPath, options) => phoneAccess.serviceCall(method, apiPath, options)
++            : null,
++          query: checked.query,
++          kind: checked.kind,
++          from: checked.from,
++          to: checked.to,
++          limit: checked.limit,
++        });
++      });
+       ipcMain.handle('myagent:backup:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         const config = readBackupConfig(backupConfigPath());
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 6072102..6291df5 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -178,6 +178,9 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     saveConfig: (patch) => invoke('myagent:quickbar:save-config', patch),
+     open: () => invoke('myagent:quickbar:open'),
+   },
++  search: {
++    query: (payload) => invoke('myagent:search:query', payload),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index ed575d4..76e00a1 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -1,6 +1,7 @@
+ {
+   "/": "Chat",
+   "/library": "Library",
++  "/search": "Search",
+   "/tasks": "Scheduled",
+   "/reminders": "Tasks & reminders",
+   "/apps": "Connections",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index f173d07..c0972d7 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -1,5 +1,5 @@
+ {
+-  "sidebar": ["/", "/library", "/tasks", "/reminders", "/apps", "/phones", "/channels", "/usage", "/vault"],
++  "sidebar": ["/", "/search", "/library", "/tasks", "/reminders", "/apps", "/phones", "/channels", "/usage", "/vault"],
+   "settings": [
+     "/settings",
+     "/settings/notifications",
+@@ -17,6 +17,7 @@
+   ],
+   "workspace": [
+     "/",
++    "/search",
+     "/library",
+     "/artifacts",
+     "/my-apps",
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index bd25ec5..ff3f8f0 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -25,6 +25,7 @@ import {
+   ListChecks,
+   LoaderCircle,
+   Plus,
++  Search,
+   Send,
+   Settings,
+   Smartphone,
+@@ -269,6 +270,7 @@ function BotScroll({ children }: { children: ReactNode }) {
+ }
+ 
+ const sidebarIcons: Partial<Record<(typeof sidebarItems)[number]['path'], IconComponent>> = {
++  '/search': Search,
+   '/apps': Blocks,
+   '/reminders': ListChecks,
+   '/phones': Smartphone,
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index e070d0b..1215572 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -3,6 +3,7 @@ import { sidebarItems } from '../lib/navigation';
+ import './page-title.css';
+ 
+ const subtitles: Record<string, string> = {
++  '/search': 'Find chats, files, My apps, tasks and memory in one place.',
+   '/tasks': 'Every schedule in one place.',
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 9522c4f..86eab0f 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -125,6 +125,15 @@ export type MyAgentDesktopBridge = {
+     saveConfig(patch: { enabled?: boolean; shortcut?: string }): Promise<MyAgentQuickBarAnswer>;
+     open(): Promise<{ ok: boolean; message?: string }>;
+   };
++  search?: {
++    query(payload: {
++      query: string;
++      kind?: string;
++      from?: string;
++      to?: string;
++      limit?: number;
++    }): Promise<MyAgentSearchResponse>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -237,6 +246,39 @@ export type MyAgentQuickBarStatus = {
+ 
+ export type MyAgentQuickBarAnswer = MyAgentQuickBarStatus;
+ 
++export type MyAgentSearchKind = 'chats' | 'files' | 'apps' | 'tasks' | 'memory';
++
++export type MyAgentSearchResult = {
++  kind: MyAgentSearchKind;
++  id: string;
++  title: string;
++  snippet: string;
++  at: string | null;
++  route: string;
++  messageId?: string;
++  botId?: string;
++  artifactId?: string;
++  appId?: string;
++  itemId?: string;
++};
++
++export type MyAgentSearchCounts = {
++  all: number;
++  chats: number;
++  files: number;
++  apps: number;
++  tasks: number;
++  memory: number;
++};
++
++export type MyAgentSearchResponse = {
++  ok: boolean;
++  results?: MyAgentSearchResult[];
++  counts?: MyAgentSearchCounts;
++  warnings?: string[];
++  message?: string;
++};
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+@@ -656,6 +698,41 @@ export async function myAgentQuickBarOpen(): Promise<{ ok: boolean; message?: st
+   }
+ }
+ 
++type SearchBridge = NonNullable<MyAgentDesktopBridge['search']>;
++
++function searchBridge(): SearchBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { search?: SearchBridge } })
++    .myAgentDesktop;
++  return bridge?.search ?? null;
++}
++
++export async function myAgentSearchQuery(payload: {
++  query: string;
++  kind?: string;
++  from?: string;
++  to?: string;
++  limit?: number;
++}): Promise<MyAgentSearchResponse> {
++  const bridge = searchBridge();
++  if (typeof bridge?.query !== 'function') {
++    return { ok: false, message: 'Search is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.query(payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The search could not be done.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The search could not be done.',
++    };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index 8ff187a..1eba238 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -4,6 +4,7 @@ import sidebarRoutes from '../../shared/app-route-groups.json' with { type: 'jso
+ const sidebarKeys: Record<string, string> = {
+   '/': '1',
+   '/library': '7',
++  '/search': '',
+   '/tasks': '2',
+   '/reminders': '9',
+   '/apps': '3',
+diff --git a/src/web/pages/search.css b/src/web/pages/search.css
+new file mode 100644
+index 0000000..2d0b6e2
+--- /dev/null
++++ b/src/web/pages/search.css
+@@ -0,0 +1,243 @@
++.se-page {
++  display: flex;
++  flex-direction: column;
++  gap: 18px;
++  max-width: 880px;
++  padding-bottom: 48px;
++}
++
++.se-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++
++.se-form {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++}
++
++.se-field {
++  display: flex;
++  flex: 1 1 280px;
++  flex-direction: column;
++  gap: 5px;
++  min-width: 0;
++}
++
++.se-field > span,
++.se-date > span {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++}
++
++.se-submit {
++  min-height: 32px;
++  padding: 0 16px;
++  border: 1px solid var(--primary);
++  border-radius: var(--control-radius);
++  background: var(--primary);
++  color: var(--primary-foreground);
++  font: inherit;
++  font-size: var(--text-control);
++  font-weight: 500;
++  cursor: pointer;
++}
++
++.se-submit:hover:not(:disabled) {
++  background: var(--primary-hover);
++}
++
++.se-submit:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++
++.se-submit:focus-visible,
++.se-chip:focus-visible,
++.se-result:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.se-filters {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++
++.se-chips {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.se-chip {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  min-height: 30px;
++  padding: 4px 12px;
++  border: 1px solid var(--color-border);
++  border-radius: 999px;
++  background: var(--color-bg-page);
++  color: var(--color-text);
++  font: inherit;
++  font-size: 13px;
++  line-height: 1.3;
++  cursor: pointer;
++}
++
++.se-chip:hover {
++  background: var(--control-hover);
++}
++
++.se-chip[aria-pressed='true'] {
++  border-color: var(--primary);
++  background: var(--primary);
++  color: var(--primary-foreground);
++}
++
++.se-chip-count {
++  font-size: 12px;
++  opacity: 0.8;
++}
++
++.se-dates {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++}
++
++.se-date {
++  display: flex;
++  flex: 0 1 180px;
++  flex-direction: column;
++  gap: 4px;
++  min-width: 140px;
++}
++
++.se-field input,
++.se-date input {
++  min-height: 32px;
++  padding: 0 8px;
++  border: 1px solid var(--input-border, var(--color-border));
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: var(--text-control);
++}
++
++.se-field input:focus-visible,
++.se-date input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++
++.se-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.se-summary {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.se-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.se-results {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.se-result {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  width: 100%;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++  color: var(--color-text);
++  font: inherit;
++  text-align: start;
++  cursor: pointer;
++}
++
++.se-result:hover {
++  border-color: var(--accent-border, var(--color-border));
++  background: var(--control-hover);
++}
++
++.se-result-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 10px;
++}
++
++.se-badge {
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.5;
++}
++
++.se-result-meta {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.se-result-title {
++  font-size: 14px;
++  font-weight: 500;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.se-result-snippet {
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++  overflow-wrap: anywhere;
++}
++
++@media (max-width: 640px) {
++  .se-page {
++    padding-bottom: 32px;
++  }
++  .se-section {
++    padding: 14px;
++  }
++  .se-date {
++    flex: 1 1 140px;
++  }
++}
+diff --git a/src/web/pages/search.tsx b/src/web/pages/search.tsx
+new file mode 100644
+index 0000000..c38076a
+--- /dev/null
++++ b/src/web/pages/search.tsx
+@@ -0,0 +1,302 @@
++// TASK-2S: Search everything.
++// One fast search across chats and messages, files and artifacts, My apps and
++// their items, schedules, reminders and to-dos, and memory notes and skills.
++// Nothing is stored here: the local engine and the local My apps service are
++// asked on demand through the narrow desktop bridge.
++import { useEffect, useRef, useState } from 'react';
++import { Notice } from '../ui/ui';
++import { focusMessage } from '../lib/bots';
++import { navigate } from '../lib/navigation';
++import {
++  myAgentSearchQuery,
++  type MyAgentSearchCounts,
++  type MyAgentSearchKind,
++  type MyAgentSearchResult,
++} from '../lib/myagent-desktop';
++import './search.css';
++
++type KindChoice = 'all' | MyAgentSearchKind;
++
++const KIND_CHOICES: Array<{ value: KindChoice; label: string }> = [
++  { value: 'all', label: 'All' },
++  { value: 'chats', label: 'Chats' },
++  { value: 'files', label: 'Files' },
++  { value: 'apps', label: 'My apps' },
++  { value: 'tasks', label: 'Tasks & schedules' },
++  { value: 'memory', label: 'Memory' },
++];
++
++const KIND_BADGES: Record<MyAgentSearchKind, string> = {
++  chats: 'Chat',
++  files: 'File',
++  apps: 'My app',
++  tasks: 'Task',
++  memory: 'Memory',
++};
++
++function formatWhen(at: string | null | undefined): string {
++  if (!at) return 'Date not known';
++  const date = new Date(at);
++  if (Number.isNaN(date.getTime())) return at;
++  return date.toLocaleString(undefined, {
++    year: 'numeric',
++    month: 'short',
++    day: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++  });
++}
++
++function countFor(counts: MyAgentSearchCounts | null, kind: KindChoice): number | null {
++  if (!counts) return null;
++  const value = kind === 'all' ? counts.all : counts[kind];
++  return typeof value === 'number' ? value : null;
++}
++
++export function SearchPage() {
++  const [query, setQuery] = useState('');
++  const [kind, setKind] = useState<KindChoice>('all');
++  const [from, setFrom] = useState('');
++  const [to, setTo] = useState('');
++  const [results, setResults] = useState<MyAgentSearchResult[] | null>(null);
++  const [counts, setCounts] = useState<MyAgentSearchCounts | null>(null);
++  const [warnings, setWarnings] = useState<string[]>([]);
++  const [error, setError] = useState('');
++  const [loading, setLoading] = useState(false);
++  const [searched, setSearched] = useState('');
++  const version = useRef(0);
++  const timer = useRef<number | null>(null);
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++      if (timer.current !== null) window.clearTimeout(timer.current);
++    },
++    [],
++  );
++
++  async function runSearch(text: string, nextKind: KindChoice, nextFrom: string, nextTo: string) {
++    const trimmed = text.trim();
++    if (!trimmed) {
++      setResults(null);
++      setCounts(null);
++      setWarnings([]);
++      setError('');
++      setLoading(false);
++      setSearched('');
++      return;
++    }
++    const current = ++version.current;
++    setLoading(true);
++    setError('');
++    const answer = await myAgentSearchQuery({
++      query: trimmed,
++      kind: nextKind,
++      ...(nextFrom ? { from: nextFrom } : {}),
++      ...(nextTo ? { to: nextTo } : {}),
++    });
++    if (!mounted.current || current !== version.current) return;
++    setLoading(false);
++    setSearched(trimmed);
++    if (!answer.ok) {
++      setResults([]);
++      setCounts(null);
++      setWarnings([]);
++      setError(answer.message || 'The search could not be done.');
++      return;
++    }
++    setResults(Array.isArray(answer.results) ? answer.results : []);
++    setCounts(answer.counts ?? null);
++    setWarnings(Array.isArray(answer.warnings) ? answer.warnings : []);
++  }
++
++  useEffect(() => {
++    if (timer.current !== null) window.clearTimeout(timer.current);
++    const trimmed = query.trim();
++    if (!trimmed) {
++      setResults(null);
++      setCounts(null);
++      setWarnings([]);
++      setError('');
++      setLoading(false);
++      setSearched('');
++      return;
++    }
++    timer.current = window.setTimeout(() => {
++      timer.current = null;
++      void runSearch(trimmed, kind, from, to);
++    }, 320);
++    return () => {
++      if (timer.current !== null) {
++        window.clearTimeout(timer.current);
++        timer.current = null;
++      }
++    };
++  }, [query, kind, from, to]);
++
++  function submit(event: { preventDefault(): void }) {
++    event.preventDefault();
++    if (timer.current !== null) {
++      window.clearTimeout(timer.current);
++      timer.current = null;
++    }
++    void runSearch(query, kind, from, to);
++  }
++
++  function openResult(result: MyAgentSearchResult) {
++    if (result.kind === 'chats') {
++      if (result.messageId) focusMessage(result.messageId, result.botId);
++      else navigate('/');
++      return;
++    }
++    if (result.kind === 'files') {
++      navigate('/library');
++      return;
++    }
++    if (result.kind === 'apps' && result.appId) {
++      navigate(`/my-apps/${result.appId}`);
++      return;
++    }
++    if (result.kind === 'tasks') {
++      if (result.route === '/reminders') navigate('/reminders');
++      else navigate('/tasks');
++      return;
++    }
++    navigate('/memory');
++  }
++
++  const hasQuery = query.trim().length > 0;
++
++  return (
++    <section className="se-page" aria-label="Search everything">
++      <p className="se-intro">
++        Find chats and messages, files and artifacts, My apps and their items, schedules, reminders
++        and to-dos, and memory notes and skills in one place.
++      </p>
++
++      <form className="se-form" role="search" onSubmit={submit}>
++        <label className="se-field">
++          <span>Search everything</span>
++          <input
++            type="search"
++            dir="auto"
++            aria-label="Search everything"
++            placeholder="Type a word or phrase"
++            maxLength={200}
++            autoComplete="off"
++            spellCheck={false}
++            value={query}
++            onChange={(event) => setQuery(event.target.value)}
++          />
++        </label>
++        <button type="submit" className="se-submit" disabled={!hasQuery || loading}>
++          {loading ? 'Searching…' : 'Search'}
++        </button>
++      </form>
++
++      <section className="se-filters" aria-label="Search filters">
++        <div className="se-chips" role="group" aria-label="Kind">
++          {KIND_CHOICES.map((choice) => {
++            const count = countFor(counts, choice.value);
++            return (
++              <button
++                key={choice.value}
++                type="button"
++                className="se-chip"
++                aria-pressed={kind === choice.value}
++                onClick={() => setKind(choice.value)}
++              >
++                <span>{choice.label}</span>
++                {count !== null && <span className="se-chip-count">{count}</span>}
++              </button>
++            );
++          })}
++        </div>
++        <div className="se-dates">
++          <label className="se-date">
++            <span>From</span>
++            <input
++              type="date"
++              aria-label="From date"
++              value={from}
++              onChange={(event) => setFrom(event.target.value)}
++            />
++          </label>
++          <label className="se-date">
++            <span>To</span>
++            <input
++              type="date"
++              aria-label="To date"
++              value={to}
++              onChange={(event) => setTo(event.target.value)}
++            />
++          </label>
++        </div>
++      </section>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {warnings.map((warning) => (
++        <Notice key={warning} kind="info">
++          {warning}
++        </Notice>
++      ))}
++
++      <section className="se-section" aria-live="polite">
++        {!hasQuery && !results && (
++          <p className="se-note">
++            Type a word and press Enter to search your chats, files, My apps, tasks and memory.
++          </p>
++        )}
++        {loading && <p className="se-note">Searching…</p>}
++        {!loading && results && results.length === 0 && !error && (
++          <p className="se-note" dir="auto">
++            No results for “{searched}”. Try another word or change the filters.
++          </p>
++        )}
++        {!loading && results && results.length > 0 && (
++          <>
++            <p className="se-summary">
++              {results.length === 1 ? '1 result' : `${results.length} results`}
++              {counts && counts.all > results.length ? ` of ${counts.all}` : ''}
++              {hasQuery ? (
++                <>
++                  {' '}
++                  for <span dir="auto">“{searched}”</span>
++                </>
++              ) : null}
++            </p>
++            <ul className="se-results" aria-label="Search results">
++              {results.map((result) => (
++                <li key={`${result.kind}:${result.id}`}>
++                  <button
++                    type="button"
++                    className="se-result"
++                    onClick={() => openResult(result)}
++                  >
++                    <span className="se-result-head">
++                      <span className="se-badge">{KIND_BADGES[result.kind] ?? 'Result'}</span>
++                      <span className="se-result-meta">
++                        <time dateTime={result.at ?? undefined}>{formatWhen(result.at)}</time>
++                      </span>
++                    </span>
++                    <span className="se-result-title" dir="auto">
++                      {result.title}
++                    </span>
++                    {result.snippet && (
++                      <span className="se-result-snippet" dir="auto">
++                        {result.snippet}
++                      </span>
++                    )}
++                  </button>
++                </li>
++              ))}
++            </ul>
++          </>
++        )}
++      </section>
++    </section>
++  );
++}
++
++export default SearchPage;
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index ed08ff2..7e28543 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -46,6 +46,9 @@ const Scheduled = lazy(() => import('./pages/tasks').then((m) => ({ default: m.S
+ const TasksReminders = lazy(() =>
+   import('./pages/tasks-reminders').then((m) => ({ default: m.TasksReminders })),
+ );
++const SearchPage = lazy(() =>
++  import('./pages/search').then((m) => ({ default: m.SearchPage })),
++);
+ const BackupSettings = lazy(() =>
+   import('./pages/backup').then((m) => ({ default: m.BackupSettings })),
+ );
+@@ -427,6 +430,7 @@ export default function WorkspaceView({
+                     <Apps key={ownerId} configuration={state?.configuration} onAsk={askInChat} />
+                   )}
+                   {path === '/phones' && <Phones />}
++                  {path === '/search' && <SearchPage />}
+                   {path === '/reminders' && <TasksReminders />}
+                   {path === '/settings/backup' && <BackupSettings />}
+                   {path === '/settings/quick-bar' && <QuickBarSettings />}
