@@ -924,6 +924,18 @@ function SettingsContent() {
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>This PC</Heading>
           <Secondary>{thisPcLine}</Secondary>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="This PC — live control"
+            accessibilityHint="Live screen, Take over and commands (requires screen lock)"
+            onPress={() => router.push('/computer-control')}
+            style={{ minHeight: 48, justifyContent: 'center', gap: 2, paddingVertical: spacing.xs }}
+          >
+            <Text style={{ ...typeScale.message, color: colors.ink }}>This PC — live control</Text>
+            <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+              Live screen, Take over and commands (requires screen lock)
+            </Text>
+          </Pressable>
           <View style={{ flexDirection: 'row' }}>
             <Button
               label="This PC"

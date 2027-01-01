@@ -278,7 +278,7 @@ test('normalizePhoneMessagesPrefs falls back to OFF and drops unknown or duplica
 });
 
 // ---------------------------------------------------------------------------
-// 8. Source checks and version 1.9.7 (versionCode 47)
+// 8. Source checks and version 1.9.8 (versionCode 48)
 // ---------------------------------------------------------------------------
 
 test('phone messages screen, settings link and storage follow the privacy rules', () => {
@@ -328,19 +328,19 @@ test('phone messages screen, settings link and storage follow the privacy rules'
   assert.equal(/TODO|FIXME/.test(logic), false);
 });
 
-test('version is 1.9.7 (versionCode 47) in package.json, app.json and build.gradle', () => {
+test('version is 1.9.8 (versionCode 48) in package.json, app.json and build.gradle', () => {
   const pkg = JSON.parse(read('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.9.7');
+  assert.equal(pkg.version, '1.9.8');
   assert.ok('@react-native-async-storage/async-storage' in pkg.dependencies);
   const appJson = JSON.parse(read('app.json')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.9.7');
-  assert.equal(appJson.expo.android.versionCode, 47);
+  assert.equal(appJson.expo.version, '1.9.8');
+  assert.equal(appJson.expo.android.versionCode, 48);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 47'));
-  assert.ok(gradle.includes('versionName "1.9.7"'));
+  assert.ok(gradle.includes('versionCode 48'));
+  assert.ok(gradle.includes('versionName "1.9.8"'));
 });

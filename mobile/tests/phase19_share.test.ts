@@ -479,21 +479,21 @@ test('_layout takes shares on boot and on events and routes to /share', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. Version 1.9.7 (versionCode 47)
+// 8. Version 1.9.8 (versionCode 48)
 // ---------------------------------------------------------------------------
 
-test('version is 1.9.7 (versionCode 47) in package.json, app.json and build.gradle', () => {
+test('version is 1.9.8 (versionCode 48) in package.json, app.json and build.gradle', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string; dependencies: Record<string, string> };
-  assert.equal(pkg.version, '1.9.7');
+  assert.equal(pkg.version, '1.9.8');
   // No new npm dependency was added for the share target.
   assert.equal('expo-intent-launcher' in pkg.dependencies, false);
   assert.equal('react-native-share' in pkg.dependencies, false);
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.7');
-  assert.equal(appJson.expo.android.versionCode, 47);
+  assert.equal(appJson.expo.version, '1.9.8');
+  assert.equal(appJson.expo.android.versionCode, 48);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 47'));
-  assert.ok(gradle.includes('versionName "1.9.7"'));
+  assert.ok(gradle.includes('versionCode 48'));
+  assert.ok(gradle.includes('versionName "1.9.8"'));
   for (const file of [
     'tests/phase19t.test.ts',
     'tests/phase19w.test.ts',
@@ -504,7 +504,7 @@ test('version is 1.9.7 (versionCode 47) in package.json, app.json and build.grad
     'tests/phase18_models.test.ts',
   ]) {
     const source = read(file);
-    assert.ok(source.includes('1.9.7'), `${file} pins version 1.9.7`);
-    assert.ok(source.includes('47'), `${file} pins versionCode 47`);
+    assert.ok(source.includes('1.9.8'), `${file} pins version 1.9.8`);
+    assert.ok(source.includes('48'), `${file} pins versionCode 48`);
   }
 });
