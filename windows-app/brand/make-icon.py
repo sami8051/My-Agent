@@ -15,15 +15,8 @@ SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
 def warm_ball(clay):
-    """The green ball becomes sunny orange. The rest of the figure has no strong green."""
-    hsv = np.array(clay.convert("RGB").convert("HSV")).astype(int)
-    green = (hsv[..., 0] > 45) & (hsv[..., 0] < 100) & (hsv[..., 1] > 55)
-    hsv[..., 0] = np.where(green, 20, hsv[..., 0])
-    hsv[..., 1] = np.where(green, np.clip(hsv[..., 1] * 1.75, 0, 225), hsv[..., 1])
-    hsv[..., 2] = np.where(green, np.clip(hsv[..., 2] * 1.28 + 14, 0, 255), hsv[..., 2])
-    out = Image.fromarray(hsv.clip(0, 255).astype("uint8"), "HSV").convert("RGBA")
-    out.putalpha(clay.getchannel("A"))
-    return out
+    """Kept as a no-op helper for callers: the orb stays green everywhere."""
+    return clay.copy()
 
 
 def icon(clay, size):
@@ -38,7 +31,7 @@ def icon(clay, size):
 
 
 if __name__ == "__main__":
-    source = warm_ball(Image.open(sys.argv[1]).convert("RGBA"))
+    source = Image.open(sys.argv[1]).convert("RGBA")
     icons = {size: icon(source, size) for size in (*SIZES, 512)}
     for size, picture in icons.items():
         picture.save(HERE / f"my-agent-color-{size}.png", optimize=True)
