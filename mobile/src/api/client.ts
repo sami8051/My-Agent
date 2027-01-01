@@ -102,6 +102,7 @@ import type {
 } from './types';
 import { serverUrlFor } from '../lib/address.ts';
 import type { BrowserHandoffInput } from '../lib/browser.ts';
+import type { SharedSpaceRole } from '../lib/shared-spaces-view.ts';
 import { newChatBody } from '../lib/chat-avatar.ts';
 import { renameEngineText, renameServerAnswer } from '../lib/engine-name.ts';
 import { uuidv4 } from '../lib/ids.ts';
@@ -2469,6 +2470,99 @@ export class ApiClient {
       body: { logins },
       signal,
     });
+  }
+
+  // --- Shared spaces and per-phone profiles (TASK-19-SHARED-SPACES) ---------
+
+  /** GET /api/profiles: profiles of the phones that can share spaces. */
+  getSpaceProfiles(signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/profiles', { signal });
+  }
+
+  /** POST /api/profiles: creates one profile for a phone. */
+  createSpaceProfile(displayName: string, signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/profiles', {
+      method: 'POST',
+      body: { displayName },
+      signal,
+    });
+  }
+
+  /** GET /api/shared-spaces: every shared space with its members. */
+  getSharedSpaces(signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>('/api/shared-spaces', { signal });
+  }
+
+  /** POST /api/shared-spaces: creates a shared space. */
+  createSharedSpace(
+    input: { name: string; description?: string },
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    return this.request<unknown>('/api/shared-spaces', {
+      method: 'POST',
+      body: { name: input.name, description: input.description ?? '' },
+      signal,
+    });
+  }
+
+  /** DELETE /api/shared-spaces/:id: removes a shared space. */
+  deleteSharedSpace(id: string): Promise<unknown> {
+    return this.request<unknown>(`/api/shared-spaces/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** POST /api/shared-spaces/:id/members: adds a phone profile with one role. */
+  inviteSharedSpaceMember(
+    spaceId: string,
+    input: { profileId: string; role: SharedSpaceRole },
+  ): Promise<unknown> {
+    return this.request<unknown>(
+      `/api/shared-spaces/${encodeURIComponent(spaceId)}/members`,
+      { method: 'POST', body: { profileId: input.profileId, role: input.role } },
+    );
+  }
+
+  /** PATCH /api/shared-spaces/:id/members/:profileId: changes one member role. */
+  updateSharedSpaceMemberRole(
+    spaceId: string,
+    profileId: string,
+    role: SharedSpaceRole,
+  ): Promise<unknown> {
+    return this.request<unknown>(
+      `/api/shared-spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(profileId)}`,
+      { method: 'PATCH', body: { role } },
+    );
+  }
+
+  /** DELETE /api/shared-spaces/:id/members/:profileId: removes one member. */
+  removeSharedSpaceMember(spaceId: string, profileId: string): Promise<unknown> {
+    return this.request<unknown>(
+      `/api/shared-spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(profileId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /** GET /api/shared-spaces/:id/items: items placed inside one shared space. */
+  getSharedSpaceItems(spaceId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.request<unknown>(
+      `/api/shared-spaces/${encodeURIComponent(spaceId)}/items`,
+      { signal },
+    );
+  }
+
+  /** POST /api/shared-spaces/:id/items: adds an item to one shared space. */
+  postSharedSpaceItem(
+    spaceId: string,
+    input: { kind: string; title: string; content: string },
+  ): Promise<unknown> {
+    return this.request<unknown>(
+      `/api/shared-spaces/${encodeURIComponent(spaceId)}/items`,
+      {
+        method: 'POST',
+        body: { kind: input.kind, title: input.title, content: input.content },
+      },
+    );
   }
 }
 

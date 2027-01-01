@@ -611,6 +611,22 @@ function SettingsContent() {
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Shared spaces</Heading>
+          <Secondary>
+            Separate spaces per phone and shared spaces with Can View, Can Use or Can Edit Code
+          </Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Shared spaces"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/spaces')}
+              accessibilityHint="Opens shared spaces and per-phone profiles"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>Notifications</Heading>
           <Secondary>{permissionText}</Secondary>
           {!permission.granted ? (

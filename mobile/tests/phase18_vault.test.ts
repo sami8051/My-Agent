@@ -724,17 +724,17 @@ test('VaultAuthModule is registered in MainApplication and uses platform biometr
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.9.8');
+  assert.equal(pkg.version, '1.9.9');
   assert.equal('expo-local-authentication' in pkg.dependencies, false);
   assert.equal('androidx.biometric:biometric' in pkg.dependencies, false);
   const appJson = JSON.parse(read('app.json')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.9.8');
-  assert.equal(appJson.expo.android.versionCode, 48);
+  assert.equal(appJson.expo.version, '1.9.9');
+  assert.equal(appJson.expo.android.versionCode, 49);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 48'));
-  assert.ok(gradle.includes('versionName "1.9.8"'));
+  assert.ok(gradle.includes('versionCode 49'));
+  assert.ok(gradle.includes('versionName "1.9.9"'));
   assert.equal(/androidx\.biometric/.test(gradle), false);
 });
 

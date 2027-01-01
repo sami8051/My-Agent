@@ -502,22 +502,22 @@ test('settings links to Phone tools with the off-by-default row text', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. Version 1.9.8 (versionCode 48)
+// 8. Version 1.9.9 (versionCode 49)
 // ---------------------------------------------------------------------------
 
-test('version is 1.9.8 (versionCode 48) in package.json, app.json and build.gradle', () => {
+test('version is 1.9.9 (versionCode 49) in package.json, app.json and build.gradle', () => {
   const pkg = JSON.parse(read('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.9.8');
+  assert.equal(pkg.version, '1.9.9');
   assert.ok('@react-native-async-storage/async-storage' in pkg.dependencies);
   const appJson = JSON.parse(read('app.json')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.9.8');
-  assert.equal(appJson.expo.android.versionCode, 48);
+  assert.equal(appJson.expo.version, '1.9.9');
+  assert.equal(appJson.expo.android.versionCode, 49);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 48'));
-  assert.ok(gradle.includes('versionName "1.9.8"'));
+  assert.ok(gradle.includes('versionCode 49'));
+  assert.ok(gradle.includes('versionName "1.9.9"'));
 });

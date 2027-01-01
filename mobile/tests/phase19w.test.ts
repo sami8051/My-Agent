@@ -539,23 +539,23 @@ test('mixed English and Persian list points each use their own direction and bul
 });
 
 // ---------------------------------------------------------------------------
-// 7. Version 1.9.8 (versionCode 48)
+// 7. Version 1.9.9 (versionCode 49)
 // ---------------------------------------------------------------------------
 
-test('version is 1.9.8 (versionCode 48) in package.json, app.json, build.gradle and phase19t test', () => {
+test('version is 1.9.9 (versionCode 49) in package.json, app.json, build.gradle and phase19t test', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.9.8');
+  assert.equal(pkg.version, '1.9.9');
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.8');
-  assert.equal(appJson.expo.android.versionCode, 48);
+  assert.equal(appJson.expo.version, '1.9.9');
+  assert.equal(appJson.expo.android.versionCode, 49);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 48'));
-  assert.ok(gradle.includes('versionName "1.9.8"'));
+  assert.ok(gradle.includes('versionCode 49'));
+  assert.ok(gradle.includes('versionName "1.9.9"'));
   const phase19t = read('tests/phase19t.test.ts');
-  assert.ok(phase19t.includes("appJson.expo.version, '1.9.8'"));
-  assert.ok(phase19t.includes('appJson.expo.android.versionCode, 48'));
-  assert.ok(phase19t.includes("gradle.includes('versionCode 48')"));
-  assert.ok(phase19t.includes('gradle.includes(\'versionName "1.9.8"\')'));
+  assert.ok(phase19t.includes("appJson.expo.version, '1.9.9'"));
+  assert.ok(phase19t.includes('appJson.expo.android.versionCode, 49'));
+  assert.ok(phase19t.includes("gradle.includes('versionCode 49')"));
+  assert.ok(phase19t.includes('gradle.includes(\'versionName "1.9.9"\')'));
 });
 
 // ---------------------------------------------------------------------------
