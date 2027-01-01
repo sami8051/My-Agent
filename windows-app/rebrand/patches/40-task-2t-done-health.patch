@@ -1,0 +1,763 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 72fe12f..d4b1b1f 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -115,6 +115,7 @@ import {
+   buildQuickBarHtml,
+ } from './myagent/quick-bar.mjs';
+ import { runUnifiedSearch, validateSearchQuery } from './myagent/search.mjs';
++import { getDoneHealthSnapshot } from './myagent/trust-health.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -6267,6 +6268,19 @@ else {
+           limit: checked.limit,
+         });
+       });
++      ipcMain.handle('myagent:health:snapshot', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return getDoneHealthSnapshot({
++          engineCall: async (apiPath, options = {}) => {
++            const response = await engineRequest(apiPath, options);
++            const json = await response.json().catch(() => null);
++            return { ok: response.ok, status: response.status, json };
++          },
++          serviceCall: phoneAccess
++            ? (method, apiPath, options) => phoneAccess.serviceCall(method, apiPath, options)
++            : null,
++        });
++      });
+       ipcMain.handle('myagent:backup:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         const config = readBackupConfig(backupConfigPath());
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 6291df5..1f22a98 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -181,6 +181,9 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   search: {
+     query: (payload) => invoke('myagent:search:query', payload),
+   },
++  health: {
++    snapshot: () => invoke('myagent:health:snapshot'),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/web/components/health-banner.css b/src/web/components/health-banner.css
+new file mode 100644
+index 0000000..cbccb5f
+--- /dev/null
++++ b/src/web/components/health-banner.css
+@@ -0,0 +1,241 @@
++/* TASK-2T: calm connection and credit health banner and proof panel. */
++.hb-banner {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 10px 18px;
++  border-bottom: 1px solid var(--color-border-secondary);
++  background: var(--warning-soft);
++  color: var(--color-text);
++}
++
++.hb-banner-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px 14px;
++}
++
++.hb-banner-text {
++  margin: 0;
++  flex: 1 1 280px;
++  font-size: var(--text-control);
++  line-height: 1.45;
++  overflow-wrap: anywhere;
++}
++
++.hb-banner-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.hb-dismiss {
++  min-height: 28px;
++  padding: 2px 8px;
++  border: 0;
++  border-radius: var(--control-radius);
++  background: transparent;
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 12px;
++  cursor: pointer;
++}
++
++.hb-dismiss:hover {
++  color: var(--color-text);
++  background: var(--control-hover);
++}
++
++.hb-dismiss:focus-visible,
++.hb-pill-link:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.hb-panel {
++  gap: 14px;
++}
++
++.hb-panel-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px 12px;
++}
++
++.hb-panel-head h2,
++.hb-summary-card h3,
++.hb-runs h3 {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.hb-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.hb-muted {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++  overflow-wrap: anywhere;
++}
++
++.hb-summary {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
++  gap: 12px;
++}
++
++.hb-summary-card {
++  display: flex;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 8px;
++  padding: 12px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.hb-credit-headline {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++}
++
++.hb-issues,
++.hb-run-list {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  width: 100%;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.hb-issue {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++
++.hb-issue-text {
++  margin: 0;
++  flex: 1 1 180px;
++  font-size: 13px;
++  line-height: 1.45;
++  overflow-wrap: anywhere;
++}
++
++.hb-runs {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++
++.hb-run {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.hb-run-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 6px 10px;
++}
++
++.hb-run-title {
++  margin: 0;
++  flex: 1 1 200px;
++  font-size: 14px;
++  font-weight: 500;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.hb-badge {
++  display: inline-flex;
++  align-items: center;
++  padding: 1px 10px;
++  border-radius: 999px;
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.6;
++}
++
++.hb-badge.is-confirmed {
++  background: var(--success-soft);
++  color: var(--success);
++}
++
++.hb-badge.is-unconfirmed {
++  background: var(--warning-soft);
++  color: var(--warning);
++}
++
++.hb-run-meta {
++  margin: 0;
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.hb-run-note {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.hb-pills {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++
++.hb-pill {
++  display: inline-flex;
++  align-items: center;
++  max-width: 100%;
++  padding: 2px 10px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text);
++  font-size: 12px;
++  line-height: 1.45;
++  overflow-wrap: anywhere;
++}
++
++.hb-pill-link {
++  color: var(--link);
++  text-decoration: underline;
++}
++
++@media (max-width: 640px) {
++  .hb-banner {
++    padding: 10px 12px;
++  }
++}
+diff --git a/src/web/components/health-banner.tsx b/src/web/components/health-banner.tsx
+new file mode 100644
+index 0000000..8eb0643
+--- /dev/null
++++ b/src/web/components/health-banner.tsx
+@@ -0,0 +1,301 @@
++// TASK-2T: Done means done. Proof badges, connection health and low-credit forecast.
++// A calm top banner shows only when a connection dropped or credit runs low.
++// The Proof & health panel shows recent finished runs with their proof.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Notice } from '../ui/ui';
++import { navigate } from '../lib/navigation';
++import {
++  myAgentHealthSnapshot,
++  type MyAgentHealthRun,
++  type MyAgentHealthSnapshot,
++  type MyAgentProof,
++} from '../lib/myagent-desktop';
++import './health-banner.css';
++
++const POLL_MS = 5 * 60 * 1000;
++
++function formatWhen(at: string | null | undefined): string {
++  if (!at) return 'Date not known';
++  const date = new Date(at);
++  if (Number.isNaN(date.getTime())) return at;
++  return date.toLocaleString(undefined, {
++    year: 'numeric',
++    month: 'short',
++    day: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++  });
++}
++
++function goReconnect(route: string | undefined) {
++  if (route === '/channels') navigate('/channels');
++  else if (route === '/settings') navigate('/settings');
++  else navigate('/apps');
++}
++
++function openSafeLink(event: { preventDefault(): void }, url: string) {
++  const desktop = (
++    window as unknown as { nodDesktop?: { openExternal?: (value: string) => Promise<unknown> } }
++  ).nodDesktop;
++  if (typeof desktop?.openExternal === 'function') {
++    event.preventDefault();
++    void desktop.openExternal(url);
++  }
++}
++
++function useHealthSnapshot() {
++  const [snapshot, setSnapshot] = useState<MyAgentHealthSnapshot | null>(null);
++  const [error, setError] = useState('');
++  const [loading, setLoading] = useState(false);
++  const mounted = useRef(true);
++  const busy = useRef(false);
++
++  const refresh = useCallback(async () => {
++    if (busy.current) return;
++    busy.current = true;
++    setLoading(true);
++    const answer = await myAgentHealthSnapshot();
++    busy.current = false;
++    if (!mounted.current) return;
++    setLoading(false);
++    if (!answer.ok || !answer.connections || !answer.credit) {
++      setError(answer.message || 'Health could not be checked right now.');
++      return;
++    }
++    setError('');
++    setSnapshot(answer);
++  }, []);
++
++  useEffect(() => {
++    mounted.current = true;
++    void refresh();
++    const timer = window.setInterval(() => {
++      void refresh();
++    }, POLL_MS);
++    const onFocus = () => {
++      void refresh();
++    };
++    window.addEventListener('focus', onFocus);
++    return () => {
++      mounted.current = false;
++      window.clearInterval(timer);
++      window.removeEventListener('focus', onFocus);
++    };
++  }, [refresh]);
++
++  return { snapshot, error, loading, refresh };
++}
++
++export function HealthBanner() {
++  const { snapshot } = useHealthSnapshot();
++  const [dismissed, setDismissed] = useState(false);
++  const connections = snapshot?.connections;
++  const credit = snapshot?.credit;
++  const issues = connections?.issues ?? [];
++  const connectionWarning = Boolean(connections && !connections.healthy && issues.length > 0);
++  const creditWarning = Boolean(credit?.warning);
++  if (dismissed || !snapshot || (!connectionWarning && !creditWarning)) return null;
++
++  const firstIssue = issues[0];
++  const connectionText = firstIssue
++    ? issues.length === 1
++      ? firstIssue.reason
++      : `${firstIssue.name} and ${issues.length - 1} more need to reconnect before your next task runs.`
++    : '';
++  const creditText = credit?.warning
++    ? `${credit.headline || 'Credit running low'}. ${credit.detail || ''}`.trim()
++    : '';
++
++  return (
++    <div className="hb-banner" role="status" aria-live="polite">
++      {connectionWarning && firstIssue && (
++        <div className="hb-banner-row">
++          <p className="hb-banner-text" dir="auto">
++            {connectionText}
++          </p>
++          <div className="hb-banner-actions">
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              onClick={() => goReconnect(firstIssue.reconnectRoute)}
++            >
++              Reconnect
++            </Button>
++            <button type="button" className="hb-dismiss" onClick={() => setDismissed(true)}>
++              Dismiss
++            </button>
++          </div>
++        </div>
++      )}
++      {creditWarning && credit && (
++        <div className="hb-banner-row">
++          <p className="hb-banner-text" dir="auto">
++            {creditText}
++          </p>
++          <div className="hb-banner-actions">
++            <Button type="button" variant="outline" size="sm" onClick={() => navigate('/settings')}>
++              Review limits
++            </Button>
++            <button type="button" className="hb-dismiss" onClick={() => setDismissed(true)}>
++              Dismiss
++            </button>
++          </div>
++        </div>
++      )}
++    </div>
++  );
++}
++
++function proofPill(proof: MyAgentProof) {
++  if (proof.kind === 'link' && /^https?:\/\//i.test(proof.value)) {
++    return (
++      <a
++        key={`${proof.kind}:${proof.value}`}
++        className="hb-pill hb-pill-link"
++        href={proof.value}
++        target="_blank"
++        rel="noopener noreferrer"
++        dir="auto"
++        title={proof.value}
++        onClick={(event) => openSafeLink(event, proof.value)}
++      >
++        {proof.label}: {proof.value}
++      </a>
++    );
++  }
++  return (
++    <span key={`${proof.kind}:${proof.value}`} className="hb-pill" dir="auto">
++      {proof.label}: {proof.value}
++    </span>
++  );
++}
++
++function RunBadge({ run }: { run: MyAgentHealthRun }) {
++  const confirmed = run.proof.status === 'confirmed';
++  return (
++    <span className={`hb-badge ${confirmed ? 'is-confirmed' : 'is-unconfirmed'}`}>
++      {confirmed ? 'Done' : 'Not confirmed'}
++    </span>
++  );
++}
++
++export function ProofHealthPanel() {
++  const { snapshot, error, loading, refresh } = useHealthSnapshot();
++  const connections = snapshot?.connections;
++  const credit = snapshot?.credit;
++  const issues = connections?.issues ?? [];
++  const runs: MyAgentHealthRun[] = snapshot?.recentRuns ?? [];
++  const warnings = snapshot?.warnings ?? [];
++
++  return (
++    <section className="tr-section hb-panel" aria-labelledby="hb-proof-heading">
++      <div className="hb-panel-head">
++        <h2 id="hb-proof-heading">Proof &amp; health</h2>
++        <Button
++          type="button"
++          variant="outline"
++          size="sm"
++          disabled={loading}
++          onClick={() => void refresh()}
++        >
++          {loading ? 'Checking…' : 'Check now'}
++        </Button>
++      </div>
++      <p className="hb-intro">
++        A finished run says Done only when a link, a number, or a file proves it. Connection and
++        credit health are checked here too.
++      </p>
++      {error && <Notice kind="error">{error}</Notice>}
++      {warnings.map((warning) => (
++        <Notice key={warning} kind="info">
++          {warning}
++        </Notice>
++      ))}
++      <div className="hb-summary">
++        <div className="hb-summary-card">
++          <h3>Connections</h3>
++          {!snapshot ? (
++            <p className="hb-muted">Loading…</p>
++          ) : connections?.healthy ? (
++            <p className="hb-muted">All connected apps and channels look healthy.</p>
++          ) : (
++            <ul className="hb-issues">
++              {issues.map((issue) => (
++                <li key={`${issue.kind}:${issue.id}`} className="hb-issue">
++                  <p className="hb-issue-text" dir="auto">
++                    {issue.reason}
++                  </p>
++                  <Button
++                    type="button"
++                    variant="outline"
++                    size="sm"
++                    onClick={() => goReconnect(issue.reconnectRoute)}
++                  >
++                    Reconnect
++                  </Button>
++                </li>
++              ))}
++            </ul>
++          )}
++        </div>
++        <div className="hb-summary-card">
++          <h3>Credit</h3>
++          {!snapshot || !credit ? (
++            <p className="hb-muted">Loading…</p>
++          ) : (
++            <>
++              <p className="hb-credit-headline" dir="auto">
++                {credit.headline || 'Credit running low'}
++              </p>
++              <p className="hb-muted" dir="auto">
++                {credit.detail}
++              </p>
++              <Button
++                type="button"
++                variant="outline"
++                size="sm"
++                onClick={() => navigate('/settings')}
++              >
++                Review limits
++              </Button>
++            </>
++          )}
++        </div>
++      </div>
++      <div className="hb-runs">
++        <h3>Recent finished runs</h3>
++        {!snapshot ? (
++          <p className="hb-muted">Loading…</p>
++        ) : runs.length === 0 ? (
++          <p className="hb-muted">No finished runs yet. They show here with their proof.</p>
++        ) : (
++          <ul className="hb-run-list">
++            {runs.map((run) => (
++              <li key={run.id} className="hb-run">
++                <div className="hb-run-head">
++                  <p className="hb-run-title" dir="auto">
++                    {run.title}
++                  </p>
++                  <RunBadge run={run} />
++                </div>
++                {run.at && (
++                  <p className="hb-run-meta">
++                    <time dateTime={run.at}>{formatWhen(run.at)}</time>
++                  </p>
++                )}
++                {run.proof.status === 'confirmed' ? (
++                  <div className="hb-pills">{run.proof.proofs.map(proofPill)}</div>
++                ) : (
++                  <p className="hb-run-note">No link, number, or file proof was attached.</p>
++                )}
++              </li>
++            ))}
++          </ul>
++        )}
++      </div>
++    </section>
++  );
++}
++
++export default HealthBanner;
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 86eab0f..eace630 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -134,6 +134,9 @@ export type MyAgentDesktopBridge = {
+       limit?: number;
+     }): Promise<MyAgentSearchResponse>;
+   };
++  health?: {
++    snapshot(): Promise<MyAgentHealthSnapshot>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -279,6 +282,71 @@ export type MyAgentSearchResponse = {
+   message?: string;
+ };
+ 
++export type MyAgentProof = {
++  kind: 'link' | 'reference' | 'artifact';
++  label: string;
++  value: string;
++};
++
++export type MyAgentCompletionProof = {
++  status: 'confirmed' | 'unconfirmed';
++  badge: 'Done' | 'Not confirmed';
++  reason: string;
++  proofs: MyAgentProof[];
++};
++
++export type MyAgentConnectionIssue = {
++  id: string;
++  name: string;
++  kind: 'app' | 'channel';
++  status: string;
++  reason: string;
++  reconnectRoute: string;
++};
++
++export type MyAgentConnectionsHealth = {
++  healthy: boolean;
++  totalChecked: number;
++  issues: MyAgentConnectionIssue[];
++};
++
++export type MyAgentCreditBucket = {
++  label: string;
++  level: 'ok' | 'low' | 'exhausted';
++  warning: boolean;
++  headline: string;
++  detail: string;
++  usedUsd: number;
++  limitUsd: number;
++  remainingUsd: number;
++  usedPercent: number;
++  estimatedHoursLeft: number | null;
++  burnRateUsdPerDay: number | null;
++};
++
++export type MyAgentCreditForecast = MyAgentCreditBucket & {
++  buckets: MyAgentCreditBucket[];
++};
++
++export type MyAgentHealthRun = {
++  id: string;
++  title: string;
++  at: string | null;
++  status: string;
++  proofs: number;
++  proof: MyAgentCompletionProof;
++};
++
++export type MyAgentHealthSnapshot = {
++  ok: boolean;
++  checkedAt?: string;
++  connections?: MyAgentConnectionsHealth;
++  credit?: MyAgentCreditForecast;
++  recentRuns?: MyAgentHealthRun[];
++  warnings?: string[];
++  message?: string;
++};
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+@@ -733,6 +801,35 @@ export async function myAgentSearchQuery(payload: {
+   }
+ }
+ 
++type HealthBridge = NonNullable<MyAgentDesktopBridge['health']>;
++
++function healthBridge(): HealthBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { health?: HealthBridge } })
++    .myAgentDesktop;
++  return bridge?.health ?? null;
++}
++
++export async function myAgentHealthSnapshot(): Promise<MyAgentHealthSnapshot> {
++  const bridge = healthBridge();
++  if (typeof bridge?.snapshot !== 'function') {
++    return { ok: false, message: 'Health is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.snapshot();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'Health could not be checked right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'Health could not be checked right now.',
++    };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')
+diff --git a/src/web/pages/tasks-reminders.tsx b/src/web/pages/tasks-reminders.tsx
+index b6f8aa4..76650f8 100644
+--- a/src/web/pages/tasks-reminders.tsx
++++ b/src/web/pages/tasks-reminders.tsx
+@@ -5,6 +5,7 @@
+ // refresh live when /api/changes fires.
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { Button, Input, Notice } from '../ui/ui';
++import { ProofHealthPanel } from '../components/health-banner';
+ import {
+   myAgentJobsOnChanged,
+   myAgentMediaRequest,
+@@ -453,6 +454,8 @@ export function TasksReminders() {
+       {error && <Notice kind="error">{error}</Notice>}
+       {notice && <Notice kind="error">{notice}</Notice>}
+ 
++      <ProofHealthPanel />
++
+       <section className="tr-section" aria-labelledby="tr-add-heading">
+         <h2 id="tr-add-heading">Tasks &amp; reminders</h2>
+         <form
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 7e28543..ba4e8d6 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -23,6 +23,7 @@ import { PageHeader, pagesWithOwnHeader } from './components/page-title';
+ import { MyAppView } from './components/my-app-view';
+ import { appIdFromPath } from './lib/my-app-view';
+ import { useSleepNotice } from './components/sleep-notice';
++import { HealthBanner } from './components/health-banner';
+ import { navigate, replaceNavigation, sidebarItems } from './lib/navigation';
+ import { preparedWorkId } from '../shared/app-links';
+ import { parseClayAvatar } from '../shared/clay-avatar';
+@@ -333,6 +334,7 @@ export default function WorkspaceView({
+         />
+         <ChatBots.Provider value={bots}>
+           <div className="workspace-frame">
++            <HealthBanner />
+             <div className="workspace-body">
+               <main id="workspace" className="main-workspace" tabIndex={-1}>
+                 {!pagesWithOwnHeader.has(path) && !appViewId && <PageHeader path={path} />}
