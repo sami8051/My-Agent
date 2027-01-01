@@ -523,6 +523,7 @@ const myagentParts = [
   'quick-bar.mjs',
   'search.mjs',
   'trust-health.mjs',
+  'activity-hub.mjs',
   'calm-prefs.mjs',
   'people-privacy.mjs',
   'access-timer.mjs',

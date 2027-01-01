@@ -1,0 +1,1127 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index bd5dd03..961b95b 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -116,6 +116,11 @@ import {
+ } from './myagent/quick-bar.mjs';
+ import { runUnifiedSearch, validateSearchQuery } from './myagent/search.mjs';
+ import { getDoneHealthSnapshot } from './myagent/trust-health.mjs';
++import {
++  getActivitySnapshot,
++  normalizeRunningTasks,
++  validateSteerSentence,
++} from './myagent/activity-hub.mjs';
+ import {
+   applyCalmPrefsPatch,
+   loadCalmPrefs,
+@@ -2451,6 +2456,12 @@ function captureLocalSetup() {
+   })().catch(() => {});
+ }
+ 
++function checkActivityTaskId(value) {
++  if (typeof value !== 'string') return null;
++  const text = value.trim();
++  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(text) ? text : null;
++}
++
+ async function engineRequest(path, options = {}) {
+   if (!engineBound) throw new Error('My Agent is not ready.');
+   return fetch(`${engineOrigin}${path}`, {
+@@ -6717,6 +6728,99 @@ else {
+           password = '';
+         }
+       });
++      ipcMain.handle('myagent:activity:snapshot', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return getActivitySnapshot({
++          engineUrl: engineOrigin,
++          engineKey: authToken,
++          nowMs: Date.now(),
++        });
++      });
++      ipcMain.handle('myagent:activity:stopOne', async (event, taskId) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const id = checkActivityTaskId(taskId);
++        if (!id) return { ok: false, message: 'Choose a running task first.' };
++        try {
++          const response = await engineRequest(`/api/tasks/${encodeURIComponent(id)}/stop`, {
++            method: 'POST',
++            headers: { 'content-type': 'application/json' },
++            body: '{}',
++          });
++          if (!response.ok) return { ok: false, message: 'That task is no longer running.' };
++          return { ok: true };
++        } catch {
++          return { ok: false, message: 'My Agent could not stop that task right now.' };
++        }
++      });
++      ipcMain.handle('myagent:activity:stopAll', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        try {
++          const response = await engineRequest('/api/tasks', {
++            headers: { accept: 'application/json' },
++          });
++          const body = await response.json().catch(() => null);
++          const list = Array.isArray(body)
++            ? body
++            : body && Array.isArray(body.tasks)
++              ? body.tasks
++              : [];
++          const running = normalizeRunningTasks({ tasks: list });
++          let stopped = 0;
++          for (const task of running) {
++            if (!task.canStop) continue;
++            const answer = await engineRequest(
++              `/api/tasks/${encodeURIComponent(task.id)}/stop`,
++              {
++                method: 'POST',
++                headers: { 'content-type': 'application/json' },
++                body: '{}',
++              },
++            ).catch(() => null);
++            if (answer && answer.ok) stopped += 1;
++          }
++          await engineRequest('/api/thread/stop', {
++            method: 'POST',
++            headers: { 'content-type': 'application/json' },
++            body: JSON.stringify({ all: true }),
++          }).catch(() => null);
++          return { ok: true, stopped };
++        } catch {
++          return { ok: false, message: 'My Agent could not stop the running tasks right now.' };
++        }
++      });
++      ipcMain.handle('myagent:activity:steer', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const input = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
++        const id = checkActivityTaskId(input.taskId);
++        if (!id) return { ok: false, message: 'Choose a running task first.' };
++        const checked = validateSteerSentence(input.sentence);
++        if (!checked.ok) return { ok: false, message: checked.message };
++        try {
++          const response = await engineRequest(`/api/tasks/${encodeURIComponent(id)}`, {
++            headers: { accept: 'application/json' },
++          });
++          const detail = await response.json().catch(() => null);
++          const task = detail && typeof detail === 'object' && detail.task ? detail.task : null;
++          const messageId = task && typeof task.messageId === 'string' ? task.messageId : null;
++          if (!response.ok || !task || !messageId) {
++            return { ok: false, message: 'That task cannot take a new sentence right now.' };
++          }
++          const sent = await engineRequest('/api/messages', {
++            method: 'POST',
++            headers: { 'content-type': 'application/json' },
++            body: JSON.stringify({
++              text: checked.sentence,
++              replyToMessageId: messageId,
++              ...(task.botId ? { botId: task.botId } : {}),
++              clientMessageId: randomUUID(),
++            }),
++          });
++          if (!sent.ok) return { ok: false, message: 'The sentence was not sent to the running task.' };
++          return { ok: true };
++        } catch {
++          return { ok: false, message: 'The sentence was not sent to the running task.' };
++        }
++      });
+       ipcMain.handle('myagent:quickbar:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return quickBarStatus();
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 2d9fd4f..bee86d7 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -185,6 +185,12 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   health: {
+     snapshot: () => invoke('myagent:health:snapshot'),
+   },
++  activity: {
++    snapshot: () => invoke('myagent:activity:snapshot'),
++    stopOne: (id) => invoke('myagent:activity:stopOne', id),
++    stopAll: () => invoke('myagent:activity:stopAll'),
++    steer: (payload) => invoke('myagent:activity:steer', payload),
++  },
+   calm: {
+     get: () => invoke('myagent:calm:get'),
+     update: (patch) => invoke('myagent:calm:update', patch),
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index 24dcde9..f3cc140 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -5,6 +5,7 @@
+   "/people": "People",
+   "/tasks": "Scheduled",
+   "/reminders": "Tasks & reminders",
++  "/activity": "Activity",
+   "/apps": "Connections",
+   "/phones": "Phones",
+   "/channels": "Channels",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index e48995a..3cc50dc 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -1,5 +1,5 @@
+ {
+-  "sidebar": ["/", "/search", "/people", "/library", "/tasks", "/reminders", "/apps", "/phones", "/channels", "/usage", "/vault"],
++  "sidebar": ["/", "/search", "/people", "/library", "/tasks", "/reminders", "/activity", "/apps", "/phones", "/channels", "/usage", "/vault"],
+   "settings": [
+     "/settings",
+     "/settings/notifications",
+@@ -27,6 +27,7 @@
+     "/new",
+     "/tasks",
+     "/reminders",
++    "/activity",
+     "/apps",
+     "/phones",
+     "/channels",
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index ff3f8f0..6e89b95 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -20,6 +20,7 @@ import { botActivity, botPath, botsChanged, toast, type Bot } from '../lib/bots'
+ import { clayRoles } from '../lib/clay-avatar';
+ import {
+   Blocks,
++  CalendarClock,
+   Check,
+   FileText,
+   ListChecks,
+@@ -273,6 +274,7 @@ const sidebarIcons: Partial<Record<(typeof sidebarItems)[number]['path'], IconCo
+   '/search': Search,
+   '/apps': Blocks,
+   '/reminders': ListChecks,
++  '/activity': CalendarClock,
+   '/phones': Smartphone,
+   '/channels': Send,
+   '/library': FileText,
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index 278a938..a9ec777 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -7,6 +7,7 @@ const subtitles: Record<string, string> = {
+   '/people': 'What My Agent may tell each person.',
+   '/tasks': 'Every schedule in one place.',
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
++  '/activity': 'Running now and the last 7 days in one place.',
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
+   '/settings/quick-bar': 'Open the Quick bar over any app with a shortcut.',
+   '/settings/calm': 'Topic controls, quiet hours and a calm daily maximum.',
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index e3e13e4..5716a97 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -141,6 +141,12 @@ export type MyAgentDesktopBridge = {
+   health?: {
+     snapshot(): Promise<MyAgentHealthSnapshot>;
+   };
++  activity?: {
++    snapshot(): Promise<MyAgentActivitySnapshot>;
++    stopOne(id: string): Promise<MyAgentActivityAnswer>;
++    stopAll(): Promise<MyAgentActivityAnswer>;
++    steer(payload: { taskId: string; sentence: string }): Promise<MyAgentActivityAnswer>;
++  };
+   calm?: {
+     get(): Promise<MyAgentCalmAnswer>;
+     update(patch: Record<string, unknown>): Promise<MyAgentCalmAnswer>;
+@@ -387,6 +393,75 @@ export type MyAgentHealthSnapshot = {
+   message?: string;
+ };
+ 
++export type MyAgentActivityRun = {
++  id: string;
++  title: string;
++  app: string;
++  progressText: string;
++  startedAt: string | null;
++  canStop: boolean;
++  canSteer: boolean;
++};
++
++export type MyAgentActivityKind = 'read' | 'sent' | 'deleted' | 'paid' | 'other';
++
++export type MyAgentActivityItem = {
++  id: string;
++  at: string;
++  kind: MyAgentActivityKind;
++  action: string;
++  summary: string;
++  costUsd: number | null;
++  appName?: string;
++  appId?: string;
++};
++
++export type MyAgentActivityCounts = {
++  read: number;
++  sent: number;
++  deleted: number;
++  paid: number;
++  other: number;
++  total: number;
++  totalCostUsd: number;
++};
++
++export type MyAgentActivityGroup = {
++  appId: string;
++  appName: string;
++  counts: MyAgentActivityCounts;
++  items: MyAgentActivityItem[];
++};
++
++export type MyAgentActivityTotals = {
++  read: number;
++  sent: number;
++  deleted: number;
++  paid: number;
++  total: number;
++  totalCostUsd: number;
++};
++
++export type MyAgentActivityLast7Days = {
++  windowDays: number;
++  from: string;
++  to: string;
++  totals: MyAgentActivityTotals;
++  groups: MyAgentActivityGroup[];
++};
++
++export type MyAgentActivitySnapshot = {
++  running: MyAgentActivityRun[];
++  last7Days: MyAgentActivityLast7Days;
++  fetchedAt: string;
++};
++
++export type MyAgentActivityAnswer = {
++  ok: boolean;
++  stopped?: number;
++  message?: string;
++};
++
+ export type MyAgentCalmTopic = 'calendar' | 'mail' | 'tasks' | 'apps' | 'finance' | 'suggestions';
+ 
+ export type MyAgentCalmTopicPrefs = {
+@@ -1051,6 +1126,91 @@ export async function myAgentHealthSnapshot(): Promise<MyAgentHealthSnapshot> {
+   }
+ }
+ 
++type ActivityBridge = NonNullable<MyAgentDesktopBridge['activity']>;
++
++function activityBridge(): ActivityBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { activity?: ActivityBridge } })
++    .myAgentDesktop;
++  return bridge?.activity ?? null;
++}
++
++export async function myAgentActivitySnapshot(): Promise<MyAgentActivitySnapshot | null> {
++  const bridge = activityBridge();
++  if (typeof bridge?.snapshot !== 'function') return null;
++  try {
++    const answer = await bridge.snapshot();
++    return answer && typeof answer === 'object' ? answer : null;
++  } catch {
++    return null;
++  }
++}
++
++export async function myAgentActivityStopOne(taskId: string): Promise<MyAgentActivityAnswer> {
++  const bridge = activityBridge();
++  if (typeof bridge?.stopOne !== 'function') {
++    return { ok: false, message: 'Activity is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.stopOne(taskId);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'That task could not be stopped.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'That task could not be stopped.',
++    };
++  }
++}
++
++export async function myAgentActivityStopAll(): Promise<MyAgentActivityAnswer> {
++  const bridge = activityBridge();
++  if (typeof bridge?.stopAll !== 'function') {
++    return { ok: false, message: 'Activity is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.stopAll();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The running tasks could not be stopped.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The running tasks could not be stopped.',
++    };
++  }
++}
++
++export async function myAgentActivitySteer(
++  taskId: string,
++  sentence: string,
++): Promise<MyAgentActivityAnswer> {
++  const bridge = activityBridge();
++  if (typeof bridge?.steer !== 'function') {
++    return { ok: false, message: 'Activity is not available in this window.' };
++  }
++  try {
++    const answer = await bridge.steer({ taskId, sentence });
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The sentence was not sent to the running task.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The sentence was not sent to the running task.',
++    };
++  }
++}
++
+ type CalmBridge = NonNullable<MyAgentDesktopBridge['calm']>;
+ 
+ function calmBridge(): CalmBridge | null {
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index e225a4e..54bcf32 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -8,6 +8,7 @@ const sidebarKeys: Record<string, string> = {
+   '/people': '',
+   '/tasks': '2',
+   '/reminders': '9',
++  '/activity': '',
+   '/apps': '3',
+   '/phones': '8',
+   '/channels': '4',
+diff --git a/src/web/pages/activity.css b/src/web/pages/activity.css
+new file mode 100644
+index 0000000..e52d1b0
+--- /dev/null
++++ b/src/web/pages/activity.css
+@@ -0,0 +1,325 @@
++.ac-page {
++  display: flex;
++  flex-direction: column;
++  gap: 18px;
++  max-width: 880px;
++  padding-bottom: 48px;
++}
++
++.ac-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++
++.ac-notice {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.ac-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.ac-section-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 12px;
++}
++
++.ac-section h2 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.ac-empty {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.ac-running-list,
++.ac-entries {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.ac-running {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.ac-running-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 6px 12px;
++}
++
++.ac-running-head strong {
++  font-size: 14px;
++  line-height: 1.4;
++}
++
++.ac-running-app {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.ac-running-progress {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.ac-steer {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.ac-steer-label {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++}
++
++.ac-steer input {
++  flex: 1 1 220px;
++  min-width: 0;
++  min-height: 32px;
++  padding: 0 10px;
++  border: 1px solid var(--input-border, var(--color-border));
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: var(--text-control);
++}
++
++.ac-steer input:focus-visible,
++.ac-app-toggle:focus-visible,
++.ac-stop:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.ac-steer-error {
++  margin: 0;
++  color: var(--error);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.ac-stop {
++  align-self: flex-start;
++}
++
++.ac-summary {
++  display: grid;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++  gap: 8px;
++}
++
++.ac-stat {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.ac-stat-label {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.3;
++}
++
++.ac-stat-value {
++  font-size: 18px;
++  font-weight: 600;
++  line-height: 1.3;
++}
++
++.ac-cost {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.ac-apps {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++}
++
++.ac-app {
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.ac-app-toggle {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 12px;
++  width: 100%;
++  padding: 10px 12px;
++  border: 0;
++  border-radius: 12px;
++  background: transparent;
++  color: var(--color-text);
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++
++.ac-app-toggle:hover {
++  background: var(--control-hover);
++}
++
++.ac-app-name {
++  flex: 1 1 140px;
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.ac-app-counts {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.ac-app-chevron {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.ac-entries {
++  padding: 0 12px 12px;
++}
++
++.ac-entry {
++  display: grid;
++  grid-template-columns: 140px minmax(0, 1fr) auto;
++  gap: 4px 10px;
++  align-items: baseline;
++  padding: 8px 0;
++  border-top: 1px solid var(--color-border-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.ac-entry-time {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++}
++
++.ac-entry-main {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  gap: 4px 8px;
++  min-width: 0;
++}
++
++.ac-entry-kind {
++  flex: none;
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 11px;
++  font-weight: 600;
++}
++
++.ac-kind-read {
++  background: var(--color-bg-subtle);
++}
++
++.ac-kind-sent {
++  background: var(--accent-soft);
++  color: var(--accent);
++}
++
++.ac-kind-deleted {
++  background: var(--error-soft);
++  color: var(--error);
++}
++
++.ac-kind-paid {
++  background: var(--warning-soft);
++  color: var(--warning);
++}
++
++.ac-entry-action {
++  font-weight: 500;
++  overflow-wrap: anywhere;
++}
++
++.ac-entry-summary {
++  color: var(--color-text-secondary);
++  overflow-wrap: anywhere;
++}
++
++.ac-entry-cost {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  white-space: nowrap;
++}
++
++@media (max-width: 640px) {
++  .ac-page {
++    padding-bottom: 32px;
++  }
++  .ac-section {
++    padding: 14px;
++  }
++  .ac-summary {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++  }
++  .ac-entry {
++    grid-template-columns: minmax(0, 1fr);
++  }
++  .ac-entry-cost {
++    justify-self: start;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .ac-app-toggle {
++    transition: none;
++  }
++}
+diff --git a/src/web/pages/activity.tsx b/src/web/pages/activity.tsx
+new file mode 100644
+index 0000000..bb7933a
+--- /dev/null
++++ b/src/web/pages/activity.tsx
+@@ -0,0 +1,364 @@
++// TASK-3A: One calm Activity page on Windows.
++// Running now: active tasks and jobs with progress, Stop, Stop all, and one
++// inline sentence to change a running task. Last 7 days: Read, Sent, Deleted
++// and Paid counts per app, with every entry shown when the app is opened.
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import {
++  myAgentActivitySnapshot,
++  myAgentActivitySteer,
++  myAgentActivityStopAll,
++  myAgentActivityStopOne,
++  type MyAgentActivityGroup,
++  type MyAgentActivityItem,
++  type MyAgentActivityKind,
++  type MyAgentActivityRun,
++  type MyAgentActivitySnapshot,
++} from '../lib/myagent-desktop';
++import './activity.css';
++
++const POLL_MS = 15000;
++const MAX_SENTENCE = 400;
++
++const KIND_LABELS: Record<MyAgentActivityKind, string> = {
++  read: 'Read',
++  sent: 'Sent',
++  deleted: 'Deleted',
++  paid: 'Paid',
++  other: 'Other',
++};
++
++function money(value: number): string {
++  if (!Number.isFinite(value) || value <= 0) return '$0.00';
++  return `$${value.toFixed(2)}`;
++}
++
++function formatWhen(at: string): string {
++  const date = new Date(at);
++  if (Number.isNaN(date.getTime())) return at;
++  return date.toLocaleString(undefined, {
++    month: 'short',
++    day: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++  });
++}
++
++function countText(counts: MyAgentActivityGroup['counts']): string {
++  const parts = [
++    `Read ${counts.read}`,
++    `Sent ${counts.sent}`,
++    `Deleted ${counts.deleted}`,
++    `Paid ${counts.paid}`,
++  ];
++  if (counts.other > 0) parts.push(`Other ${counts.other}`);
++  if (counts.totalCostUsd > 0) parts.push(money(counts.totalCostUsd));
++  return parts.join(' · ');
++}
++
++function EntryRow({ item }: { item: MyAgentActivityItem }) {
++  return (
++    <li className="ac-entry">
++      <time className="ac-entry-time" dateTime={item.at}>
++        {formatWhen(item.at)}
++      </time>
++      <span className="ac-entry-main">
++        <span className={`ac-entry-kind ac-kind-${item.kind}`}>{KIND_LABELS[item.kind] ?? 'Other'}</span>
++        <span className="ac-entry-action" dir="auto">
++          {item.action || KIND_LABELS[item.kind] || 'Entry'}
++        </span>
++        {item.summary && item.summary !== item.action && (
++          <span className="ac-entry-summary" dir="auto">
++            {item.summary}
++          </span>
++        )}
++      </span>
++      <span className="ac-entry-cost">{item.costUsd !== null && item.costUsd > 0 ? money(item.costUsd) : ''}</span>
++    </li>
++  );
++}
++
++function RunningRow({
++  task,
++  busy,
++  sentence,
++  onSentence,
++  onStop,
++  onSteer,
++}: {
++  task: MyAgentActivityRun;
++  busy: boolean;
++  sentence: string;
++  onSentence(value: string): void;
++  onStop(): void;
++  onSteer(): void;
++}) {
++  const inputId = `ac-steer-${task.id}`;
++  const trimmed = sentence.trim();
++  const tooLong = Array.from(trimmed).length > MAX_SENTENCE;
++  const canSend = !busy && trimmed.length > 0 && !tooLong;
++  return (
++    <li className="ac-running">
++      <div className="ac-running-head">
++        <strong dir="auto">{task.title}</strong>
++        <span className="ac-running-app" dir="auto">
++          {task.app}
++        </span>
++      </div>
++      <p className="ac-running-progress" dir="auto">
++        {task.progressText}
++      </p>
++      {task.canSteer && (
++        <form
++          className="ac-steer"
++          onSubmit={(event) => {
++            event.preventDefault();
++            if (canSend) onSteer();
++          }}
++        >
++          <label className="ac-steer-label" htmlFor={inputId}>
++            Change by a sentence
++          </label>
++          <Input
++            id={inputId}
++            dir="auto"
++            maxLength={MAX_SENTENCE + 40}
++            placeholder="For example: use the other sender"
++            aria-label={`Change ${task.title} by a sentence`}
++            value={sentence}
++            disabled={busy}
++            onChange={(event) => onSentence(event.target.value)}
++          />
++          <Button type="submit" variant="default" size="sm" disabled={!canSend}>
++            Send
++          </Button>
++        </form>
++      )}
++      {tooLong && (
++        <p className="ac-steer-error" role="alert">
++          Keep the sentence to {MAX_SENTENCE} characters or fewer.
++        </p>
++      )}
++      {task.canStop && (
++        <Button
++          className="ac-stop"
++          type="button"
++          variant="secondary"
++          size="sm"
++          disabled={busy}
++          onClick={onStop}
++        >
++          Stop
++        </Button>
++      )}
++    </li>
++  );
++}
++
++function AppCard({ group }: { group: MyAgentActivityGroup }) {
++  const [open, setOpen] = useState(false);
++  const listId = `ac-app-${group.appId}`;
++  return (
++    <article className="ac-app">
++      <button
++        type="button"
++        className="ac-app-toggle"
++        aria-expanded={open}
++        aria-controls={listId}
++        onClick={() => setOpen((value) => !value)}
++      >
++        <span className="ac-app-name" dir="auto">
++          {group.appName}
++        </span>
++        <span className="ac-app-counts">{countText(group.counts)}</span>
++        <span className="ac-app-chevron" aria-hidden="true">
++          {open ? '▾' : '▸'}
++        </span>
++      </button>
++      {open && (
++        <ul className="ac-entries" id={listId}>
++          {group.items.map((item) => (
++            <EntryRow key={item.id} item={item} />
++          ))}
++        </ul>
++      )}
++    </article>
++  );
++}
++
++export function ActivityPage() {
++  const [snapshot, setSnapshot] = useState<MyAgentActivitySnapshot | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [sentences, setSentences] = useState<Record<string, string>>({});
++  const mounted = useRef(true);
++
++  const refresh = useCallback(async () => {
++    const answer = await myAgentActivitySnapshot();
++    if (!mounted.current) return;
++    setLoading(false);
++    if (!answer) {
++      setError('Activity is not available in this window right now.');
++      return;
++    }
++    setError('');
++    setSnapshot(answer);
++  }, []);
++
++  useEffect(() => {
++    mounted.current = true;
++    void refresh();
++    const timer = window.setInterval(() => {
++      if (document.visibilityState === 'visible') void refresh();
++    }, POLL_MS);
++    const onFocus = () => void refresh();
++    window.addEventListener('focus', onFocus);
++    return () => {
++      mounted.current = false;
++      window.clearInterval(timer);
++      window.removeEventListener('focus', onFocus);
++    };
++  }, [refresh]);
++
++  async function stopOne(task: MyAgentActivityRun) {
++    if (busy) return;
++    setBusy(`stop:${task.id}`);
++    setNotice('');
++    const answer = await myAgentActivityStopOne(task.id);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'That task could not be stopped.');
++      return;
++    }
++    setNotice(`Stopped “${task.title}”.`);
++    await refresh();
++  }
++
++  async function stopAll() {
++    if (busy) return;
++    setBusy('stop-all');
++    setNotice('');
++    const answer = await myAgentActivityStopAll();
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The running tasks could not be stopped.');
++      return;
++    }
++    const stopped = typeof answer.stopped === 'number' ? answer.stopped : 0;
++    setNotice(stopped === 1 ? 'Stopped 1 running task.' : `Stopped ${stopped} running tasks.`);
++    await refresh();
++  }
++
++  async function steer(task: MyAgentActivityRun) {
++    if (busy) return;
++    const sentence = (sentences[task.id] ?? '').trim();
++    if (!sentence || Array.from(sentence).length > MAX_SENTENCE) return;
++    setBusy(`steer:${task.id}`);
++    setNotice('');
++    const answer = await myAgentActivitySteer(task.id, sentence);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The sentence was not sent to the running task.');
++      return;
++    }
++    setSentences((current) => ({ ...current, [task.id]: '' }));
++    setNotice('The sentence was sent to the running task.');
++    await refresh();
++  }
++
++  const running = useMemo(() => snapshot?.running ?? [], [snapshot]);
++  const last7Days = snapshot?.last7Days;
++  const totals = last7Days?.totals;
++  const groups = last7Days?.groups ?? [];
++  const totalCost = totals?.totalCostUsd ?? 0;
++
++  return (
++    <section className="ac-page" aria-label="Activity">
++      <p className="ac-intro">
++        See what is running now and what happened in the last 7 days, grouped by app.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && (
++        <p className="ac-notice" role="status" aria-live="polite">
++          {notice}
++        </p>
++      )}
++
++      <section className="ac-section" aria-labelledby="ac-running-title">
++        <div className="ac-section-head">
++          <h2 id="ac-running-title">Running now</h2>
++          <Button
++            type="button"
++            variant="secondary"
++            size="sm"
++            disabled={busy !== null || running.length === 0}
++            onClick={() => void stopAll()}
++          >
++            {busy === 'stop-all' ? 'Stopping…' : 'Stop all'}
++          </Button>
++        </div>
++        {!snapshot ? (
++          <p className="ac-empty">{loading ? 'Loading activity…' : 'Nothing to show yet.'}</p>
++        ) : running.length === 0 ? (
++          <p className="ac-empty">Nothing is running now.</p>
++        ) : (
++          <ul className="ac-running-list">
++            {running.map((task) => (
++              <RunningRow
++                key={task.id}
++                task={task}
++                busy={busy !== null}
++                sentence={sentences[task.id] ?? ''}
++                onSentence={(value) => setSentences((current) => ({ ...current, [task.id]: value }))}
++                onStop={() => void stopOne(task)}
++                onSteer={() => void steer(task)}
++              />
++            ))}
++          </ul>
++        )}
++      </section>
++
++      <section className="ac-section" aria-labelledby="ac-last-title">
++        <h2 id="ac-last-title">Last 7 days</h2>
++        {totals && (
++          <div className="ac-summary" role="group" aria-label="Last 7 days totals">
++            <div className="ac-stat">
++              <span className="ac-stat-label">Read</span>
++              <span className="ac-stat-value">{totals.read}</span>
++            </div>
++            <div className="ac-stat">
++              <span className="ac-stat-label">Sent</span>
++              <span className="ac-stat-value">{totals.sent}</span>
++            </div>
++            <div className="ac-stat">
++              <span className="ac-stat-label">Deleted</span>
++              <span className="ac-stat-value">{totals.deleted}</span>
++            </div>
++            <div className="ac-stat">
++              <span className="ac-stat-label">Paid</span>
++              <span className="ac-stat-value">{totals.paid}</span>
++            </div>
++          </div>
++        )}
++        {totalCost > 0 && <p className="ac-cost">Total cost: {money(totalCost)}</p>}
++        {!snapshot ? (
++          <p className="ac-empty">{loading ? 'Loading activity…' : 'Nothing to show yet.'}</p>
++        ) : groups.length === 0 ? (
++          <p className="ac-empty">No activity in the last 7 days.</p>
++        ) : (
++          <div className="ac-apps">
++            {groups.map((group) => (
++              <AppCard key={group.appId} group={group} />
++            ))}
++          </div>
++        )}
++      </section>
++    </section>
++  );
++}
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 4a565bb..c2a2a95 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -64,6 +64,7 @@ const Phones = lazyNamed(() => import('./pages/phones'), 'Phones');
+ const Library = lazyNamed(() => import('./pages/library'), 'Library');
+ const Scheduled = lazyNamed(() => import('./pages/tasks'), 'Scheduled');
+ const TasksReminders = lazyNamed(() => import('./pages/tasks-reminders'), 'TasksReminders');
++const ActivityPage = lazyNamed(() => import('./pages/activity'), 'ActivityPage');
+ const SearchPage = lazyNamed(() => import('./pages/search'), 'SearchPage');
+ const PeoplePage = lazy(() => import('./pages/people'));
+ const BackupSettings = lazyNamed(() => import('./pages/backup'), 'BackupSettings');
+@@ -454,6 +455,7 @@ export default function WorkspaceView({
+                   {path === '/search' && <SearchPage />}
+                   {path === '/people' && <PeoplePage />}
+                   {path === '/reminders' && <TasksReminders />}
++                  {path === '/activity' && <ActivityPage />}
+                   {path === '/settings/backup' && <BackupSettings />}
+                   {path === '/settings/quick-bar' && <QuickBarSettings />}
+                   {path === '/settings/calm' && <CalmSettings />}
