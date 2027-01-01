@@ -1,0 +1,14 @@
+# 3. Bluetooth proxy (~$0.79/year, board + USB charger only)
+# Keep this board dedicated to Bluetooth proxy (do not stack extra sensors on one C3).
+substitutions:
+  name: hallway-bt-proxy
+
+packages:
+  base: !include base.yaml
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
+
+bluetooth_proxy:
+  active: true

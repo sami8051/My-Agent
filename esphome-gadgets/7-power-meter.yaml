@@ -1,0 +1,26 @@
+# 7. Electricity power meter reader (light sensor on GPIO10, 1000 imp/kWh default, ~$0.47/year)
+# If your meter prints 2000 or 3200 imp/kWh, divide the multiply factor proportionally.
+substitutions:
+  name: power-meter
+
+packages:
+  base: !include base.yaml
+
+sensor:
+  - platform: pulse_meter
+    pin: GPIO10
+    name: "House power"
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    internal_filter: 20ms
+    filters:
+      - multiply: 60
+    total:
+      name: "Energy used"
+      unit_of_measurement: "kWh"
+      device_class: energy
+      state_class: total_increasing
+      accuracy_decimals: 3
+      filters:
+        - multiply: 0.001

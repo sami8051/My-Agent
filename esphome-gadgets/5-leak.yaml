@@ -1,0 +1,20 @@
+# 5. Sink water-leak alarm (two bare wires: 3.3V and GPIO1 with 100k pulldown to GND, ~$0.47/year)
+substitutions:
+  name: sink-leak
+
+packages:
+  base: !include base.yaml
+
+sensor:
+  - platform: adc
+    id: probe
+    pin: GPIO1
+    attenuation: 12db
+    update_interval: 2s
+
+binary_sensor:
+  - platform: analog_threshold
+    name: "Leak under sink"
+    device_class: moisture
+    sensor_id: probe
+    threshold: 0.5

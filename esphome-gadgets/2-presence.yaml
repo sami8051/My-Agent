@@ -1,0 +1,28 @@
+# 2. Presence radar (LD2410 mmWave over UART, ~$0.95/year)
+# IMPORTANT: Power LD2410 from 5V (not 3.3V). TX -> GPIO20 (RX), RX -> GPIO21 (TX).
+substitutions:
+  name: desk-presence
+
+packages:
+  base: !include base.yaml
+
+uart:
+  tx_pin: GPIO21
+  rx_pin: GPIO20
+  baud_rate: 256000
+  parity: NONE
+  stop_bits: 1
+
+ld2410:
+
+binary_sensor:
+  - platform: ld2410
+    has_target:
+      name: "Presence"
+    has_still_target:
+      name: "Sitting still"
+
+sensor:
+  - platform: ld2410
+    detection_distance:
+      name: "Distance"
