@@ -11,6 +11,8 @@ import { formatBytes } from './media-common.mjs';
 import { SHARED_SETTING_NAMES, checkSharedSetting, defaultSharedSettings } from './shared-settings.mjs';
 import { MAX_PICTURE_BYTES, checkPictureForUpload } from './pictures.mjs';
 import { createToolboxService } from './toolbox-service.mjs';
+import { createHandoffService } from './handoff.mjs';
+import { createObsidianService } from './obsidian.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAITERS = 20;
@@ -283,6 +285,8 @@ export function createRoutes({ store, settings, signal, media }) {
   const mcpHash = createHash('sha256').update(settings.mcpKey, 'utf8').digest();
   const mcp = createMcp({ store, signal, media });
   const toolbox = createToolboxService({ store });
+  const handoffs = createHandoffService({ store });
+  const obsidian = createObsidianService({ store });
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
@@ -511,6 +515,39 @@ export function createRoutes({ store, settings, signal, media }) {
     throw new AppError(404, 'Not found.');
   }
 
+  async function handleHandoffsApi(req, res, parts, method) {
+    if (parts.length === 2) {
+      requireMethod(method, ['GET']);
+      return sendJson(res, 200, handoffs.overview());
+    }
+    if (parts.length === 3 && parts[2] === 'rules') {
+      requireMethod(method, ['PUT']);
+      const body = await readJson(req, ['fromChatId', 'toChatId', 'policy']);
+      if (body.fromChatId === undefined) throw new AppError(400, 'fromChatId is required.');
+      if (body.toChatId === undefined) throw new AppError(400, 'toChatId is required.');
+      if (body.policy === undefined) throw new AppError(400, 'policy is required: allow, ask or deny.');
+      return sendJson(res, 200, { rule: handoffs.setRule(body) });
+    }
+    if (parts.length === 4 && (parts[3] === 'approve' || parts[3] === 'deny')) {
+      requireMethod(method, ['POST']);
+      await readJsonOptional(req, []);
+      const handoff = parts[3] === 'approve' ? handoffs.approve(parts[2]) : handoffs.deny(parts[2]);
+      return sendJson(res, 200, { handoff });
+    }
+    throw new AppError(404, 'Not found.');
+  }
+
+  async function handleObsidianApi(req, res, parts, method) {
+    if (parts.length === 3 && parts[2] === 'settings') {
+      requireMethod(method, ['GET', 'PATCH']);
+      if (method === 'GET') return sendJson(res, 200, obsidian.getSettings());
+      const body = await readJson(req, ['enabled', 'vaultPath']);
+      if (body.enabled === undefined) throw new AppError(400, 'enabled is required: true or false.');
+      return sendJson(res, 200, obsidian.patchSettings(body));
+    }
+    throw new AppError(404, 'Not found.');
+  }
+
   async function handleApi(req, res, url, path) {
     let parts;
     try {
@@ -526,6 +563,14 @@ export function createRoutes({ store, settings, signal, media }) {
 
     if (parts.length >= 2 && parts[1] === 'media') {
       return handleMediaApi(req, res, url, parts, method);
+    }
+
+    if (parts.length >= 2 && parts[1] === 'handoffs') {
+      return handleHandoffsApi(req, res, parts, method);
+    }
+
+    if (parts.length >= 2 && parts[1] === 'obsidian') {
+      return handleObsidianApi(req, res, parts, method);
     }
 
     if (parts.length === 2 && parts[1] === 'shared-settings') {

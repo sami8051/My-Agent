@@ -872,7 +872,7 @@ test('limits: 100 open reminders, 200 open to-dos, field bounds and 30 day done 
 test('reminder tools and every tool refuse wrong input', async () => {
   const toolsRes = await srv.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = toolsRes.body.result.tools;
-  assert.equal(tools.length, 38);
+  assert.equal(tools.length, 44);
   const byName = Object.fromEntries(tools.map((one) => [one.name, one]));
   for (const name of ['reminder_set', 'reminder_update', 'reminder_done', 'reminder_snooze', 'reminders_list', 'reminder_cancel']) {
     assert.ok(byName[name], `${name} exists`);
