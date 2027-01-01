@@ -15,6 +15,7 @@ import { createHandoffService, MAX_HANDOFF_DEPTH } from './handoff.mjs';
 import { createObsidianService, MAX_SEARCH_RESULTS } from './obsidian.mjs';
 import { createTriggersService } from './triggers.mjs';
 import { createComputerAuditService, MAX_TEACH_STEPS, REDACTED_PASSWORD_STEP } from './computer-audit.mjs';
+import { createSpacesService } from './spaces.mjs';
 
 const KNOWN_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const NEWEST_VERSION = KNOWN_VERSIONS[0];
@@ -833,6 +834,93 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
+  {
+    name: 'space_profile_list',
+    description: 'List the isolated phone profiles with profileId, displayName, role (owner or member), neverShare terms and times. Each profile has a private space; another profile cannot read or write its items without an active share grant. Read only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'space_share_grant',
+    description: 'Share one private space item or My app with another profile. Give targetProfileId, resourceKind (my_app, note or file), resourceId and permission (read or edit; default read). Only the owner of the resource can share it. A read grant allows reading only; an edit grant allows reading and writing. Returns the active grant, which can be revoked at once.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile that owns the resource and gives the grant. Default owner.' },
+        ownerProfileId: { type: 'string', description: 'Alias for profileId: the profile that owns the resource.' },
+        actorProfileId: { type: 'string', description: 'Alias for profileId: the profile that gives the grant.' },
+        targetProfileId: { type: 'string', description: 'Profile that receives the grant, such as member-....' },
+        resourceKind: { type: 'string', enum: ['my_app', 'note', 'file'], description: 'Kind of the shared resource: my_app, note or file.' },
+        resourceId: { type: 'string', description: 'Id of the space item or My app to share.' },
+        permission: { type: 'string', enum: ['read', 'edit'], description: 'read allows reading only; edit allows reading and writing. Default read.' },
+      },
+      required: ['targetProfileId', 'resourceKind', 'resourceId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'space_share_revoke',
+    description: 'Revoke a share grant at once. Only the grantor profile or the owner profile can revoke a grant. Give grantId and actorProfileId (default owner). The target profile loses access immediately. Returns the revoked grant.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grantId: { type: 'string', description: 'Grant id from space_share_grant or space_shared_with_me.' },
+        actorProfileId: { type: 'string', description: 'Profile that revokes the grant: the grantor or the owner. Default owner.' },
+        profileId: { type: 'string', description: 'Alias for actorProfileId.' },
+      },
+      required: ['grantId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'space_shared_with_me',
+    description: 'List the active share grants that target one profile and the resources shared with it, with canRead and canWrite flags. Give profileId (default owner). Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile that receives the shared resources. Default owner.' },
+        actorProfileId: { type: 'string', description: 'Alias for profileId.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'peer_agent_send',
+    description: 'Send a message or question from one profile agent to another profile agent. Every message has origin peer_agent, countsAsOwnerWord false and autoReplied false, and stays pending_review until the receiving profile approves or denies it. The sender and receiver neverShare terms are checked first; the receiver sentinel level must also allow peer sharing (default nothing blocks it). Returns the pending message.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromProfileId: { type: 'string', description: 'Profile that sends the message. Default owner.' },
+        profileId: { type: 'string', description: 'Alias for fromProfileId.' },
+        toProfileId: { type: 'string', description: 'Profile that receives the message, such as member-....' },
+        text: { type: 'string', description: 'Message or question text, 1 to 4000 characters.' },
+        message: { type: 'string', description: 'Alias for text.' },
+        kind: { type: 'string', enum: ['message', 'question'], description: 'message (default) or question.' },
+      },
+      required: ['toProfileId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'peer_agent_inbox',
+    description: 'List peer agent messages for a profile inbox, newest first: fromProfileId, toProfileId, text, kind, origin peer_agent, countsAsOwnerWord false, autoReplied false, status (pending_review, approved or denied) and replyText. Give profileId (default owner), optional status, box (inbox, sent or all) and limit (1 to 200, default 50). Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile whose inbox is read. Default owner.' },
+        actorProfileId: { type: 'string', description: 'Alias for profileId.' },
+        status: { type: 'string', enum: ['pending_review', 'approved', 'denied', 'all'], description: 'Only messages with this status; all or leave out for every status.' },
+        box: { type: 'string', enum: ['inbox', 'sent', 'all'], description: 'inbox (default), sent or all messages of this profile.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'How many messages to return, 1 to 200. Default 50.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
 ];
 
 /**
@@ -910,6 +998,7 @@ export function createMcp({ store, signal, media }) {
   const obsidian = createObsidianService({ store });
   const triggers = createTriggersService(store.db);
   const computerAudit = createComputerAuditService(store.db);
+  const spaces = createSpacesService(store);
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
   /** @param {any} app */
@@ -1611,6 +1700,58 @@ export function createMcp({ store, signal, media }) {
       rejectUnknown(args, []);
       const skills = computerAudit.listTaughtSkills();
       return { count: skills.length, skills };
+    },
+
+    space_profile_list(args) {
+      rejectUnknown(args, []);
+      const profiles = spaces.listProfiles();
+      return { count: profiles.length, profiles };
+    },
+
+    space_share_grant(args) {
+      rejectUnknown(args, ['profileId', 'ownerProfileId', 'actorProfileId', 'targetProfileId', 'resourceKind', 'resourceId', 'permission']);
+      const grant = spaces.shareGrant({
+        ownerProfileId: args.ownerProfileId ?? args.profileId ?? args.actorProfileId,
+        targetProfileId: args.targetProfileId,
+        resourceKind: args.resourceKind,
+        resourceId: args.resourceId,
+        permission: args.permission,
+      });
+      return { grant };
+    },
+
+    space_share_revoke(args) {
+      rejectUnknown(args, ['grantId', 'id', 'actorProfileId', 'profileId']);
+      const grant = spaces.revokeGrant(args.grantId ?? args.id, args.actorProfileId ?? args.profileId);
+      return { ok: true, grant };
+    },
+
+    space_shared_with_me(args) {
+      rejectUnknown(args, ['profileId', 'actorProfileId']);
+      return spaces.sharedWithMe(args.profileId ?? args.actorProfileId);
+    },
+
+    peer_agent_send(args) {
+      rejectUnknown(args, ['fromProfileId', 'profileId', 'toProfileId', 'text', 'message', 'kind']);
+      const message = spaces.sendPeerMessage({
+        fromProfileId: args.fromProfileId ?? args.profileId,
+        toProfileId: args.toProfileId,
+        text: args.text !== undefined ? args.text : args.message,
+        kind: args.kind,
+      });
+      return { message };
+    },
+
+    peer_agent_inbox(args) {
+      rejectUnknown(args, ['profileId', 'actorProfileId', 'status', 'box', 'limit']);
+      const profileId = args.profileId ?? args.actorProfileId ?? 'owner';
+      const messages = spaces.listPeerMessages({
+        profileId,
+        status: args.status,
+        box: args.box ?? 'inbox',
+        limit: args.limit,
+      });
+      return { profileId, count: messages.length, messages };
     },
   };
 

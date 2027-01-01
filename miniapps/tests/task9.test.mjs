@@ -225,7 +225,7 @@ test('descriptions point to media_attached and explain how the owner asks', asyn
     });
     assert.equal(res.status, 200);
     const tools = res.body.result.tools;
-    assert.equal(tools.length, 51);
+    assert.equal(tools.length, 57);
     const byName = Object.fromEntries(tools.map((one) => [one.name, one]));
 
     const attached = byName.media_attached;

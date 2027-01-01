@@ -15,6 +15,7 @@ import { createHandoffService } from './handoff.mjs';
 import { createObsidianService } from './obsidian.mjs';
 import { createTriggersService } from './triggers.mjs';
 import { createComputerAuditService } from './computer-audit.mjs';
+import { createSpacesService } from './spaces.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAITERS = 20;
@@ -308,6 +309,7 @@ export function createRoutes({ store, settings, signal, media }) {
   const obsidian = createObsidianService({ store });
   const triggers = createTriggersService(store.db);
   const computerAudit = createComputerAuditService(store.db);
+  const spaces = createSpacesService(store);
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
@@ -674,6 +676,187 @@ export function createRoutes({ store, settings, signal, media }) {
     throw new AppError(404, 'Not found.');
   }
 
+  async function handleSpacesApi(req, res, url, parts, method) {
+    /** @param {...string} names */
+    const queryOne = (...names) => {
+      for (const name of names) {
+        const value = url.searchParams.get(name);
+        if (value !== null && value !== '') return value;
+      }
+      return undefined;
+    };
+    /** @param {string} [fallback] */
+    const queryLimit = (fallback = 50) => {
+      const text = url.searchParams.get('limit');
+      if (text === null || text === '') return fallback;
+      if (!/^\d+$/.test(text)) throw new AppError(400, 'limit must be a whole number from 1 to 200.');
+      const value = Number(text);
+      if (!Number.isSafeInteger(value) || value < 1 || value > 200) {
+        throw new AppError(400, 'limit must be a whole number from 1 to 200.');
+      }
+      return value;
+    };
+
+    if (parts.length === 3 && parts[2] === 'profiles') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const profiles = spaces.listProfiles();
+        return sendJson(res, 200, { profiles, count: profiles.length });
+      }
+      const body = await readJson(req, ['displayName', 'profileId']);
+      return sendJson(res, 201, { profile: spaces.createProfile(body) });
+    }
+
+    if (parts.length === 3 && parts[2] === 'items') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const profileId = queryOne('profileId', 'actorProfileId') ?? 'owner';
+        const itemId = queryOne('itemId', 'id');
+        const ownerProfileId = queryOne('ownerProfileId');
+        const scope = queryOne('scope');
+        if (scope !== undefined && scope !== 'mine' && scope !== 'shared') {
+          throw new AppError(400, 'scope must be mine or shared.');
+        }
+        if (itemId !== undefined) {
+          const item = spaces.getItem(profileId, itemId);
+          return sendJson(res, 200, { profileId, item, items: [item], count: 1 });
+        }
+        if (ownerProfileId !== undefined && ownerProfileId !== profileId) {
+          throw new AppError(403, 'A profile cannot read the private items of another profile.');
+        }
+        if (scope === 'shared') {
+          const items = spaces.listSharedItems(profileId);
+          return sendJson(res, 200, { profileId, scope: 'shared', items, count: items.length });
+        }
+        const items = spaces.listItems(profileId);
+        return sendJson(res, 200, { profileId, scope: 'mine', items, count: items.length });
+      }
+      const body = await readJson(req, [
+        'profileId', 'actorProfileId', 'ownerProfileId', 'itemId', 'id', 'kind', 'title', 'content',
+      ]);
+      const profileId = body.profileId ?? body.actorProfileId ?? body.ownerProfileId ?? 'owner';
+      const itemId = body.itemId ?? body.id;
+      if (itemId !== undefined) {
+        const item = spaces.updateItem({
+          profileId,
+          ownerProfileId: body.ownerProfileId,
+          itemId,
+          kind: body.kind,
+          title: body.title,
+          content: body.content,
+        });
+        return sendJson(res, 200, { item });
+      }
+      const item = spaces.createItem({
+        profileId,
+        ownerProfileId: body.ownerProfileId,
+        kind: body.kind,
+        title: body.title,
+        content: body.content,
+      });
+      return sendJson(res, 201, { item });
+    }
+
+    if (parts.length === 3 && parts[2] === 'grants') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const includeRevokedText = queryOne('includeRevoked');
+        let includeRevoked = true;
+        if (includeRevokedText !== undefined) {
+          if (includeRevokedText === 'true' || includeRevokedText === '1') includeRevoked = true;
+          else if (includeRevokedText === 'false' || includeRevokedText === '0') includeRevoked = false;
+          else throw new AppError(400, 'includeRevoked must be true or false.');
+        }
+        const grants = spaces.listGrants({
+          profileId: queryOne('profileId', 'actorProfileId'),
+          ownerProfileId: queryOne('ownerProfileId'),
+          targetProfileId: queryOne('targetProfileId'),
+          includeRevoked,
+        });
+        return sendJson(res, 200, { grants, count: grants.length });
+      }
+      const body = await readJson(req, [
+        'profileId', 'actorProfileId', 'ownerProfileId', 'targetProfileId', 'resourceKind', 'resourceId', 'permission',
+      ]);
+      const grant = spaces.shareGrant({
+        ownerProfileId: body.ownerProfileId ?? body.profileId ?? body.actorProfileId,
+        targetProfileId: body.targetProfileId,
+        resourceKind: body.resourceKind,
+        resourceId: body.resourceId,
+        permission: body.permission,
+      });
+      return sendJson(res, 201, { grant });
+    }
+
+    if (parts.length === 4 && parts[2] === 'grants') {
+      requireMethod(method, ['DELETE']);
+      const actorFromQuery = queryOne('actorProfileId', 'profileId');
+      const body = await readJsonOptional(req, ['actorProfileId', 'profileId', 'ownerProfileId']);
+      const actorProfileId = actorFromQuery ?? body.actorProfileId ?? body.profileId ?? body.ownerProfileId ?? 'owner';
+      const grant = spaces.revokeGrant(parts[3], actorProfileId);
+      return sendJson(res, 200, { ok: true, grant });
+    }
+
+    if (parts.length === 3 && parts[2] === 'sentinel') {
+      requireMethod(method, ['PUT']);
+      const body = await readJson(req, [
+        'profileId', 'actorProfileId', 'ownerProfileId', 'neverShare', 'peerProfileId', 'level',
+      ]);
+      const result = spaces.setSentinel({
+        profileId: body.profileId ?? body.actorProfileId ?? body.ownerProfileId,
+        neverShare: body.neverShare,
+        peerProfileId: body.peerProfileId,
+        level: body.level,
+      });
+      return sendJson(res, 200, { ...result, neverShare: result.profile.neverShare });
+    }
+
+    if (parts.length === 3 && parts[2] === 'peer-messages') {
+      requireMethod(method, ['GET', 'POST']);
+      if (method === 'GET') {
+        const profileId = queryOne('profileId', 'actorProfileId');
+        const box = queryOne('box') ?? (profileId === undefined ? 'all' : 'inbox');
+        const status = queryOne('status');
+        const messages = spaces.listPeerMessages({
+          profileId,
+          box,
+          status,
+          limit: queryLimit(50),
+        });
+        return sendJson(res, 200, { messages, count: messages.length });
+      }
+      const body = await readJson(req, ['fromProfileId', 'profileId', 'actorProfileId', 'toProfileId', 'text', 'message', 'kind']);
+      const message = spaces.sendPeerMessage({
+        fromProfileId: body.fromProfileId ?? body.profileId ?? body.actorProfileId,
+        toProfileId: body.toProfileId,
+        text: body.text !== undefined ? body.text : body.message,
+        kind: body.kind,
+      });
+      return sendJson(res, 201, { message });
+    }
+
+    if (parts.length === 5 && parts[2] === 'peer-messages' && (parts[4] === 'approve' || parts[4] === 'deny')) {
+      requireMethod(method, ['POST']);
+      const actorFromQuery = queryOne('actorProfileId', 'profileId');
+      if (parts[4] === 'approve') {
+        const body = await readJsonOptional(req, ['actorProfileId', 'profileId', 'replyText', 'reply']);
+        const actorProfileId = actorFromQuery ?? body.actorProfileId ?? body.profileId ?? 'owner';
+        const message = spaces.approvePeerMessage({
+          messageId: parts[3],
+          actorProfileId,
+          replyText: body.replyText !== undefined ? body.replyText : body.reply,
+        });
+        return sendJson(res, 200, { message });
+      }
+      const body = await readJsonOptional(req, ['actorProfileId', 'profileId']);
+      const actorProfileId = actorFromQuery ?? body.actorProfileId ?? body.profileId ?? 'owner';
+      const message = spaces.denyPeerMessage({ messageId: parts[3], actorProfileId });
+      return sendJson(res, 200, { message });
+    }
+
+    throw new AppError(404, 'Not found.');
+  }
+
   async function handleApi(req, res, url, path) {
     let parts;
     try {
@@ -682,6 +865,10 @@ export function createRoutes({ store, settings, signal, media }) {
       throw new AppError(400, 'The path is not valid.');
     }
     const method = req.method ?? '';
+
+    if (parts.length >= 2 && parts[1] === 'spaces') {
+      return handleSpacesApi(req, res, url, parts, method);
+    }
 
     if (parts.length >= 2 && parts[1] === 'toolbox') {
       return handleToolboxApi(req, res, parts, method);

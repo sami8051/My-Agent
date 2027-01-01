@@ -685,7 +685,7 @@ test('unknown price waits and confirms with null; tools refuse a confirm way and
     const names = tools.body.result.tools.map((one) => one.name);
     assert.equal(names.some((name) => name.includes('confirm')), false);
     assert.equal(names.includes('media_confirm'), false);
-    assert.equal(tools.body.result.tools.length, 51);
+    assert.equal(tools.body.result.tools.length, 57);
     const viaAssistant = await request(srv, '/api/media/jobs', { key: MCP_KEY });
     assert.equal(viaAssistant.status, 403);
     const confirmViaAssistant = await request(srv, `/api/media/jobs/${job.id}/confirm`, { method: 'POST', key: MCP_KEY, body: { estimate: 0.01 } });
