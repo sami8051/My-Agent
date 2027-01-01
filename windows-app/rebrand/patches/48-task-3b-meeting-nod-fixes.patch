@@ -1,0 +1,1198 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 961b95b..5b830a0 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -121,6 +121,14 @@ import {
+   normalizeRunningTasks,
+   validateSteerSentence,
+ } from './myagent/activity-hub.mjs';
++import {
++  buildMeetingNote,
++  cleanupMeetingAudioDirectory,
++  loadMeetingNotes,
++  MAX_MEETING_NOTES,
++  MEETING_NOTICE_TEXT,
++  saveMeetingNotes,
++} from './myagent/meeting-notes.mjs';
+ import {
+   applyCalmPrefsPatch,
+   loadCalmPrefs,
+@@ -2462,6 +2470,16 @@ function checkActivityTaskId(value) {
+   return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(text) ? text : null;
+ }
+ 
++function meetingNotesPath() {
++  return join(app.getPath('userData'), 'meeting-notes.json');
++}
++
++async function cleanupMeetingAudioFilesNow() {
++  await cleanupMeetingAudioDirectory(join(app.getPath('userData'), 'meeting-audio')).catch(
++    () => {},
++  );
++}
++
+ async function engineRequest(path, options = {}) {
+   if (!engineBound) throw new Error('My Agent is not ready.');
+   return fetch(`${engineOrigin}${path}`, {
+@@ -6821,6 +6839,68 @@ else {
+           return { ok: false, message: 'The sentence was not sent to the running task.' };
+         }
+       });
++      ipcMain.handle('myagent:meetings:list', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        try {
++          const notes = await loadMeetingNotes(meetingNotesPath());
++          return { ok: true, notes, notice: MEETING_NOTICE_TEXT, max: MAX_MEETING_NOTES };
++        } catch {
++          return { ok: false, message: 'Meeting notes could not be read right now.' };
++        }
++      });
++      ipcMain.handle('myagent:meetings:save', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++          return { ok: false, message: 'The meeting note is not valid.' };
++        }
++        if (
++          Object.keys(payload).some(
++            (key) => !['title', 'transcript', 'acknowledgedNotice'].includes(key),
++          )
++        ) {
++          return { ok: false, message: 'The meeting note is not valid.' };
++        }
++        if (payload.acknowledgedNotice !== true) {
++          return { ok: false, message: 'Confirm that you told the others before you make notes.' };
++        }
++        if (typeof payload.transcript !== 'string' || !payload.transcript.trim()) {
++          return { ok: false, message: 'Type or paste the transcript first.' };
++        }
++        if (payload.transcript.length > 120000) {
++          return { ok: false, message: 'The transcript is too long.' };
++        }
++        if (payload.title !== undefined && typeof payload.title !== 'string') {
++          return { ok: false, message: 'The meeting title must be text.' };
++        }
++        try {
++          const note = buildMeetingNote(
++            { title: payload.title ?? '', transcript: payload.transcript },
++            new Date(),
++          );
++          const existing = await loadMeetingNotes(meetingNotesPath());
++          const notes = await saveMeetingNotes(meetingNotesPath(), [note, ...existing]);
++          await cleanupMeetingAudioFilesNow();
++          return { ok: true, note, notes, notice: MEETING_NOTICE_TEXT, max: MAX_MEETING_NOTES };
++        } catch {
++          return { ok: false, message: 'The meeting note could not be saved right now.' };
++        }
++      });
++      ipcMain.handle('myagent:meetings:delete', async (event, id) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof id !== 'string' || !id.trim() || id.length > 80) {
++          return { ok: false, message: 'Choose a meeting note first.' };
++        }
++        try {
++          const existing = await loadMeetingNotes(meetingNotesPath());
++          const notes = await saveMeetingNotes(
++            meetingNotesPath(),
++            existing.filter((note) => note.id !== id.trim()),
++          );
++          return { ok: true, notes };
++        } catch {
++          return { ok: false, message: 'The meeting note could not be deleted right now.' };
++        }
++      });
+       ipcMain.handle('myagent:quickbar:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return quickBarStatus();
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index bee86d7..bdfec6d 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -191,6 +191,11 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     stopAll: () => invoke('myagent:activity:stopAll'),
+     steer: (payload) => invoke('myagent:activity:steer', payload),
+   },
++  meetings: {
++    list: () => invoke('myagent:meetings:list'),
++    save: (payload) => invoke('myagent:meetings:save', payload),
++    deleteNote: (id) => invoke('myagent:meetings:delete', id),
++  },
+   calm: {
+     get: () => invoke('myagent:calm:get'),
+     update: (patch) => invoke('myagent:calm:update', patch),
+diff --git a/src/providers/agent-browser/downloads.ts b/src/providers/agent-browser/downloads.ts
+index 87fde31..3820286 100644
+--- a/src/providers/agent-browser/downloads.ts
++++ b/src/providers/agent-browser/downloads.ts
+@@ -12,7 +12,127 @@ export function downloadName(value: string | undefined, pdf = false): string {
+   return fileName(name);
+ }
+ 
+-export function downloadFile(bytes: Buffer, name?: string, mimeType?: string): BrowserDownload {
++const downloadExtensions: Record<string, string> = {
++  'application/pdf': '.pdf',
++  'image/png': '.png',
++  'image/jpeg': '.jpg',
++  'image/jpg': '.jpg',
++  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
++  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
++  'text/csv': '.csv',
++  'application/csv': '.csv',
++  'application/zip': '.zip',
++  'application/x-zip-compressed': '.zip',
++  'video/mp4': '.mp4',
++  'text/plain': '.txt',
++};
++
++function decodeMaybe(value: string): string {
++  try {
++    return decodeURIComponent(value);
++  } catch {
++    return value;
++  }
++}
++
++function filenameFromDisposition(disposition: string | undefined): string {
++  if (!disposition) return '';
++  const extended = /filename\*\s*=\s*([^;]+)/i.exec(disposition);
++  if (extended) {
++    let value = extended[1]!.trim().replace(/^"|"$/g, '');
++    const parts = value.split("'");
++    if (parts.length >= 3) value = parts.slice(2).join("'");
++    const decoded = decodeMaybe(value);
++    if (decoded.trim()) return decoded;
++  }
++  const quoted = /(?:^|[;\s])filename\s*=\s*"((?:[^"\\]|\\.)*)"/i.exec(disposition);
++  if (quoted) return quoted[1]!.replace(/\\(.)/g, '$1');
++  const plain = /(?:^|[;\s])filename\s*=\s*([^;]+)/i.exec(disposition);
++  if (plain) return plain[1]!.trim().replace(/^"|"$/g, '');
++  return '';
++}
++
++function basenameFromUrl(value: string | undefined): string {
++  if (!value) return '';
++  try {
++    const url = new URL(value);
++    const parts = url.pathname.split('/').filter(Boolean);
++    return decodeMaybe(parts.at(-1) ?? '');
++  } catch {
++    const clean = value.split(/[?#]/)[0] ?? '';
++    const parts = clean.split('/').filter(Boolean);
++    return decodeMaybe(parts.at(-1) ?? '');
++  }
++}
++
++function hasExtension(name: string): boolean {
++  const dot = name.lastIndexOf('.');
++  if (dot <= 0 || dot === name.length - 1) return false;
++  return /^[A-Za-z0-9]{1,8}$/.test(name.slice(dot + 1));
++}
++
++function sanitizeFilename(value: string): string {
++  let name = String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
++  name = name.replace(/\\/g, '/');
++  const parts = name.split('/');
++  name = parts.at(-1) ?? '';
++  name = name.replace(/[:*?"<>|]/g, '-');
++  name = name.replace(/\.{2,}/g, '.');
++  name = name.replace(/\s+/g, ' ').trim();
++  name = name.replace(/^\.+/, '').replace(/\.+$/, '').trim();
++  if (!name) return 'download';
++  if (Array.from(name).length > 200) {
++    const characters = Array.from(name);
++    const dot = name.lastIndexOf('.');
++    const extension = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : '';
++    const stem = characters
++      .slice(0, 200 - Array.from(extension).length)
++      .join('')
++      .replace(/\.+$/, '');
++    name = `${stem}${extension}`;
++  }
++  return name || 'download';
++}
++
++/**
++ * Keep the real browser download name and extension. Content-Disposition wins,
++ * then a suggested name that is not bare "download", then the URL basename,
++ * then "download". Unsafe path characters are removed and a missing extension
++ * is added from the MIME type.
++ */
++export function resolveDownloadFilename(
++  input: {
++    suggestedFilename?: string;
++    contentDisposition?: string;
++    url?: string;
++    mimeType?: string;
++  } = {},
++): string {
++  const disposition = input.contentDisposition ?? '';
++  const suggested = input.suggestedFilename ?? '';
++  const url = input.url ?? '';
++  const mimeType = (input.mimeType ?? '').split(';')[0]!.trim().toLowerCase();
++  let candidate = filenameFromDisposition(disposition);
++  if (!candidate.trim()) {
++    const suggestedClean = suggested.replace(/[ \t]+/g, ' ').trim();
++    if (suggestedClean && suggestedClean.toLowerCase() !== 'download') {
++      candidate = suggestedClean;
++    }
++  }
++  if (!candidate.trim()) candidate = basenameFromUrl(url);
++  if (!candidate.trim()) candidate = 'download';
++  let name = sanitizeFilename(candidate);
++  const extension = downloadExtensions[mimeType];
++  if (extension && !hasExtension(name)) name = `${name}${extension}`;
++  return name;
++}
++
++export function downloadFile(
++  bytes: Buffer,
++  name?: string,
++  mimeType?: string,
++  source: { contentDisposition?: string; url?: string } = {},
++): BrowserDownload {
+   if (!bytes.length || bytes.length > fileBytes)
+     throw new Error(
+       `Browser downloads must be between one byte and ${fileBytes / 1024 / 1024} MiB.`,
+@@ -23,7 +143,23 @@ export function downloadFile(bytes: Buffer, name?: string, mimeType?: string): B
+     : (mimeType?.split(';')[0].trim() ?? 'application/octet-stream');
+   if (type.length > 100 || !/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(type))
+     throw new Error('The browser download type is unavailable.');
+-  return { bytes, name: downloadName(name, pdf), mimeType: type };
++  if (name !== undefined) {
++    const base = downloadName(name, pdf);
++    const extension = downloadExtensions[type];
++    const chosen = extension && !hasExtension(base) ? `${base}${extension}` : base;
++    return { bytes, name: fileName(chosen), mimeType: type };
++  }
++  return {
++    bytes,
++    name: fileName(
++      resolveDownloadFilename({
++        contentDisposition: source.contentDisposition,
++        url: source.url,
++        mimeType: type,
++      }),
++    ),
++    mimeType: type,
++  };
+ }
+ 
+ export function decodeDownloadChunk(value: unknown): Buffer {
+@@ -87,7 +223,7 @@ export async function readDownload(directory: string, file: string, name?: strin
+       path.isSymbolicLink()
+     )
+       throw new Error('The browser download changed while reading.');
+-    return downloadFile(bytes, name);
++    return downloadFile(bytes, name ?? file);
+   } catch {
+     throw new Error(`The browser file is unavailable or exceeds ${fileBytes / 1024 / 1024} MiB.`);
+   } finally {
+@@ -160,7 +296,11 @@ export function fetchDownloadScript(url: string, key: string) {
+       let offset = 0;
+       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+       window[${JSON.stringify(key)}] = bytes;
+-      return { size, mimeType: response.headers.get('content-type') || 'application/octet-stream' };
++      return {
++        size,
++        mimeType: response.headers.get('content-type') || 'application/octet-stream',
++        contentDisposition: response.headers.get('content-disposition') || '',
++      };
+     } catch { return null; }
+   })()`;
+ }
+diff --git a/src/providers/agent-browser/index.ts b/src/providers/agent-browser/index.ts
+index 3673262..92c4c5b 100644
+--- a/src/providers/agent-browser/index.ts
++++ b/src/providers/agent-browser/index.ts
+@@ -1820,7 +1820,11 @@ export function createAgentBrowserComputer(options: {
+         const key = `nod-download-${randomUUID()}`;
+         try {
+           const fetched = z
+-            .object({ size: z.number().int().min(0).max(fileBytes), mimeType: z.string() })
++            .object({
++              size: z.number().int().min(0).max(fileBytes),
++              mimeType: z.string(),
++              contentDisposition: z.string().optional(),
++            })
+             .nullable()
+             .parse(await evaluate(state, fetchDownloadScript(url, key), signal));
+           if (!fetched) throw new Error('The browser file is unavailable.');
+@@ -1832,7 +1836,10 @@ export function createAgentBrowserComputer(options: {
+           const bytes = Buffer.concat(chunks);
+           if (bytes.length !== fetched.size) throw new Error('The browser file is unavailable.');
+           signal?.throwIfAborted();
+-          return downloadFile(bytes, input.name, fetched.mimeType);
++          return downloadFile(bytes, input.name, fetched.mimeType, {
++            contentDisposition: fetched.contentDisposition,
++            url,
++          });
+         } finally {
+           if (!state.closed && !state.closing)
+             await evaluate(state, `delete window[${JSON.stringify(key)}]`).catch(() => {});
+diff --git a/src/providers/pi/fallback.ts b/src/providers/pi/fallback.ts
+index 6e60518..2610196 100644
+--- a/src/providers/pi/fallback.ts
++++ b/src/providers/pi/fallback.ts
+@@ -61,10 +61,30 @@ function failedRequest(
+   };
+ }
+ 
++const backupLimitPattern =
++  /\bHTTP\s*429\b|\b429\b|\bRESOURCE_EXHAUSTED\b|\brate[\s_-]?limit(?:ed|ing)?\b|\btoo many requests\b|\b5[\s-]?hour\b|\busage[\s_-]?limit\b|\bquota[\s_-]?(?:exceeded|exhausted|limit|reached)?\b|\bexceeded\b.{0,30}\bquota\b|\binsufficient[_\s-]?quota\b/i;
++const backupNeverPattern =
++  /\binvalid[_\s-]?api[_\s-]?key\b|\bauthentication[_ ]error\b|\bunauthori[sz]ed\b|\bforbidden\b|\baccess[_ ]denied\b|\bcontext (?:length|window)\b|\bcontext[_ ]overflow\b|\brequest too large\b|\bmax(?:imum)? tokens\b|\btools? (?:are )?not supported\b|\bmodel[_ ]not[_ ]found\b|\bbad request\b/i;
++const backupBlockedStatus = /\bHTTP\s*(?:400|401|403|404|405|406|410|413|422)\b/i;
++
++/**
++ * True when a failed request should move to the backup model instead of
++ * waiting on the same one: HTTP 429, rate limit, 5-hour window, usage limit,
++ * quota exceeded or too many requests. Sign-in and bad request errors stay put.
++ */
++export function shouldSwitchToBackupModel(error: string | undefined): boolean {
++  const text = (error ?? '').replace(/\s+/g, ' ').trim();
++  if (!text) return false;
++  if (backupBlockedStatus.test(text)) return false;
++  if (backupNeverPattern.test(text)) return false;
++  return backupLimitPattern.test(text);
++}
++
+ export function failedBeforeAnswer(message: AssistantMessage, phase: string | undefined) {
+   return (
+     message.stopReason === 'error' &&
+-    (isRetryableAssistantError(message) ||
++    (shouldSwitchToBackupModel(message.errorMessage) ||
++      isRetryableAssistantError(message) ||
+       phase !== 'stream' ||
+       ['quota_exhausted', 'rate_limited'].includes(modelFailure(message.errorMessage ?? '').kind))
+   );
+@@ -134,7 +154,9 @@ export function createTurnFallback(options: {
+     failedBeforeAnswer(message, connection.requestFacts?.(message)?.requestPhase) &&
+     connection.requestFacts?.(message)?.failure?.kind !== 'preparation_limit' &&
+     (index > 0 || !isContextOverflow(message, connection.model.contextWindow ?? 0)) &&
+-    (!isRetryableAssistantError(message) || !options.retrying());
++    (shouldSwitchToBackupModel(message.errorMessage) ||
++      !isRetryableAssistantError(message) ||
++      !options.retrying());
+ 
+   return {
+     stream(target: Model<Api>, context: Context, streamOptions?: SimpleStreamOptions) {
+diff --git a/src/providers/pi/traces.ts b/src/providers/pi/traces.ts
+index af543a9..7e120ab 100644
+--- a/src/providers/pi/traces.ts
++++ b/src/providers/pi/traces.ts
+@@ -78,7 +78,8 @@ function errorType(error: string, phase?: ModelRequestFacts['requestPhase']) {
+     return 'quota';
+   if (/rate[_ -]?limit|too many requests|requests per minute|tokens per minute/i.test(error))
+     return 'rate_limit';
+-  if (/usage[_ -]limit|subscription.*limit.*(?:reached|exceeded)/i.test(error)) return 'quota';
++  if (/usage[_ -]limit|subscription.*limit.*(?:reached|exceeded)|5[\s-]?hour/i.test(error))
++    return 'quota';
+   if (
+     /high demand|overloaded_error|\b(?:model|service).*(?:overloaded|temporarily unavailable)|\bservice unavailable\b/i.test(
+       error,
+diff --git a/src/web/components/meeting-notes.css b/src/web/components/meeting-notes.css
+new file mode 100644
+index 0000000..016dc56
+--- /dev/null
++++ b/src/web/components/meeting-notes.css
+@@ -0,0 +1,270 @@
++.mt-wrap {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding: 0 var(--page-inline) 12px;
++  max-width: var(--page-width);
++  margin: 0 auto;
++  width: 100%;
++}
++
++.mt-bar {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px;
++}
++
++.mt-rec-live {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  padding: 3px 10px;
++  border-radius: 999px;
++  border: 1px solid var(--color-border-secondary);
++  background: var(--color-bg-raised);
++  color: var(--color-text);
++  font-size: 12px;
++  font-weight: 600;
++}
++
++.mt-rec-dot {
++  width: 8px;
++  height: 8px;
++  border-radius: 50%;
++  background: #d14343;
++  animation: mt-pulse 1.4s ease-in-out infinite;
++}
++
++@keyframes mt-pulse {
++  0%,
++  100% {
++    opacity: 1;
++  }
++  50% {
++    opacity: 0.35;
++  }
++}
++
++.mt-panel {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding: 16px 18px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.mt-notice-text {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.mt-status {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.mt-record-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px;
++}
++
++.mt-hint {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.mt-check {
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++  font-size: 13px;
++  color: var(--color-text);
++  cursor: pointer;
++}
++
++.mt-check input {
++  width: 16px;
++  height: 16px;
++  accent-color: var(--accent-solid, #2f6f4f);
++}
++
++.mt-check input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.mt-label {
++  font-size: 12px;
++  font-weight: 600;
++  color: var(--color-text-secondary);
++}
++
++.mt-transcript {
++  width: 100%;
++  min-height: 120px;
++  resize: vertical;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++  color: var(--color-text);
++  font: inherit;
++  font-size: 13px;
++  line-height: 1.55;
++}
++
++.mt-transcript:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++  border-color: var(--accent-border);
++}
++
++.mt-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px;
++}
++
++.mt-notes {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  margin-top: 6px;
++  border-top: 1px solid var(--color-border-secondary);
++  padding-top: 12px;
++}
++
++.mt-subtitle {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++}
++
++.mt-empty {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.mt-history {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.mt-history-item {
++  display: inline-flex;
++  flex-direction: column;
++  gap: 2px;
++  padding: 6px 10px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 10px;
++  background: var(--color-bg-page);
++  color: var(--color-text);
++  font: inherit;
++  font-size: 12px;
++  text-align: left;
++  cursor: pointer;
++}
++
++.mt-history-item:hover {
++  border-color: var(--accent-border);
++}
++
++.mt-history-item:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 1px;
++}
++
++.mt-history-item[aria-current='true'] {
++  border-color: var(--accent-border);
++  background: var(--accent-soft);
++}
++
++.mt-history-item time {
++  color: var(--color-text-secondary);
++  font-size: 11px;
++}
++
++.mt-note {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding: 12px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.mt-note-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 8px 12px;
++}
++
++.mt-note-head h4 {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++}
++
++.mt-note-meta {
++  margin: 2px 0 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++}
++
++.mt-block h5 {
++  margin: 0 0 4px;
++  font-size: 12px;
++  font-weight: 600;
++  color: var(--color-text-secondary);
++  text-transform: uppercase;
++  letter-spacing: 0.04em;
++}
++
++.mt-list {
++  margin: 0;
++  padding-inline-start: 18px;
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.mt-todos li::marker {
++  color: var(--accent-border);
++}
++
++@media (max-width: 640px) {
++  .mt-wrap {
++    padding-inline: var(--page-inline);
++  }
++  .mt-panel {
++    padding: 12px;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .mt-rec-dot {
++    animation: none;
++  }
++}
+diff --git a/src/web/components/meeting-notes.tsx b/src/web/components/meeting-notes.tsx
+new file mode 100644
+index 0000000..42ae1f9
+--- /dev/null
++++ b/src/web/components/meeting-notes.tsx
+@@ -0,0 +1,367 @@
++// TASK-3B: Meeting notes panel inside Library.
++// Calm panel: the notice comes first, a checkbox confirms everyone was told,
++// the transcript box works for English and Persian, then summary bullets,
++// to-dos and a delete button. Recorded audio stays in memory and is dropped
++// when the recording stops; it is never saved or sent.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import {
++  myAgentMeetingsDelete,
++  myAgentMeetingsList,
++  myAgentMeetingsSave,
++  type MyAgentMeetingNote,
++} from '../lib/myagent-desktop';
++import './meeting-notes.css';
++
++const MEETING_NOTICE_TEXT =
++  'Before recording, let everyone in the meeting know you are taking notes. The audio is deleted right after the notes are made.';
++
++function errorText(cause: unknown, fallback: string) {
++  return cause instanceof Error && cause.message ? cause.message : fallback;
++}
++
++function formatWhen(at: string): string {
++  const date = new Date(at);
++  if (Number.isNaN(date.getTime())) return at;
++  return date.toLocaleString(undefined, {
++    month: 'short',
++    day: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++  });
++}
++
++function languageLabel(language: string): string {
++  if (language === 'fa') return 'Persian';
++  if (language === 'en') return 'English';
++  return 'Text';
++}
++
++export function MeetingNotes() {
++  const [open, setOpen] = useState(false);
++  const [notes, setNotes] = useState<MyAgentMeetingNote[]>([]);
++  const [selectedId, setSelectedId] = useState('');
++  const [loading, setLoading] = useState(false);
++  const [title, setTitle] = useState('');
++  const [transcript, setTranscript] = useState('');
++  const [acknowledged, setAcknowledged] = useState(false);
++  const [saving, setSaving] = useState(false);
++  const [deleting, setDeleting] = useState('');
++  const [error, setError] = useState('');
++  const [status, setStatus] = useState('');
++  const [recording, setRecording] = useState(false);
++  const mounted = useRef(true);
++  const recorderRef = useRef<MediaRecorder | null>(null);
++  const streamRef = useRef<MediaStream | null>(null);
++
++  const stopTracks = useCallback(() => {
++    streamRef.current?.getTracks().forEach((track) => track.stop());
++    streamRef.current = null;
++  }, []);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++      try {
++        if (recorderRef.current && recorderRef.current.state !== 'inactive') {
++          recorderRef.current.stop();
++        }
++      } catch {
++        // The recorder is already closed.
++      }
++      stopTracks();
++    };
++  }, [stopTracks]);
++
++  const refresh = useCallback(async () => {
++    setLoading(true);
++    const answer = await myAgentMeetingsList();
++    if (!mounted.current) return;
++    setLoading(false);
++    if (!answer.ok) {
++      setError(answer.message || 'Meeting notes could not be read right now.');
++      return;
++    }
++    setError('');
++    setNotes(Array.isArray(answer.notes) ? answer.notes : []);
++  }, []);
++
++  useEffect(() => {
++    if (!open) return;
++    void refresh();
++  }, [open, refresh]);
++
++  const selected = notes.find((note) => note.id === selectedId) ?? notes[0] ?? null;
++  const trimmedTranscript = transcript.trim();
++  const canSave = !saving && acknowledged && trimmedTranscript.length > 0;
++
++  async function startRecording() {
++    setError('');
++    if (
++      typeof navigator === 'undefined' ||
++      !navigator.mediaDevices?.getUserMedia ||
++      typeof MediaRecorder === 'undefined'
++    ) {
++      setStatus('Recording is not available in this window. Type or paste the transcript below.');
++      return;
++    }
++    try {
++      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
++      streamRef.current = stream;
++      const recorder = new MediaRecorder(stream);
++      recorder.ondataavailable = () => {
++        // Audio chunks are not kept: nothing is saved or sent.
++      };
++      recorder.onstop = () => {
++        stopTracks();
++        recorderRef.current = null;
++        if (!mounted.current) return;
++        setRecording(false);
++        setStatus('The audio was deleted. Type or paste the transcript to make notes.');
++      };
++      recorderRef.current = recorder;
++      recorder.start();
++      if (!mounted.current) {
++        recorder.stop();
++        return;
++      }
++      setRecording(true);
++      setStatus('Recording. The audio is kept only in memory and is deleted when you stop.');
++    } catch (cause) {
++      stopTracks();
++      setRecording(false);
++      setError(
++        errorText(
++          cause,
++          'Microphone access was not given. You can still type or paste the transcript.',
++        ),
++      );
++    }
++  }
++
++  function stopRecording() {
++    const recorder = recorderRef.current;
++    if (recorder && recorder.state !== 'inactive') {
++      recorder.stop();
++      return;
++    }
++    stopTracks();
++    setRecording(false);
++  }
++
++  async function save() {
++    if (!canSave) return;
++    setSaving(true);
++    setError('');
++    const answer = await myAgentMeetingsSave({
++      title: title.trim(),
++      transcript: trimmedTranscript,
++      acknowledgedNotice: true,
++    });
++    if (!mounted.current) return;
++    setSaving(false);
++    if (!answer.ok) {
++      setError(answer.message || 'The meeting note could not be saved right now.');
++      return;
++    }
++    if (Array.isArray(answer.notes)) setNotes(answer.notes);
++    if (answer.note) setSelectedId(answer.note.id);
++    setTitle('');
++    setTranscript('');
++    setAcknowledged(false);
++    setStatus('Meeting note saved. The audio was deleted.');
++  }
++
++  async function removeNote(id: string) {
++    if (deleting) return;
++    setDeleting(id);
++    setError('');
++    const answer = await myAgentMeetingsDelete(id);
++    if (!mounted.current) return;
++    setDeleting('');
++    if (!answer.ok) {
++      setError(answer.message || 'The meeting note could not be deleted right now.');
++      return;
++    }
++    if (Array.isArray(answer.notes)) setNotes(answer.notes);
++    else setNotes((current) => current.filter((note) => note.id !== id));
++    setSelectedId((current) => (current === id ? '' : current));
++    setStatus('Meeting note deleted.');
++  }
++
++  return (
++    <section className="mt-wrap" aria-label="Meeting notes">
++      <div className="mt-bar">
++        <Button
++          type="button"
++          variant="secondary"
++          size="sm"
++          aria-expanded={open}
++          aria-controls="mt-panel"
++          onClick={() => setOpen((value) => !value)}
++        >
++          {open ? 'Hide meeting notes' : 'Meeting notes'}
++        </Button>
++        {recording && (
++          <span className="mt-rec-live" role="status" aria-live="polite">
++            <span className="mt-rec-dot" aria-hidden="true" />
++            Recording…
++          </span>
++        )}
++      </div>
++
++      {open && (
++        <div className="mt-panel" id="mt-panel">
++          <p className="mt-notice-text">{MEETING_NOTICE_TEXT}</p>
++
++          {error && <Notice kind="error">{error}</Notice>}
++          {status && (
++            <p className="mt-status" role="status" aria-live="polite">
++              {status}
++            </p>
++          )}
++
++          <div className="mt-record-row">
++            {recording ? (
++              <Button type="button" variant="secondary" size="sm" onClick={stopRecording}>
++                Stop recording
++              </Button>
++            ) : (
++              <Button type="button" variant="ghost" size="sm" onClick={() => void startRecording()}>
++                Start recording
++              </Button>
++            )}
++            <span className="mt-hint">The sound is deleted right after the notes are made.</span>
++          </div>
++
++          <label className="mt-check">
++            <input
++              type="checkbox"
++              checked={acknowledged}
++              onChange={(event) => setAcknowledged(event.target.checked)}
++            />
++            <span>I told the others</span>
++          </label>
++
++          <label className="mt-label" htmlFor="mt-title">
++            Meeting title
++          </label>
++          <Input
++            id="mt-title"
++            dir="auto"
++            maxLength={120}
++            placeholder="For example: Monday planning"
++            value={title}
++            onChange={(event) => setTitle(event.target.value)}
++          />
++
++          <label className="mt-label" htmlFor="mt-transcript">
++            Transcript
++          </label>
++          <textarea
++            id="mt-transcript"
++            className="mt-transcript"
++            dir="auto"
++            rows={6}
++            maxLength={120000}
++            placeholder="Type or paste the meeting transcript here."
++            value={transcript}
++            onChange={(event) => setTranscript(event.target.value)}
++          />
++
++          <div className="mt-actions">
++            <Button type="button" variant="default" size="sm" disabled={!canSave} onClick={() => void save()}>
++              {saving ? 'Making notes…' : 'Make notes'}
++            </Button>
++            {!acknowledged && (
++              <span className="mt-hint">Tick “I told the others” to make notes.</span>
++            )}
++          </div>
++
++          <div className="mt-notes">
++            <h3 className="mt-subtitle">Saved meeting notes</h3>
++            {loading ? (
++              <p className="mt-empty">Loading meeting notes…</p>
++            ) : notes.length === 0 ? (
++              <p className="mt-empty">No meeting notes yet.</p>
++            ) : (
++              <>
++                <ul className="mt-history">
++                  {notes.map((note) => (
++                    <li key={note.id}>
++                      <button
++                        type="button"
++                        className="mt-history-item"
++                        aria-current={selected?.id === note.id ? 'true' : undefined}
++                        onClick={() => setSelectedId(note.id)}
++                      >
++                        <span dir="auto">{note.title}</span>
++                        <time dateTime={note.createdAt}>{formatWhen(note.createdAt)}</time>
++                      </button>
++                    </li>
++                  ))}
++                </ul>
++
++                {selected && (
++                  <article className="mt-note" aria-label="Meeting note">
++                    <header className="mt-note-head">
++                      <div>
++                        <h4 dir="auto">{selected.title}</h4>
++                        <p className="mt-note-meta">
++                          {formatWhen(selected.createdAt)} · {languageLabel(selected.language)} ·{' '}
++                          {selected.wordCount} {selected.wordCount === 1 ? 'word' : 'words'}
++                        </p>
++                      </div>
++                      <Button
++                        type="button"
++                        variant="destructive"
++                        size="sm"
++                        disabled={deleting === selected.id}
++                        onClick={() => void removeNote(selected.id)}
++                      >
++                        {deleting === selected.id ? 'Deleting…' : 'Delete'}
++                      </Button>
++                    </header>
++
++                    <div className="mt-block">
++                      <h5>Summary</h5>
++                      {selected.summary.length ? (
++                        <ul className="mt-list">
++                          {selected.summary.map((line, index) => (
++                            <li key={`s-${index}`} dir="auto">
++                              {line}
++                            </li>
++                          ))}
++                        </ul>
++                      ) : (
++                        <p className="mt-empty">No summary lines.</p>
++                      )}
++                    </div>
++
++                    <div className="mt-block">
++                      <h5>To-dos</h5>
++                      {selected.todos.length ? (
++                        <ul className="mt-list mt-todos">
++                          {selected.todos.map((line, index) => (
++                            <li key={`t-${index}`} dir="auto">
++                              {line}
++                            </li>
++                          ))}
++                        </ul>
++                      ) : (
++                        <p className="mt-empty">No action items.</p>
++                      )}
++                    </div>
++                  </article>
++                )}
++              </>
++            )}
++          </div>
++        </div>
++      )}
++    </section>
++  );
++}
++
++export default MeetingNotes;
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 5716a97..a399056 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -147,6 +147,15 @@ export type MyAgentDesktopBridge = {
+     stopAll(): Promise<MyAgentActivityAnswer>;
+     steer(payload: { taskId: string; sentence: string }): Promise<MyAgentActivityAnswer>;
+   };
++  meetings?: {
++    list(): Promise<MyAgentMeetingsAnswer>;
++    save(payload: {
++      title?: string;
++      transcript: string;
++      acknowledgedNotice: boolean;
++    }): Promise<MyAgentMeetingsAnswer>;
++    deleteNote(id: string): Promise<MyAgentMeetingsAnswer>;
++  };
+   calm?: {
+     get(): Promise<MyAgentCalmAnswer>;
+     update(patch: Record<string, unknown>): Promise<MyAgentCalmAnswer>;
+@@ -462,6 +471,27 @@ export type MyAgentActivityAnswer = {
+   message?: string;
+ };
+ 
++export type MyAgentMeetingNote = {
++  id: string;
++  title: string;
++  createdAt: string;
++  language: 'en' | 'fa' | 'other' | string;
++  wordCount: number;
++  summary: string[];
++  todos: string[];
++  transcript?: string;
++};
++
++export type MyAgentMeetingsAnswer = {
++  ok: boolean;
++  notes?: MyAgentMeetingNote[];
++  note?: MyAgentMeetingNote;
++  notice?: string;
++  max?: number;
++  message?: string;
++};
++
++
+ export type MyAgentCalmTopic = 'calendar' | 'mail' | 'tasks' | 'apps' | 'finance' | 'suggestions';
+ 
+ export type MyAgentCalmTopicPrefs = {
+@@ -1211,6 +1241,81 @@ export async function myAgentActivitySteer(
+   }
+ }
+ 
++type MeetingsBridge = NonNullable<MyAgentDesktopBridge['meetings']>;
++
++function meetingsBridge(): MeetingsBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { meetings?: MeetingsBridge } })
++    .myAgentDesktop;
++  return bridge?.meetings ?? null;
++}
++
++export async function myAgentMeetingsList(): Promise<MyAgentMeetingsAnswer> {
++  const bridge = meetingsBridge();
++  if (typeof bridge?.list !== 'function') {
++    return { ok: false, message: 'Meeting notes are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.list();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'Meeting notes could not be read right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'Meeting notes could not be read right now.',
++    };
++  }
++}
++
++export async function myAgentMeetingsSave(payload: {
++  title?: string;
++  transcript: string;
++  acknowledgedNotice: boolean;
++}): Promise<MyAgentMeetingsAnswer> {
++  const bridge = meetingsBridge();
++  if (typeof bridge?.save !== 'function') {
++    return { ok: false, message: 'Meeting notes are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.save(payload);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The meeting note could not be saved right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The meeting note could not be saved right now.',
++    };
++  }
++}
++
++export async function myAgentMeetingsDelete(id: string): Promise<MyAgentMeetingsAnswer> {
++  const bridge = meetingsBridge();
++  if (typeof bridge?.deleteNote !== 'function') {
++    return { ok: false, message: 'Meeting notes are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.deleteNote(id);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The meeting note could not be deleted right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The meeting note could not be deleted right now.',
++    };
++  }
++}
++
+ type CalmBridge = NonNullable<MyAgentDesktopBridge['calm']>;
+ 
+ function calmBridge(): CalmBridge | null {
+diff --git a/src/web/pages/library.tsx b/src/web/pages/library.tsx
+index 70befea..14da3eb 100644
+--- a/src/web/pages/library.tsx
++++ b/src/web/pages/library.tsx
+@@ -8,6 +8,7 @@ import { myAgentDesktop } from '../lib/myagent-desktop';
+ import { loadMyApps, openMyApp, pinMyApp, useMyApps, type MyApp } from '../lib/my-apps';
+ import { navigate } from '../lib/navigation';
+ import { MyAppsTemplates } from '../components/my-apps-templates';
++import { MeetingNotes } from '../components/meeting-notes';
+ import './my-apps.css';
+ import './library.css';
+ 
+@@ -131,6 +132,7 @@ export function Library({
+     <>
+       <PageHeader path="/library" large />
+       {tabs}
++      <MeetingNotes />
+     </>
+   );
+ 
+@@ -258,6 +260,7 @@ export function Library({
+         <PageHeader path="/library" large />
+         <div className="content-page secondary-page library-page">
+           {tabs}
++          <MeetingNotes />
+           {openBar}
+           {appTiles}
+           <MyAppsTemplates apps={apps} />
