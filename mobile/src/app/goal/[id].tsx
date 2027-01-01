@@ -5,15 +5,85 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Markdown } from '../../components/Markdown';
 import { Ring } from '../../components/Ring';
-import { Button, ErrorState, Heading, MetaLine, ScreenHeader, Secondary, SkeletonRows, Title, goBackSafe } from '../../components/ui';
+import { Button, Caption, ChoiceChip, ErrorState, Heading, MetaLine, ScreenHeader, Secondary, SkeletonRows, Title, goBackSafe } from '../../components/ui';
 import { RequireSession } from '../../components/TabScreen';
 import { useApp } from '../../state/AppProvider';
 import { useTheme } from '../../theme/ThemeProvider';
 import { hairline, spacing, type as typeScale } from '../../theme/tokens';
-import type { Schedule, TaskDetail as TaskDetailType } from '../../api/types';
+import type { ModelsResponse, ModelSelection, Schedule, TaskDetail as TaskDetailType, WorkspaceCommand } from '../../api/types';
 import { alert } from '../../lib/alert';
 import { formatDateTime, formatRelative } from '../../lib/format';
 import { taskRingState, taskStatusLabel, turnRingState, type RingState } from '../../lib/status';
+import {
+  buildScheduleModelBody,
+  buildTaskModelBody,
+  commandStateLabel,
+  modelsErrorMessage,
+  parsePreviewAnswer,
+  parseScheduleDraft,
+  parseTaskCommands,
+  previewScheduleBody,
+  previewSentence,
+  type ScheduleDraft,
+} from '../../lib/models-manage';
+
+function selectionLabel(models: ModelsResponse | null, selection: ModelSelection | null | undefined): string {
+  if (!selection) return 'Same as the main chat';
+  const connection = models?.connections.find((entry) => entry.id === selection.connectionId);
+  const model = connection?.models.find((entry) => entry.id === selection.modelId);
+  if (model) return connection ? `${model.name} · ${connection.label}` : model.name;
+  return selection.modelId;
+}
+
+function ModelChoiceList({
+  models,
+  selected,
+  busy,
+  onPick,
+}: {
+  models: ModelsResponse | null;
+  selected: ModelSelection | null | undefined;
+  busy: boolean;
+  onPick: (selection: ModelSelection | null) => void;
+}) {
+  const connected = (models?.connections ?? []).filter((connection) => connection.status === 'connected');
+  if (!models) return <Caption>Loading models…</Caption>;
+  return (
+    <View style={{ gap: spacing.sm }}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+        <ChoiceChip
+          label="Use default"
+          selected={!selected}
+          onPress={() => {
+            if (!busy && selected) onPick(null);
+          }}
+        />
+        {connected.flatMap((connection) =>
+          connection.models
+            .filter((model) => model.efforts.length > 0 && !model.audio)
+            .map((model) => {
+              const effort = model.efforts.includes('medium') ? 'medium' : model.efforts[0];
+              if (!effort) return null;
+              const isSelected = selected?.connectionId === connection.id && selected.modelId === model.id;
+              return (
+                <ChoiceChip
+                  key={`${connection.id}:${model.id}`}
+                  label={model.name}
+                  selected={isSelected}
+                  onPress={() => {
+                    if (!busy && !isSelected) {
+                      onPick({ connectionId: connection.id, modelId: model.id, effort });
+                    }
+                  }}
+                />
+              );
+            }),
+        )}
+      </View>
+      {connected.length === 0 ? <Caption>Connect a model in Models first.</Caption> : null}
+    </View>
+  );
+}
 
 function InfoRow({ label, value }: { label: string; value: string }) {
   const { colors } = useTheme();
@@ -33,6 +103,14 @@ function TaskGoal({ id }: { id: string }) {
   const [loading, setLoading] = useState(!baseTask);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [models, setModels] = useState<ModelsResponse | null>(null);
+  const [modelPicking, setModelPicking] = useState(false);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [commands, setCommands] = useState<WorkspaceCommand[]>([]);
+  const [commandsError, setCommandsError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<ScheduleDraft | null>(null);
+  const [draftBusy, setDraftBusy] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -44,7 +122,65 @@ function TaskGoal({ id }: { id: string }) {
     } finally {
       setLoading(false);
     }
+    try {
+      setCommands(parseTaskCommands(await api.getTaskCommands(id)));
+      setCommandsError(null);
+    } catch (caught) {
+      setCommands([]);
+      setCommandsError(modelsErrorMessage(caught, 'Could not load commands.'));
+    }
   }, [api, id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getModels()
+      .then((response) => {
+        if (!cancelled) setModels(response);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const chooseTaskModel = async (selection: ModelSelection | null) => {
+    if (modelBusy) return;
+    const checked = buildTaskModelBody(selection);
+    if (!checked.ok) {
+      alert('Could not change the model', checked.error);
+      return;
+    }
+    setModelBusy(true);
+    try {
+      const updated = await api.setTaskModel(id, checked.value);
+      setDetail((previous) => (previous ? { ...previous, task: updated } : previous));
+      setModelPicking(false);
+      void refreshNow();
+    } catch (caught) {
+      alert('Could not change the model', modelsErrorMessage(caught, 'Try again.'));
+    } finally {
+      setModelBusy(false);
+    }
+  };
+
+  const makeSchedule = async () => {
+    if (draftBusy) return;
+    setDraftBusy(true);
+    setDraftError(null);
+    try {
+      const response = parseScheduleDraft(await api.getTaskScheduleDraft(id));
+      if (!response) {
+        setDraftError('My Agent sent a schedule draft the app could not read. Try again.');
+      } else {
+        setDraft(response);
+      }
+    } catch (caught) {
+      setDraftError(modelsErrorMessage(caught, 'Could not make a schedule draft.'));
+    } finally {
+      setDraftBusy(false);
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -91,6 +227,26 @@ function TaskGoal({ id }: { id: string }) {
       {canStop ? (
         <Button label="Stop" variant="outline" fullWidth={false} loading={busy} onPress={() => void stop()} />
       ) : null}
+
+      <View style={{ gap: spacing.sm }}>
+        <Heading>Model</Heading>
+        <Secondary>{selectionLabel(models, task.model)}</Secondary>
+        <Button
+          label={modelPicking ? 'Hide models' : 'Choose model'}
+          variant="outline"
+          fullWidth={false}
+          disabled={modelBusy}
+          onPress={() => setModelPicking((value) => !value)}
+        />
+        {modelPicking ? (
+          <ModelChoiceList
+            models={models}
+            selected={task.model ?? null}
+            busy={modelBusy}
+            onPick={(selection) => void chooseTaskModel(selection)}
+          />
+        ) : null}
+      </View>
 
       {task.question ? (
         <View style={{ gap: spacing.sm, backgroundColor: colors.attentionSurface, borderRadius: 12, padding: spacing.md }}>
@@ -153,6 +309,70 @@ function TaskGoal({ id }: { id: string }) {
         </View>
       ) : null}
 
+      <View style={{ gap: spacing.sm }}>
+        <Heading>Commands</Heading>
+        {commandsError ? (
+          <Caption>{commandsError}</Caption>
+        ) : commands.length === 0 ? (
+          <Caption>This task has not run workspace commands.</Caption>
+        ) : (
+          commands.map((command) => (
+            <View
+              key={command.id}
+              style={{ gap: 2, paddingVertical: spacing.sm, borderTopWidth: hairline, borderColor: colors.line }}
+            >
+              <Text style={{ ...typeScale.message, color: colors.ink }}>{command.command}</Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                {[
+                  commandStateLabel(command.state),
+                  command.exitCode !== null ? `Exit ${command.exitCode}` : null,
+                  command.helper ? 'Helper' : null,
+                  command.startedAt ? formatRelative(command.startedAt) : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </Text>
+              {command.output ? (
+                <Text numberOfLines={4} style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                  {command.output}
+                </Text>
+              ) : null}
+            </View>
+          ))
+        )}
+      </View>
+
+      {task.status === 'done' ? (
+        <View style={{ gap: spacing.sm }}>
+          <Heading>Schedule</Heading>
+          <Button
+            label="Make it a schedule"
+            variant="outline"
+            fullWidth={false}
+            loading={draftBusy}
+            disabled={draftBusy}
+            onPress={() => void makeSchedule()}
+          />
+          {draftError ? (
+            <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+              {draftError}
+            </Text>
+          ) : null}
+          {draft ? (
+            <View style={{ gap: spacing.sm, backgroundColor: colors.surface, borderWidth: hairline, borderColor: colors.line, borderRadius: 12, padding: spacing.md }}>
+              <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{draft.title}</Text>
+              {draft.prompt ? <Markdown text={draft.prompt} /> : <Caption>No request text was kept for this task.</Caption>}
+              {draft.omittedSensitive ? (
+                <Caption>Some messages with private details were left out.</Caption>
+              ) : null}
+              {draft.hasAttachments ? (
+                <Caption>This task had files. Ask in chat to add them to the schedule.</Caption>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       {detail && detail.events.length > 0 ? (
         <View style={{ gap: spacing.sm }}>
           <Heading>Record</Heading>
@@ -180,6 +400,12 @@ function ScheduleGoal({ id }: { id: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'pause' | 'run' | 'stop' | 'delete' | null>(null);
+  const [models, setModels] = useState<ModelsResponse | null>(null);
+  const [modelPicking, setModelPicking] = useState(false);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [previewText, setPreviewText] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -196,6 +422,64 @@ function ScheduleGoal({ id }: { id: string }) {
   useEffect(() => {
     void load();
   }, [load, refreshTick]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getModels()
+      .then((response) => {
+        if (!cancelled) setModels(response);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const chooseScheduleModel = async (selection: ModelSelection | null) => {
+    if (modelBusy) return;
+    const checked = buildScheduleModelBody(selection);
+    if (!checked.ok) {
+      alert('Could not change the model', checked.error);
+      return;
+    }
+    setModelBusy(true);
+    try {
+      const updated = await api.setScheduleModel(id, checked.value);
+      setSchedule(updated);
+      setModelPicking(false);
+      void refreshNow();
+    } catch (caught) {
+      alert('Could not change the model', modelsErrorMessage(caught, 'Try again.'));
+    } finally {
+      setModelBusy(false);
+    }
+  };
+
+  const tryPreview = async () => {
+    if (previewBusy || !schedule) return;
+    const timing =
+      schedule.kind === 'once'
+        ? { runAt: schedule.runAt, timeZone: schedule.timeZone }
+        : { cron: schedule.cron, timeZone: schedule.timeZone };
+    const checked = previewScheduleBody(timing);
+    if (!checked.ok) {
+      setPreviewText(null);
+      setPreviewError(checked.error);
+      return;
+    }
+    setPreviewBusy(true);
+    setPreviewError(null);
+    try {
+      const answer = parsePreviewAnswer(await api.previewSchedule(id, checked.value));
+      if (!answer) setPreviewError('My Agent sent a time the app could not read. Try again.');
+      else setPreviewText(previewSentence(answer));
+    } catch (caught) {
+      setPreviewError(modelsErrorMessage(caught, 'Could not preview this schedule.'));
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
 
   const mutate = async (kind: 'pause' | 'run' | 'stop' | 'delete', action: () => Promise<unknown>) => {
     if (busy) return;
@@ -264,18 +548,20 @@ function ScheduleGoal({ id }: { id: string }) {
             }
           />
         ) : null}
-        {running && schedule.botId ? (
+        {running && schedule.activeRun ? (
           <Button
-            label="Stop"
+            label="Stop run"
             variant="outline"
             fullWidth={false}
             loading={busy === 'stop'}
             disabled={busy !== null}
-            onPress={() =>
+            onPress={() => {
+              const activeRun = schedule.activeRun;
+              if (!activeRun) return;
               void mutate('stop', async () => {
-                await api.stopThread({ botId: schedule.botId as string });
-              })
-            }
+                await api.stopScheduleRun(id, activeRun.turnId);
+              });
+            }}
           />
         ) : null}
         <Button
@@ -293,6 +579,42 @@ function ScheduleGoal({ id }: { id: string }) {
             })
           }
         />
+      </View>
+
+      <View style={{ gap: spacing.sm }}>
+        <Heading>Model</Heading>
+        <Secondary>{selectionLabel(models, schedule.model)}</Secondary>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+          <Button
+            label={modelPicking ? 'Hide models' : 'Choose model'}
+            variant="outline"
+            fullWidth={false}
+            disabled={modelBusy}
+            onPress={() => setModelPicking((value) => !value)}
+          />
+          <Button
+            label="Try preview"
+            variant="outline"
+            fullWidth={false}
+            loading={previewBusy}
+            disabled={previewBusy}
+            onPress={() => void tryPreview()}
+          />
+        </View>
+        {modelPicking ? (
+          <ModelChoiceList
+            models={models}
+            selected={schedule.model ?? null}
+            busy={modelBusy}
+            onPick={(selection) => void chooseScheduleModel(selection)}
+          />
+        ) : null}
+        {previewText ? <Caption>{previewText}</Caption> : null}
+        {previewError ? (
+          <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+            {previewError}
+          </Text>
+        ) : null}
       </View>
 
       <View>

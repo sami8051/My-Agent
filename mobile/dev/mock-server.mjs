@@ -87,7 +87,7 @@ const state = {
   memorySkills: [],
   memorySkillArchive: [],
   memoryAddedSkills: [],
-  models: { connections: [], selection: null },
+  models: { connections: [], selection: null, routes: {}, backups: [] },
   trustEntries: [],
   // Account, profile, onboarding and speech settings (TASK-18-ACCOUNT).
   account: {
@@ -4490,6 +4490,213 @@ async function handleBrowser(req, res, method, path, requestUrl) {
 }
 
 // ---------------------------------------------------------------------------
+// Models, schedules and tasks helpers (TASK-18-MODELS)
+// ---------------------------------------------------------------------------
+
+const MOCK_KEY_PROVIDERS = new Set([
+  'openai', 'anthropic', 'google', 'openrouter', 'hostinger', 'elevenlabs',
+  'amazon-bedrock', 'google-vertex', 'azure', 'ant-ling', 'baseten', 'cerebras',
+  'cloudflare-workers-ai', 'cloudflare-ai-gateway', 'deepseek', 'fireworks',
+  'groq', 'huggingface', 'kimi-coding', 'meta', 'minimax', 'minimax-cn',
+  'mistral', 'moonshotai', 'moonshotai-cn', 'nvidia', 'opencode', 'opencode-go',
+  'qwen-token-plan', 'qwen-token-plan-cn', 'qwen-token-plan-individual',
+  'radius', 'together', 'vercel-ai-gateway', 'xai', 'xiaomi',
+  'xiaomi-token-plan-ams', 'xiaomi-token-plan-cn', 'xiaomi-token-plan-sgp',
+  'zai', 'zai-coding-cn',
+]);
+const MOCK_OPENAI_REGIONS = new Set(['global', 'eu', 'us', 'au', 'ca', 'in', 'jp', 'sg', 'kr', 'ae', 'gb']);
+const MOCK_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const MOCK_AZURE_MODELS = [
+  { id: 'gpt-5-mini', name: 'GPT-5 mini' },
+  { id: 'gpt-4.1-mini', name: 'GPT-4.1 mini' },
+];
+
+function mockModelsView() {
+  return {
+    connections: state.models.connections,
+    selection: state.models.selection,
+    routes: state.models.routes ?? {},
+    backups: state.models.backups ?? [],
+    light: null,
+  };
+}
+
+function mockStrictBody(body, allowed) {
+  return (
+    body !== null &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
+    Object.keys(body).every((key) => allowed.includes(key))
+  );
+}
+
+function mockLocalHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1' || host === '0.0.0.0') return true;
+  if (host.endsWith('.local') || host.endsWith('.localhost')) return true;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  return false;
+}
+
+function mockEndpointAddress(address, requireHttps = true) {
+  const value = String(address ?? '').trim();
+  if (!value) return undefined;
+  const withScheme =
+    /^[a-z][a-z\d+.-]*:/i.test(value) && !/^[^/:]+:\d+(\/|$)/.test(value) ? value : `http://${value}`;
+  let url;
+  try {
+    url = new URL(withScheme);
+  } catch {
+    return undefined;
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) return undefined;
+  if (url.username || url.password) return undefined;
+  if (/[?#]/.test(url.href)) return undefined;
+  if (requireHttps && url.protocol === 'http:' && !mockLocalHost(url.hostname)) return undefined;
+  return url.href.replace(/\/+$/, '');
+}
+
+function mockAzureAddress(address) {
+  const value = String(address ?? '').trim();
+  if (!value) return undefined;
+  const withScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(value) ? value : `https://${value}`;
+  const clean = mockEndpointAddress(withScheme, true);
+  if (!clean) return undefined;
+  const url = new URL(clean);
+  return url.pathname === '/' || url.pathname === '/openai' ? `${url.origin}/openai/v1` : clean;
+}
+
+function mockSelectionBodyProblem(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return 'Choose an available model and effort.';
+  const keys = Object.keys(body).sort().join(',');
+  if (keys !== 'connectionId,effort,modelId') return 'Choose an available model and effort.';
+  if (typeof body.connectionId !== 'string' || !body.connectionId.trim()) return 'Choose an available model and effort.';
+  if (typeof body.modelId !== 'string' || !body.modelId.trim() || body.modelId.length > 200) return 'Choose an available model and effort.';
+  if (typeof body.effort !== 'string' || !MOCK_EFFORTS.has(body.effort)) return 'Choose an available model and effort.';
+  const connection = state.models.connections.find((entry) => entry.id === body.connectionId);
+  const model = connection?.status === 'connected'
+    ? connection.models.find((entry) => entry.id === body.modelId)
+    : undefined;
+  if (!connection || !model || !model.efforts.includes(body.effort)) return 'Choose an available model and effort.';
+  return null;
+}
+
+function mockProviderModels(provider, deployment) {
+  if (provider === 'azure') {
+    const id = deployment || 'gpt-5-mini';
+    return [{ id, name: MOCK_AZURE_MODELS.find((entry) => entry.id === id)?.name ?? id, efforts: ['low', 'medium', 'high'], images: false, contextWindow: 128000 }];
+  }
+  const id = `${provider}/mock-model`;
+  return [{ id, name: `${provider} mock model`, efforts: ['low', 'medium', 'high'], images: false, contextWindow: 128000, pricing: { input: 1, output: 2 } }];
+}
+
+function mockAddModelConnection(provider, label, models, keyEnding) {
+  const connection = {
+    id: randomUUID(),
+    provider,
+    method: 'api_key',
+    label,
+    status: 'connected',
+    managed: false,
+    models,
+    ...(keyEnding ? { keyEnding } : {}),
+  };
+  state.models.connections.push(connection);
+  if (!state.models.selection && models.length) {
+    state.models.selection = { connectionId: connection.id, modelId: models[0].id, effort: 'medium' };
+  }
+  broadcast({ type: 'refresh' });
+  return connection;
+}
+
+function mockKeyBodyProblem(body) {
+  const allowed = ['provider', 'key', 'region', 'url', 'model', 'deployment', 'accountId', 'gatewayId', 'workspaceId'];
+  if (!mockStrictBody(body, allowed)) return 'Check the supplied values.';
+  if (typeof body.provider !== 'string' || !MOCK_KEY_PROVIDERS.has(body.provider)) return 'Check the supplied values.';
+  if (typeof body.key !== 'string' || body.key.trim().length < 8 || body.key.trim().length > 32000) {
+    return 'Check the supplied values.';
+  }
+  for (const [field, max] of [['region', 100], ['url', 2000], ['model', 200], ['deployment', 200], ['accountId', 100], ['gatewayId', 100], ['workspaceId', 100]]) {
+    if (body[field] !== undefined && (typeof body[field] !== 'string' || body[field].trim().length > max)) {
+      return 'Check the supplied values.';
+    }
+  }
+  const region = typeof body.region === 'string' ? body.region.trim() : '';
+  const url = typeof body.url === 'string' ? body.url.trim() : '';
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
+  const deployment = typeof body.deployment === 'string' ? body.deployment.trim() : '';
+  const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
+  const gatewayId = typeof body.gatewayId === 'string' ? body.gatewayId.trim() : '';
+  const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : '';
+  if (body.provider === 'openai' && region && !MOCK_OPENAI_REGIONS.has(region)) return 'Choose an OpenAI API region.';
+  if (body.provider === 'anthropic' && workspaceId && (workspaceId.length > 100 || !/^[\x21-\x7e]+$/.test(workspaceId))) {
+    return 'Enter a Workspace ID from the Claude Console.';
+  }
+  if (body.provider === 'amazon-bedrock' && (!region || !/^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/.test(region))) {
+    return 'Enter an AWS Region, such as us-east-1.';
+  }
+  if (body.provider === 'cloudflare-workers-ai' || body.provider === 'cloudflare-ai-gateway') {
+    if (!accountId || !/^[a-f0-9]{32}$/i.test(accountId)) return 'Enter your 32-character Cloudflare account ID.';
+    if (body.provider === 'cloudflare-ai-gateway' && (!gatewayId || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(gatewayId))) {
+      return 'Enter your Cloudflare AI Gateway ID.';
+    }
+  }
+  if (body.provider === 'azure') {
+    if (!url || !mockAzureAddress(url)) return 'Enter your Azure OpenAI endpoint, such as https://your-resource.openai.azure.com.';
+    const target = deployment || model;
+    if (!model || !target || !/^[\w.-]{1,64}$/.test(target)) return 'Choose the model and enter its deployment name.';
+  }
+  return null;
+}
+
+function mockPricingBodyProblem(body) {
+  if (!mockStrictBody(body, ['modelId', 'pricing'])) return 'Check the supplied values.';
+  if (typeof body.modelId !== 'string' || !body.modelId.trim() || body.modelId.length > 200) return 'Check the supplied values.';
+  const pricing = body.pricing;
+  if (pricing === null || pricing === 'free') return null;
+  if (function (value) {
+    return value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'cacheRead,cacheWrite,input,output' || Object.values(value).some((rate) => typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 1_000_000);
+  }(pricing)) {
+    return 'Enter a positive rate or choose Free / included.';
+  }
+  return null;
+}
+
+function mockScheduleTimingProblem(body) {
+  if (!mockStrictBody(body, ['cron', 'runAt', 'timeZone'])) return 'Check the supplied values.';
+  if (body.cron !== undefined) {
+    if (typeof body.cron !== 'string' || !body.cron.trim() || body.cron.trim().split(/\s+/).length !== 5) return 'Enter a repeat rule with five parts.';
+  }
+  if (body.runAt !== undefined && body.runAt !== null) {
+    if (typeof body.runAt !== 'string' || !Number.isFinite(Date.parse(body.runAt))) return 'Enter the date and time in full.';
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(body.runAt)) return 'Enter the date and time in full.';
+  }
+  if (body.timeZone !== undefined && (typeof body.timeZone !== 'string' || !body.timeZone.trim())) return 'Enter the time zone.';
+  return null;
+}
+
+function mockTaskCommands(task) {
+  if (task.id === 'task-done-1') {
+    return [
+      {
+        id: '66666666-6666-4666-8666-666666666671',
+        command: 'ls -la',
+        state: 'finished',
+        exitCode: 0,
+        output: 'weekly-summary.md\nexpenses.csv\n',
+        helper: false,
+        startedAt: nowIso(-25 * 3600_000),
+        finishedAt: nowIso(-25 * 3600_000 + 1500),
+      },
+    ];
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
 // HTTP server
 // ---------------------------------------------------------------------------
 
@@ -5384,6 +5591,25 @@ const server = http.createServer(async (req, res) => {
       return await handleUpload(req, res);
     }
 
+    if (method === 'POST' && path === '/api/uploads/renew') {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const body = await readJson(req);
+      if (!mockStrictBody(body, ['ids']) || !Array.isArray(body.ids) || body.ids.length > 100 || !body.ids.every((id) => typeof id === 'string' && UUID_RE.test(id))) {
+        return sendError(res, 400, 'Check the supplied values.');
+      }
+      const renewed = [];
+      for (const id of body.ids) {
+        const record = state.artifactStore.get(id);
+        if (record && !record.deleted) {
+          renewed.push(artifactViewRecord(record));
+          continue;
+        }
+        const entry = state.artifacts.find((row) => row.artifact.id === id || row.id === id);
+        if (entry) renewed.push(entry.artifact);
+      }
+      return sendJson(res, 200, renewed);
+    }
+
     const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
     if (method === 'GET' && taskMatch) {
       const task = findTask(decodeURIComponent(taskMatch[1]));
@@ -5409,6 +5635,46 @@ const server = http.createServer(async (req, res) => {
         });
       }
       return sendJson(res, 200, { task, events });
+    }
+
+    // Tasks: full list, commands, model and schedule draft (TASK-18-MODELS).
+    if (method === 'GET' && path === '/api/tasks') {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      return sendJson(res, 200, state.tasks);
+    }
+
+    const taskCommandsMatch = /^\/api\/tasks\/([^/]+)\/commands$/.exec(path);
+    if (method === 'GET' && taskCommandsMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const task = findTask(decodeURIComponent(taskCommandsMatch[1]));
+      if (!task) return sendError(res, 404, 'Task not found.');
+      return sendJson(res, 200, { commands: mockTaskCommands(task) });
+    }
+
+    const taskModelMatch = /^\/api\/tasks\/([^/]+)\/model$/.exec(path);
+    if (method === 'PUT' && taskModelMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const task = findTask(decodeURIComponent(taskModelMatch[1]));
+      if (!task) return sendError(res, 404, 'Task not found.');
+      const body = await readJson(req);
+      if (!mockStrictBody(body, ['model']) || !('model' in body)) return sendError(res, 400, 'Check the supplied values.');
+      if (body.model !== null) {
+        const problem = mockSelectionBodyProblem(body.model);
+        if (problem) return sendError(res, 400, problem);
+      }
+      task.model = body.model;
+      task.updatedAt = nowIso();
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, task);
+    }
+
+    const taskDraftMatch = /^\/api\/tasks\/([^/]+)\/schedule-draft$/.exec(path);
+    if (method === 'GET' && taskDraftMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const task = findTask(decodeURIComponent(taskDraftMatch[1]));
+      if (!task || task.status !== 'done') return sendError(res, 404, 'Completed task not found.');
+      const prompt = [task.title, task.doneWhen, task.result].filter((part) => typeof part === 'string' && part.trim()).join('\n\n');
+      return sendJson(res, 200, { title: task.title, prompt, omittedSensitive: false, hasAttachments: false });
     }
 
     const taskStopMatch = /^\/api\/tasks\/([^/]+)\/stop$/.exec(path);
@@ -5752,6 +6018,65 @@ const server = http.createServer(async (req, res) => {
         broadcast({ type: 'refresh' });
       }, 1200);
       return sendJson(res, 200, { started: true });
+    }
+
+    // Schedules: model, preview and stop run (TASK-18-MODELS).
+    const scheduleModelMatch = /^\/api\/schedules\/([^/]+)\/model$/.exec(path);
+    if (method === 'PUT' && scheduleModelMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const schedule = scheduleDetail(decodeURIComponent(scheduleModelMatch[1]));
+      if (!schedule) return sendError(res, 404, 'This schedule was not found.');
+      const body = await readJson(req);
+      if (!mockStrictBody(body, ['model']) || !('model' in body)) return sendError(res, 400, 'Check the supplied values.');
+      if (body.model !== null) {
+        const problem = mockSelectionBodyProblem(body.model);
+        if (problem) return sendError(res, 400, problem);
+      }
+      schedule.model = body.model;
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, schedule);
+    }
+
+    const schedulePreviewMatch = /^\/api\/schedules\/([^/]+)\/preview$/.exec(path);
+    if (method === 'POST' && schedulePreviewMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      const schedule = scheduleDetail(decodeURIComponent(schedulePreviewMatch[1]));
+      if (!schedule) return sendError(res, 404, 'This schedule was not found.');
+      const body = await readJson(req);
+      const problem = mockScheduleTimingProblem(body);
+      if (problem) return sendError(res, 400, problem);
+      const runAt = typeof body.runAt === 'string' ? body.runAt : schedule.runAt;
+      const kind = body.cron ? 'recurring' : body.runAt ? 'once' : schedule.kind;
+      if (kind === 'once' && (!runAt || new Date(runAt) <= new Date())) return sendJson(res, 200, { nextRun: null });
+      const nextRun =
+        kind === 'once'
+          ? new Date(runAt).toISOString()
+          : schedule.nextRun && new Date(schedule.nextRun) > new Date()
+            ? schedule.nextRun
+            : nowIso(24 * 3600_000);
+      return sendJson(res, 200, { nextRun });
+    }
+
+    const scheduleStopMatch = /^\/api\/schedules\/([^/]+)\/runs\/([^/]+)\/stop$/.exec(path);
+    if (method === 'POST' && scheduleStopMatch) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      await readBody(req).catch(() => undefined);
+      const schedule = scheduleDetail(decodeURIComponent(scheduleStopMatch[1]));
+      const turnId = decodeURIComponent(scheduleStopMatch[2]);
+      if (!schedule) return sendError(res, 404, 'This schedule was not found.');
+      const run = state.scheduleRuns.find((entry) => entry.scheduleId === schedule.id && entry.turnId === turnId);
+      const active = schedule.activeRun && schedule.activeRun.turnId === turnId;
+      if (!run && !active) return sendError(res, 404, 'Schedule run not found.');
+      if (active) schedule.activeRun = null;
+      for (const turn of state.turns) {
+        if ((turn.id === turnId || turn.id === run?.turnId) && (turn.status === 'queued' || turn.status === 'running' || turn.status === 'waiting')) {
+          turn.status = 'cancelled';
+          turn.finishedAt = nowIso();
+          turn.error = 'Stopped by you.';
+        }
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && path === '/api/schedule-runs') {
@@ -6564,13 +6889,124 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && path === '/api/models') {
-      return sendJson(res, 200, {
-        connections: state.models.connections,
-        selection: state.models.selection,
-        routes: {},
-        backups: [],
-        light: null,
-      });
+      return sendJson(res, 200, mockModelsView());
+    }
+
+    // Models: keys, endpoints, Azure, backups, routes, remove, pricing, refresh (TASK-18-MODELS).
+    if (path === '/api/models/keys' || path === '/api/models/azure' || path === '/api/models/endpoints' || path === '/api/models/backups' || path === '/api/models/routes' || path.startsWith('/api/models/connections/')) {
+      if (OLD_SERVER) return sendError(res, 404, 'Not found.');
+      if (method === 'POST' && path === '/api/models/keys') {
+        const body = await readJson(req);
+        const problem = mockKeyBodyProblem(body);
+        if (problem) return sendError(res, 400, problem);
+        const provider = body.provider;
+        const key = body.key.trim();
+        const deployment = typeof body.deployment === 'string' ? body.deployment.trim() : typeof body.model === 'string' ? body.model.trim() : '';
+        const label = provider === 'azure' ? deployment : provider === 'openai' && body.region ? `OpenAI · ${body.region}` : provider;
+        mockAddModelConnection(provider, label, mockProviderModels(provider, deployment), key.slice(-4));
+        return sendJson(res, 200, mockModelsView());
+      }
+      if (method === 'GET' && path === '/api/models/azure') {
+        return sendJson(res, 200, { models: MOCK_AZURE_MODELS });
+      }
+      if (method === 'POST' && path === '/api/models/endpoints') {
+        const body = await readJson(req);
+        if (!mockStrictBody(body, ['url', 'key', 'provider'])) return sendError(res, 400, 'Check the supplied values.');
+        if (typeof body.url !== 'string' || !body.url.trim() || body.url.trim().length > 2000) {
+          return sendError(res, 400, 'Enter a server address such as http://localhost:11434/v1.');
+        }
+        const provider = body.provider === undefined ? 'compatible' : body.provider;
+        if (provider !== 'compatible' && provider !== 'bifrost') return sendError(res, 400, 'Check the supplied values.');
+        if (body.key !== undefined && (typeof body.key !== 'string' || body.key.trim().length > 32000)) {
+          return sendError(res, 400, 'Check the supplied values.');
+        }
+        const clean = mockEndpointAddress(body.url, true);
+        if (!clean) return sendError(res, 400, 'Enter a server address such as http://localhost:11434/v1.');
+        const key = typeof body.key === 'string' ? body.key.trim() : '';
+        let label = clean;
+        try {
+          label = new URL(clean).host;
+        } catch {}
+        mockAddModelConnection(provider, label, mockProviderModels(provider), key.slice(-4));
+        return sendJson(res, 200, mockModelsView());
+      }
+      if (method === 'PUT' && path === '/api/models/backups') {
+        const body = await readJson(req);
+        if (!mockStrictBody(body, ['backups']) || !Array.isArray(body.backups) || body.backups.length > 3) {
+          return sendError(res, 400, 'Check the supplied values.');
+        }
+        for (const entry of body.backups) {
+          const problem = mockSelectionBodyProblem(entry);
+          if (problem) return sendError(res, 400, problem);
+        }
+        const seen = new Set();
+        state.models.backups = body.backups.filter((entry) => {
+          const key = `${entry.connectionId}:${entry.modelId}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, mockModelsView());
+      }
+      if (method === 'PUT' && path === '/api/models/routes') {
+        const body = await readJson(req);
+        if (!mockStrictBody(body, ['lane', 'route']) || body.lane !== 'schedule' || body.route === undefined) {
+          return sendError(res, 400, 'Check the supplied values.');
+        }
+        if (body.route !== null && body.route !== 'light') {
+          const problem = mockSelectionBodyProblem(body.route);
+          if (problem) return sendError(res, 400, problem);
+        }
+        state.models.routes = { ...(state.models.routes ?? {}), schedule: body.route };
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, mockModelsView());
+      }
+      const connectionPricingMatch = /^\/api\/models\/connections\/([^/]+)\/pricing$/.exec(path);
+      if (method === 'PUT' && connectionPricingMatch) {
+        const id = decodeURIComponent(connectionPricingMatch[1]);
+        const connection = state.models.connections.find((entry) => entry.id === id);
+        if (!connection) return sendError(res, 404, 'This model connection is unavailable.');
+        const body = await readJson(req);
+        const problem = mockPricingBodyProblem(body);
+        if (problem) return sendError(res, 400, problem);
+        const model = connection.models.find((entry) => entry.id === body.modelId);
+        if (connection.provider !== 'compatible' || connection.status !== 'connected' || !model) {
+          return sendError(res, 400, 'This OpenAI-compatible model is unavailable. Refresh its models.');
+        }
+        if (body.pricing === null) delete model.ownerPricing;
+        else model.ownerPricing = body.pricing;
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, mockModelsView());
+      }
+      const connectionRefreshMatch = /^\/api\/models\/connections\/([^/]+)\/refresh$/.exec(path);
+      if (method === 'POST' && connectionRefreshMatch) {
+        await readBody(req).catch(() => undefined);
+        const id = decodeURIComponent(connectionRefreshMatch[1]);
+        const connection = state.models.connections.find((entry) => entry.id === id);
+        if (!connection) return sendError(res, 404, 'This model connection is unavailable.');
+        if (connection.status === 'reconnect') return sendError(res, 400, `Reconnect ${connection.label} in My Agent on your PC.`);
+        connection.status = 'connected';
+        if (!connection.models.length) connection.models = mockProviderModels(connection.provider);
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, mockModelsView());
+      }
+      const connectionMatch = /^\/api\/models\/connections\/([^/]+)$/.exec(path);
+      if (method === 'DELETE' && connectionMatch) {
+        const id = decodeURIComponent(connectionMatch[1]);
+        const connection = state.models.connections.find((entry) => entry.id === id);
+        if (!connection) return sendError(res, 404, 'This model connection is unavailable.');
+        if (connection.managed) return sendError(res, 400, 'This connection is managed in server settings.');
+        state.models.connections = state.models.connections.filter((entry) => entry.id !== id);
+        if (state.models.selection?.connectionId === id) state.models.selection = null;
+        state.models.backups = (state.models.backups ?? []).filter((entry) => entry.connectionId !== id);
+        state.models.routes = Object.fromEntries(
+          Object.entries(state.models.routes ?? {}).filter(([, route]) => route === 'light' || route?.connectionId !== id),
+        );
+        broadcast({ type: 'refresh' });
+        return sendJson(res, 200, mockModelsView());
+      }
+      return sendError(res, 404, 'Not found.');
     }
 
     if (method === 'POST' && path === '/api/models/oauth') {

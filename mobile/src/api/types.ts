@@ -331,6 +331,32 @@ export interface Task {
   scheduleModel?: ModelSelection;
 }
 
+export interface WorkspaceCommand {
+  id: string;
+  command: string;
+  state: 'running' | 'finished' | 'failed' | 'interrupted';
+  exitCode: number | null;
+  output: string;
+  helper: boolean;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface TaskScheduleDraft {
+  title: string;
+  prompt: string;
+  omittedSensitive: boolean;
+  hasAttachments: boolean;
+}
+
+export interface SchedulePreviewAnswer {
+  nextRun: string | null;
+}
+
+export interface AzureModelsAnswer {
+  models: Array<{ id: string; name: string }>;
+}
+
 export interface TaskDetail {
   task: Task;
   events: Array<{

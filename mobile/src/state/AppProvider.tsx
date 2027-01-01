@@ -97,6 +97,7 @@ import { buildAudioMessagePayload } from '../lib/payloads';
 import type { DraftInput } from '../lib/payloads';
 import { uuidv4 } from '../lib/ids';
 import { resolveDownloadRedirect, serverUrlFor } from '../lib/address';
+import { renewUploadsBody, shouldRenewUpload } from '../lib/models-manage';
 import { MAX_UPLOAD_BYTES, type MediaJob } from '../lib/make';
 import { isImageMime } from '../lib/picture';
 import { looksLikeVideoBytes } from '../lib/video.ts';
@@ -1289,12 +1290,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const post: PostMessage = useCallback(
     async (payload: SubmitMessageRequest, audioFile?: { uri: string; name: string; type: string }): Promise<PostOutcome> => {
-      try {
-        // Posts carry the session's abort signal: sign-out cancels a post in flight.
+      // Posts carry the session's abort signal: sign-out cancels a post in flight.
+      const sendOnce = async (): Promise<SubmitMessageResponse> => {
         const signal = ensureAbort().signal;
-        const response: SubmitMessageResponse = audioFile
-          ? await api.postAudio(payload, audioFile, signal)
-          : await api.postMessage(payload, signal);
+        return audioFile ? api.postAudio(payload, audioFile, signal) : api.postMessage(payload, signal);
+      };
+      try {
+        let response: SubmitMessageResponse;
+        try {
+          response = await sendOnce();
+        } catch (firstError) {
+          // An expired pending upload is renewed once, then the same message is sent again.
+          if (!audioFile && shouldRenewUpload(firstError, payload.attachmentIds)) {
+            try {
+              await api.renewUpload(renewUploadsBody(payload.attachmentIds ?? []).ids);
+            } catch {
+              // Older PC or nothing to renew: keep the first error below.
+            }
+            response = await sendOnce();
+          } else {
+            throw firstError;
+          }
+        }
         postResponsesRef.current.set(payload.clientMessageId, response);
         return { ok: true, response };
       } catch (error) {

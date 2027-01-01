@@ -4,6 +4,7 @@ import {
   Modal,
   Pressable,
   RefreshControl,
+  ScrollView,
   Text,
   View,
 } from 'react-native';
@@ -13,12 +14,15 @@ import {
   Button,
   Caption,
   ChoiceChip,
+  Divider,
   EmptyState,
   ErrorState,
+  Field,
   Heading,
   OfflineBar,
   ScreenHeader,
   Secondary,
+  Sheet,
   SkeletonRows,
   goBackSafe,
   openServerLink,
@@ -38,6 +42,25 @@ import { ConnectOpenRouterButton, MediaModelChooserSheet, MediaModelRow, useMedi
 import { ChevronRight } from 'lucide-react-native';
 import type { MediaKind } from '../lib/make';
 import { bulkModelReport, bulkModelSentence, chatsNeedingModel, sameModelSelection } from '../lib/chat-avatar';
+import {
+  KEY_INPUT_PLACEHOLDER,
+  buildBackupsBody,
+  commonKeyProviders,
+  buildRouteBody,
+  confirmRemoveConnectionCopy,
+  connectionStatusLabel,
+  keyProviderLabels,
+  keyProviders,
+  modelsErrorMessage,
+  openAIRegions,
+  parseAzureModels,
+  parsePricingDraft,
+  pricingDraftFromChoice,
+  routeLabel,
+  validateEndpointInput,
+  validateModelKeyInput,
+  type EndpointProvider,
+} from '../lib/models-manage';
 
 const methodLabels: Record<string, string> = {
   api_key: 'API key',
@@ -78,6 +101,45 @@ function ModelScreen() {
   const [attempt, setAttempt] = useState<string | null>(null);
   const [chatPicker, setChatPicker] = useState(false);
   const [mediaKind, setMediaKind] = useState<MediaKind | null>(null);
+  const [manageBusy, setManageBusy] = useState<string | null>(null);
+  const [manageError, setManageError] = useState<string | null>(null);
+  const [keySheet, setKeySheet] = useState(false);
+  const [keyProvider, setKeyProvider] = useState('openai');
+  const [showAllProviders, setShowAllProviders] = useState(false);
+  const [keyValue, setKeyValue] = useState('');
+  const [keyRegion, setKeyRegion] = useState('');
+  const [keyWorkspace, setKeyWorkspace] = useState('');
+  const [keyBedrockRegion, setKeyBedrockRegion] = useState('us-east-1');
+  const [keyAccountId, setKeyAccountId] = useState('');
+  const [keyGatewayId, setKeyGatewayId] = useState('');
+  const [keyAzureUrl, setKeyAzureUrl] = useState('');
+  const [keyAzureModel, setKeyAzureModel] = useState('');
+  const [keyDeployment, setKeyDeployment] = useState('');
+  const [azureModels, setAzureModels] = useState<Array<{ id: string; name: string }>>([]);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [endpointSheet, setEndpointSheet] = useState(false);
+  const [endpointUrl, setEndpointUrl] = useState('');
+  const [endpointKey, setEndpointKey] = useState('');
+  const [endpointProvider, setEndpointProvider] = useState<EndpointProvider>('compatible');
+  const [endpointError, setEndpointError] = useState<string | null>(null);
+  const [endpointBusy, setEndpointBusy] = useState(false);
+  const [pricingConnectionId, setPricingConnectionId] = useState<string | null>(null);
+  const [pricingModelId, setPricingModelId] = useState<string | null>(null);
+  const [pricingMode, setPricingMode] = useState<'default' | 'free' | 'custom'>('custom');
+  const [pricingInput, setPricingInput] = useState('');
+  const [pricingOutput, setPricingOutput] = useState('');
+  const [pricingCacheRead, setPricingCacheRead] = useState('0');
+  const [pricingCacheWrite, setPricingCacheWrite] = useState('0');
+  const [pricingError, setPricingError] = useState<string | null>(null);
+  const [pricingBusy, setPricingBusy] = useState(false);
+  const [backupSheet, setBackupSheet] = useState(false);
+  const [backupChoice, setBackupChoice] = useState<ModelSelection[]>([]);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [routeSheet, setRouteSheet] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
+  const [routeBusy, setRouteBusy] = useState(false);
   const media = useMediaModels();
   const modelListRef = useRef<any>(null);
   const chosenCardY = useRef(0);
@@ -213,6 +275,287 @@ function ModelScreen() {
       alert('Could not change the model', caught instanceof Error ? caught.message : 'Try again.');
     } finally {
       if (mounted.current) setSavingKey(null);
+    }
+  };
+
+  const applyModels = (response: ModelsResponse) => {
+    setModels(response);
+    setManageError(null);
+  };
+
+  const loadAzureModels = useCallback(async () => {
+    try {
+      setAzureModels(parseAzureModels(await api.getAzureModels()).models);
+    } catch {
+      setAzureModels([]);
+    }
+  }, [api]);
+
+  const openKeySheet = () => {
+    setKeyProvider('openai');
+    setShowAllProviders(false);
+    setKeyValue('');
+    setKeyRegion('');
+    setKeyWorkspace('');
+    setKeyBedrockRegion('us-east-1');
+    setKeyAccountId('');
+    setKeyGatewayId('');
+    setKeyAzureUrl('');
+    setKeyAzureModel('');
+    setKeyDeployment('');
+    setKeyError(null);
+    setKeySheet(true);
+  };
+
+  const chooseKeyProvider = (provider: string) => {
+    setKeyProvider(provider);
+    setKeyError(null);
+    if (provider === 'azure') void loadAzureModels();
+  };
+
+  const closeKeySheet = () => {
+    setKeyValue('');
+    setKeyAzureUrl('');
+    setKeyError(null);
+    setKeySheet(false);
+  };
+
+  const submitKey = async () => {
+    if (keyBusy) return;
+    const input: {
+      provider: string;
+      key: string;
+      region?: string;
+      url?: string;
+      model?: string;
+      deployment?: string;
+      accountId?: string;
+      gatewayId?: string;
+      workspaceId?: string;
+    } = { provider: keyProvider, key: keyValue };
+    if (keyProvider === 'openai') input.region = keyRegion.trim() || undefined;
+    if (keyProvider === 'anthropic') input.workspaceId = keyWorkspace.trim() || undefined;
+    if (keyProvider === 'amazon-bedrock') input.region = keyBedrockRegion.trim();
+    if (keyProvider === 'cloudflare-workers-ai' || keyProvider === 'cloudflare-ai-gateway') {
+      input.accountId = keyAccountId.trim();
+      if (keyProvider === 'cloudflare-ai-gateway') input.gatewayId = keyGatewayId.trim();
+    }
+    if (keyProvider === 'azure') {
+      input.url = keyAzureUrl.trim();
+      input.model = keyAzureModel.trim();
+      input.deployment = keyDeployment.trim() || input.model;
+    }
+    const checked = validateModelKeyInput(input);
+    if (!checked.ok) {
+      setKeyError(checked.error);
+      return;
+    }
+    setKeyBusy(true);
+    try {
+      const response = await api.addModelKey(checked.value);
+      applyModels(response);
+      // Secrets are cleared as soon as the key reaches the PC.
+      setKeyValue('');
+      setKeyAzureUrl('');
+      setKeyWorkspace('');
+      setKeyAccountId('');
+      setKeyGatewayId('');
+      setKeySheet(false);
+      void refreshNow();
+    } catch (caught) {
+      setKeyError(modelsErrorMessage(caught, 'Could not add this key.'));
+    } finally {
+      if (mounted.current) setKeyBusy(false);
+    }
+  };
+
+  const openEndpointSheet = () => {
+    setEndpointUrl('');
+    setEndpointKey('');
+    setEndpointProvider('compatible');
+    setEndpointError(null);
+    setEndpointSheet(true);
+  };
+
+  const closeEndpointSheet = () => {
+    setEndpointUrl('');
+    setEndpointKey('');
+    setEndpointError(null);
+    setEndpointSheet(false);
+  };
+
+  const submitEndpoint = async () => {
+    if (endpointBusy) return;
+    const checked = validateEndpointInput({
+      url: endpointUrl,
+      key: endpointKey,
+      provider: endpointProvider,
+    });
+    if (!checked.ok) {
+      setEndpointError(checked.error);
+      return;
+    }
+    setEndpointBusy(true);
+    try {
+      const response = await api.addModelEndpoint(checked.value);
+      applyModels(response);
+      setEndpointUrl('');
+      setEndpointKey('');
+      setEndpointSheet(false);
+      void refreshNow();
+    } catch (caught) {
+      setEndpointError(modelsErrorMessage(caught, 'Could not add this endpoint.'));
+    } finally {
+      if (mounted.current) setEndpointBusy(false);
+    }
+  };
+
+  const refreshConnection = async (id: string) => {
+    if (manageBusy) return;
+    setManageBusy(`refresh:${id}`);
+    setManageError(null);
+    try {
+      const response = await api.refreshModelConnection(id);
+      applyModels(response);
+      void refreshNow();
+    } catch (caught) {
+      setManageError(modelsErrorMessage(caught, 'Could not refresh this connection.'));
+    } finally {
+      if (mounted.current) setManageBusy(null);
+    }
+  };
+
+  const removeConnection = async (id: string) => {
+    if (manageBusy) return;
+    setManageBusy(`remove:${id}`);
+    setManageError(null);
+    try {
+      const response = await api.removeModelConnection(id);
+      applyModels(response);
+      void refreshNow();
+    } catch (caught) {
+      alert('Could not remove the connection', modelsErrorMessage(caught, 'Try again.'));
+    } finally {
+      if (mounted.current) setManageBusy(null);
+    }
+  };
+
+  const confirmRemoveConnection = (connection: ModelConnection) => {
+    if (manageBusy) return;
+    const copy = confirmRemoveConnectionCopy(connection.label);
+    alert(copy.title, copy.message, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Remove', style: 'destructive', onPress: () => void removeConnection(connection.id) },
+    ]);
+  };
+
+  const openPricing = (connection: ModelConnection) => {
+    const chosenHere =
+      models?.selection?.connectionId === connection.id
+        ? connection.models.find((model) => model.id === models.selection?.modelId)
+        : undefined;
+    const first =
+      chosenHere ??
+      connection.models.find((model) => model.ownerPricing || model.pricing) ??
+      connection.models[0];
+    const draft = pricingDraftFromChoice(
+      first
+        ? first.ownerPricing ?? (typeof first.pricing === 'object' ? first.pricing : undefined)
+        : undefined,
+    );
+    setPricingConnectionId(connection.id);
+    setPricingModelId(first?.id ?? null);
+    setPricingMode(draft.mode);
+    setPricingInput(draft.input);
+    setPricingOutput(draft.output);
+    setPricingCacheRead(draft.cacheRead);
+    setPricingCacheWrite(draft.cacheWrite);
+    setPricingError(null);
+  };
+
+  const submitPricing = async () => {
+    if (pricingBusy || !pricingConnectionId || !pricingModelId) return;
+    const checked = parsePricingDraft({
+      modelId: pricingModelId,
+      mode: pricingMode,
+      input: pricingInput,
+      output: pricingOutput,
+      cacheRead: pricingCacheRead,
+      cacheWrite: pricingCacheWrite,
+    });
+    if (!checked.ok) {
+      setPricingError(checked.error);
+      return;
+    }
+    setPricingBusy(true);
+    try {
+      const response = await api.setModelPricing(pricingConnectionId, checked.value);
+      applyModels(response);
+      setPricingConnectionId(null);
+      setPricingModelId(null);
+      void refreshNow();
+    } catch (caught) {
+      setPricingError(modelsErrorMessage(caught, 'Could not save the price.'));
+    } finally {
+      if (mounted.current) setPricingBusy(false);
+    }
+  };
+
+  const openBackups = () => {
+    setBackupChoice((models?.backups ?? []).slice(0, 3));
+    setBackupError(null);
+    setBackupSheet(true);
+  };
+
+  const toggleBackup = (selection: ModelSelection) => {
+    setBackupChoice((previous) => {
+      const key = `${selection.connectionId}:${selection.modelId}`;
+      const exists = previous.some((entry) => `${entry.connectionId}:${entry.modelId}` === key);
+      if (exists) {
+        return previous.filter((entry) => `${entry.connectionId}:${entry.modelId}` !== key);
+      }
+      if (previous.length >= 3) return previous;
+      return [...previous, selection];
+    });
+  };
+
+  const submitBackups = async () => {
+    if (backupBusy) return;
+    const checked = buildBackupsBody(backupChoice);
+    if (!checked.ok) {
+      setBackupError(checked.error);
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      const response = await api.setModelBackups(checked.value);
+      applyModels(response);
+      setBackupSheet(false);
+      void refreshNow();
+    } catch (caught) {
+      setBackupError(modelsErrorMessage(caught, 'Could not save the backup models.'));
+    } finally {
+      if (mounted.current) setBackupBusy(false);
+    }
+  };
+
+  const submitRoute = async (route: ModelSelection | 'light' | null) => {
+    if (routeBusy) return;
+    const checked = buildRouteBody(route);
+    if (!checked.ok) {
+      setRouteError(checked.error);
+      return;
+    }
+    setRouteBusy(true);
+    try {
+      const response = await api.setModelRoute('schedule', checked.value.route);
+      applyModels(response);
+      setRouteSheet(false);
+      void refreshNow();
+    } catch (caught) {
+      setRouteError(modelsErrorMessage(caught, 'Could not save the small-job route.'));
+    } finally {
+      if (mounted.current) setRouteBusy(false);
     }
   };
 
@@ -400,26 +743,122 @@ function ModelScreen() {
         </View>
       ) : null}
 
-      {models.backups.length > 0 || models.light ? (
-        <View style={{ paddingHorizontal: spacing.lg, gap: spacing.sm }}>
-          <Heading>Fallbacks</Heading>
-          <Secondary>Used when the chosen model is unavailable or for small background jobs.</Secondary>
-          {models.backups.map((backup) => {
-            const found = findSelection(models, backup);
-            return (
-              <Text key={`${backup.connectionId}:${backup.modelId}`} style={{ ...typeScale.secondary, color: colors.ink }}>
-                Backup: {found.model?.name ?? backup.modelId}
-                {found.connection ? ` · ${found.connection.label}` : ''} · {effortLabels[backup.effort] ?? backup.effort}
-              </Text>
-            );
-          })}
-          {models.light ? (
-            <Text style={{ ...typeScale.secondary, color: colors.ink }}>
-              Small jobs: {findSelection(models, models.light).model?.name ?? models.light.modelId}
-            </Text>
-          ) : null}
+      <View style={{ paddingHorizontal: spacing.lg, gap: spacing.sm }}>
+        <Heading>Connections</Heading>
+        <Secondary>Refresh models, set prices or remove a connection. My Agent asks before removing one.</Secondary>
+        {manageError ? (
+          <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+            {manageError}
+          </Text>
+        ) : null}
+        {models.connections.length === 0 ? <Caption>No connections yet.</Caption> : null}
+        {models.connections.map((connection) => (
+          <View
+            key={connection.id}
+            style={{ borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.sm, gap: spacing.sm }}
+          >
+            <View style={{ gap: 2 }}>
+              <Text style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>{connection.label}</Text>
+              <Caption>
+                {[
+                  keyProviderLabels[connection.provider] ?? titleCase(connection.provider),
+                  connectionStatusLabel(connection.status),
+                  connection.keyEnding ? `Key ending ${connection.keyEnding}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </Caption>
+            </View>
+            {connection.issue ? (
+              <Text style={{ ...typeScale.caption, color: colors.attention }}>{connection.issue.reason}</Text>
+            ) : null}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+              <Button
+                label="Refresh"
+                variant="outline"
+                fullWidth={false}
+                loading={manageBusy === `refresh:${connection.id}`}
+                disabled={manageBusy !== null}
+                onPress={() => void refreshConnection(connection.id)}
+              />
+              <Button
+                label="Pricing"
+                variant="outline"
+                fullWidth={false}
+                disabled={manageBusy !== null || connection.models.length === 0}
+                onPress={() => openPricing(connection)}
+              />
+              <Button
+                label="Remove"
+                variant="outline"
+                fullWidth={false}
+                loading={manageBusy === `remove:${connection.id}`}
+                disabled={manageBusy !== null}
+                onPress={() => confirmRemoveConnection(connection)}
+              />
+            </View>
+          </View>
+        ))}
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, paddingTop: spacing.xs }}>
+          <Button
+            label="Add provider key"
+            variant="outline"
+            fullWidth={false}
+            disabled={manageBusy !== null}
+            onPress={openKeySheet}
+          />
+          <Button
+            label="Custom endpoint"
+            variant="outline"
+            fullWidth={false}
+            disabled={manageBusy !== null}
+            onPress={openEndpointSheet}
+          />
         </View>
-      ) : null}
+        <Caption>API keys go only to My Agent on your PC. They are never kept on this phone.</Caption>
+      </View>
+
+      <View style={{ paddingHorizontal: spacing.lg, gap: spacing.sm }}>
+        <Heading>Fallbacks and small jobs</Heading>
+        <Secondary>Backup models are used when the chosen model is unavailable. Small background jobs can use their own model.</Secondary>
+        {models.backups.map((backup) => {
+          const found = findSelection(models, backup);
+          return (
+            <Text key={`${backup.connectionId}:${backup.modelId}`} style={{ ...typeScale.secondary, color: colors.ink }}>
+              Backup: {found.model?.name ?? backup.modelId}
+              {found.connection ? ` · ${found.connection.label}` : ''} · {effortLabels[backup.effort] ?? backup.effort}
+            </Text>
+          );
+        })}
+        {models.backups.length === 0 ? <Caption>No backup models chosen.</Caption> : null}
+        {models.light ? (
+          <Text style={{ ...typeScale.secondary, color: colors.ink }}>
+            Small jobs: {findSelection(models, models.light).model?.name ?? models.light.modelId}
+          </Text>
+        ) : null}
+        <Text style={{ ...typeScale.secondary, color: colors.ink }}>
+          Small-job route: {routeLabel(models.routes?.schedule, models)}
+        </Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+          <Button
+            label="Choose backups"
+            variant="outline"
+            fullWidth={false}
+            disabled={manageBusy !== null}
+            onPress={openBackups}
+          />
+          <Button
+            label="Choose small-job route"
+            variant="outline"
+            fullWidth={false}
+            disabled={manageBusy !== null}
+            onPress={() => {
+              setRouteError(null);
+              setRouteSheet(true);
+            }}
+          />
+        </View>
+      </View>
 
       {oauthConnections.length > 0 && !attempt ? (
         <Caption style={{ paddingHorizontal: spacing.lg }}>
@@ -539,6 +978,462 @@ function ModelScreen() {
         state={media}
         onClose={() => setMediaKind(null)}
       />
+
+      <Sheet
+        visible={keySheet}
+        onClose={closeKeySheet}
+        title="Add provider key"
+        closeDisabled={keyBusy}
+        hasField
+      >
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+        >
+          <Secondary>
+            Choose the provider, then paste its API key. My Agent sends the key to your PC and keeps nothing here.
+          </Secondary>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            {(showAllProviders ? keyProviders : commonKeyProviders).map((provider) => (
+              <ChoiceChip
+                key={provider}
+                label={keyProviderLabels[provider] ?? provider}
+                selected={keyProvider === provider}
+                onPress={() => chooseKeyProvider(provider)}
+              />
+            ))}
+          </View>
+          <Button
+            label={showAllProviders ? 'Show fewer providers' : 'Show all providers'}
+            variant="ghost"
+            fullWidth={false}
+            onPress={() => setShowAllProviders((value) => !value)}
+          />
+          <Field
+            label="API key"
+            value={keyValue}
+            onChangeText={setKeyValue}
+            placeholder={KEY_INPUT_PLACEHOLDER}
+            secureTextEntry
+            accessibilityLabel={`${keyProviderLabels[keyProvider] ?? keyProvider} API key`}
+          />
+          {keyProvider === 'openai' ? (
+            <Field
+              label="Region (optional)"
+              value={keyRegion}
+              onChangeText={setKeyRegion}
+              placeholder={Object.keys(openAIRegions).join(', ')}
+            />
+          ) : null}
+          {keyProvider === 'anthropic' ? (
+            <Field
+              label="Workspace ID (optional)"
+              value={keyWorkspace}
+              onChangeText={setKeyWorkspace}
+              placeholder="wrkspc_..."
+            />
+          ) : null}
+          {keyProvider === 'amazon-bedrock' ? (
+            <Field
+              label="AWS Region"
+              value={keyBedrockRegion}
+              onChangeText={setKeyBedrockRegion}
+              placeholder="us-east-1"
+            />
+          ) : null}
+          {keyProvider === 'cloudflare-workers-ai' || keyProvider === 'cloudflare-ai-gateway' ? (
+            <>
+              <Field
+                label="Cloudflare account ID"
+                value={keyAccountId}
+                onChangeText={setKeyAccountId}
+                placeholder="32 characters"
+              />
+              {keyProvider === 'cloudflare-ai-gateway' ? (
+                <Field label="AI Gateway ID" value={keyGatewayId} onChangeText={setKeyGatewayId} />
+              ) : null}
+            </>
+          ) : null}
+          {keyProvider === 'azure' ? (
+            <>
+              <Field
+                label="Azure endpoint"
+                value={keyAzureUrl}
+                onChangeText={setKeyAzureUrl}
+                placeholder="https://your-resource.openai.azure.com"
+              />
+              {azureModels.length > 0 ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                  {azureModels.map((model) => (
+                    <ChoiceChip
+                      key={model.id}
+                      label={model.name}
+                      selected={keyAzureModel === model.id}
+                      onPress={() => setKeyAzureModel(model.id)}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <Field
+                  label="Model"
+                  value={keyAzureModel}
+                  onChangeText={setKeyAzureModel}
+                  placeholder="gpt-5-mini"
+                />
+              )}
+              <Field
+                label="Deployment name"
+                value={keyDeployment}
+                onChangeText={setKeyDeployment}
+                placeholder={keyAzureModel || 'my-deployment'}
+              />
+            </>
+          ) : null}
+          {keyError ? (
+            <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+              {keyError}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            <Button
+              label="Save key"
+              fullWidth={false}
+              loading={keyBusy}
+              disabled={keyBusy}
+              onPress={() => void submitKey()}
+            />
+            <Button label="Cancel" variant="outline" fullWidth={false} disabled={keyBusy} onPress={closeKeySheet} />
+          </View>
+        </ScrollView>
+      </Sheet>
+
+      <Sheet
+        visible={endpointSheet}
+        onClose={closeEndpointSheet}
+        title="Custom endpoint"
+        closeDisabled={endpointBusy}
+        hasField
+      >
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+        >
+          <Secondary>
+            Connect an OpenAI-compatible server or Bifrost. Servers outside your own network need https.
+          </Secondary>
+          <Field
+            label="Server address"
+            value={endpointUrl}
+            onChangeText={setEndpointUrl}
+            placeholder="http://localhost:11434/v1"
+          />
+          <Field
+            label="API key (optional)"
+            value={endpointKey}
+            onChangeText={setEndpointKey}
+            placeholder={KEY_INPUT_PLACEHOLDER}
+            secureTextEntry
+          />
+          <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+            <ChoiceChip
+              label="OpenAI-compatible"
+              selected={endpointProvider === 'compatible'}
+              onPress={() => setEndpointProvider('compatible')}
+            />
+            <ChoiceChip
+              label="Bifrost"
+              selected={endpointProvider === 'bifrost'}
+              onPress={() => setEndpointProvider('bifrost')}
+            />
+          </View>
+          {endpointError ? (
+            <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+              {endpointError}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            <Button
+              label="Save endpoint"
+              fullWidth={false}
+              loading={endpointBusy}
+              disabled={endpointBusy}
+              onPress={() => void submitEndpoint()}
+            />
+            <Button
+              label="Cancel"
+              variant="outline"
+              fullWidth={false}
+              disabled={endpointBusy}
+              onPress={closeEndpointSheet}
+            />
+          </View>
+        </ScrollView>
+      </Sheet>
+
+      <Sheet
+        visible={pricingConnectionId !== null}
+        onClose={() => {
+          setPricingConnectionId(null);
+          setPricingModelId(null);
+          setPricingError(null);
+        }}
+        title="Model pricing"
+        closeDisabled={pricingBusy}
+        hasField
+      >
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+        >
+          {(() => {
+            const connection = models.connections.find((entry) => entry.id === pricingConnectionId);
+            if (!connection) return <Caption>Choose a connection first.</Caption>;
+            return (
+              <>
+                <Caption>{connection.label}</Caption>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                  {connection.models.map((model) => (
+                    <ChoiceChip
+                      key={model.id}
+                      label={model.name}
+                      selected={pricingModelId === model.id}
+                      onPress={() => {
+                        setPricingModelId(model.id);
+                        const draft = pricingDraftFromChoice(
+                          model.ownerPricing ?? (typeof model.pricing === 'object' ? model.pricing : undefined),
+                        );
+                        setPricingMode(draft.mode);
+                        setPricingInput(draft.input);
+                        setPricingOutput(draft.output);
+                        setPricingCacheRead(draft.cacheRead);
+                        setPricingCacheWrite(draft.cacheWrite);
+                        setPricingError(null);
+                      }}
+                    />
+                  ))}
+                </View>
+                <Secondary>Set prices per million tokens for your own OpenAI-compatible server.</Secondary>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                  <ChoiceChip
+                    label="Default price"
+                    selected={pricingMode === 'default'}
+                    onPress={() => setPricingMode('default')}
+                  />
+                  <ChoiceChip
+                    label="Free / included"
+                    selected={pricingMode === 'free'}
+                    onPress={() => setPricingMode('free')}
+                  />
+                  <ChoiceChip
+                    label="Custom price"
+                    selected={pricingMode === 'custom'}
+                    onPress={() => setPricingMode('custom')}
+                  />
+                </View>
+                {pricingMode === 'custom' ? (
+                  <>
+                    <Field
+                      label="Input per million"
+                      value={pricingInput}
+                      onChangeText={setPricingInput}
+                      placeholder="0"
+                      keyboardType="decimal-pad"
+                    />
+                    <Field
+                      label="Output per million"
+                      value={pricingOutput}
+                      onChangeText={setPricingOutput}
+                      placeholder="0"
+                      keyboardType="decimal-pad"
+                    />
+                    <Field
+                      label="Cache read per million"
+                      value={pricingCacheRead}
+                      onChangeText={setPricingCacheRead}
+                      placeholder="0"
+                      keyboardType="decimal-pad"
+                    />
+                    <Field
+                      label="Cache write per million"
+                      value={pricingCacheWrite}
+                      onChangeText={setPricingCacheWrite}
+                      placeholder="0"
+                      keyboardType="decimal-pad"
+                    />
+                  </>
+                ) : null}
+                {pricingError ? (
+                  <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+                    {pricingError}
+                  </Text>
+                ) : null}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                  <Button
+                    label="Save price"
+                    fullWidth={false}
+                    loading={pricingBusy}
+                    disabled={pricingBusy || !pricingModelId}
+                    onPress={() => void submitPricing()}
+                  />
+                  <Button
+                    label="Cancel"
+                    variant="outline"
+                    fullWidth={false}
+                    disabled={pricingBusy}
+                    onPress={() => {
+                      setPricingConnectionId(null);
+                      setPricingModelId(null);
+                      setPricingError(null);
+                    }}
+                  />
+                </View>
+              </>
+            );
+          })()}
+        </ScrollView>
+      </Sheet>
+
+      <Sheet
+        visible={backupSheet}
+        onClose={() => setBackupSheet(false)}
+        title="Backup models"
+        closeDisabled={backupBusy}
+      >
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+        >
+          <Secondary>Pick up to three. My Agent uses them when the chosen model is unavailable.</Secondary>
+          {models.connections
+            .filter((connection) => connection.status === 'connected')
+            .map((connection) => (
+              <View key={connection.id} style={{ gap: spacing.sm }}>
+                <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{connection.label}</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                  {connection.models
+                    .filter((model) => model.efforts.length > 0 && !model.audio)
+                    .map((model) => {
+                      const effort = model.efforts.includes('medium') ? 'medium' : model.efforts[0];
+                      if (!effort) return null;
+                      const selection: ModelSelection = {
+                        connectionId: connection.id,
+                        modelId: model.id,
+                        effort,
+                      };
+                      const selected = backupChoice.some(
+                        (entry) =>
+                          entry.connectionId === selection.connectionId && entry.modelId === selection.modelId,
+                      );
+                      return (
+                        <ChoiceChip
+                          key={model.id}
+                          label={model.name}
+                          selected={selected}
+                          onPress={() => toggleBackup(selection)}
+                        />
+                      );
+                    })}
+                </View>
+              </View>
+            ))}
+          {backupError ? (
+            <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+              {backupError}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            <Button
+              label="Save backups"
+              fullWidth={false}
+              loading={backupBusy}
+              disabled={backupBusy}
+              onPress={() => void submitBackups()}
+            />
+            <Button
+              label="Cancel"
+              variant="outline"
+              fullWidth={false}
+              disabled={backupBusy}
+              onPress={() => setBackupSheet(false)}
+            />
+          </View>
+        </ScrollView>
+      </Sheet>
+
+      <Sheet
+        visible={routeSheet}
+        onClose={() => setRouteSheet(false)}
+        title="Small-job route"
+        closeDisabled={routeBusy}
+      >
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+        >
+          <Secondary>
+            Choose what small background jobs use. The main chat keeps its own model.
+          </Secondary>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+            <ChoiceChip
+              label="Same as main chat"
+              selected={(models.routes?.schedule ?? null) === null}
+              onPress={() => void submitRoute(null)}
+            />
+            <ChoiceChip
+              label="Small background jobs"
+              selected={models.routes?.schedule === 'light'}
+              onPress={() => void submitRoute('light')}
+            />
+          </View>
+          {models.connections
+            .filter((connection) => connection.status === 'connected')
+            .map((connection) => (
+              <View key={connection.id} style={{ gap: spacing.sm }}>
+                <Text style={{ ...typeScale.secondaryMedium, color: colors.ink }}>{connection.label}</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                  {connection.models
+                    .filter((model) => model.efforts.length > 0 && !model.audio)
+                    .map((model) => {
+                      const effort = model.efforts.includes('medium') ? 'medium' : model.efforts[0];
+                      if (!effort) return null;
+                      const selection: ModelSelection = {
+                        connectionId: connection.id,
+                        modelId: model.id,
+                        effort,
+                      };
+                      const current = models.routes?.schedule;
+                      const selected =
+                        Boolean(current) &&
+                        typeof current === 'object' &&
+                        (current as ModelSelection).connectionId === connection.id &&
+                        (current as ModelSelection).modelId === model.id;
+                      return (
+                        <ChoiceChip
+                          key={model.id}
+                          label={model.name}
+                          selected={selected}
+                          onPress={() => void submitRoute(selection)}
+                        />
+                      );
+                    })}
+                </View>
+              </View>
+            ))}
+          {routeError ? (
+            <Text accessibilityRole="alert" style={{ ...typeScale.caption, color: colors.error }}>
+              {routeError}
+            </Text>
+          ) : null}
+          <Divider />
+          <Button
+            label="Cancel"
+            variant="outline"
+            fullWidth={false}
+            disabled={routeBusy}
+            onPress={() => setRouteSheet(false)}
+          />
+        </ScrollView>
+      </Sheet>
     </SafeAreaView>
   );
 }

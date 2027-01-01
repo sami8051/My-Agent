@@ -29,6 +29,7 @@ import { useApp } from '../../state/AppProvider';
 import { useTheme } from '../../theme/ThemeProvider';
 import { fonts, hairline, radii, spacing, touchTarget, type as typeScale } from '../../theme/tokens';
 import type { Bot, Schedule, Task } from '../../api/types';
+import { parseTasksList } from '../../lib/models-manage';
 import { formatDateTime, formatRelative, truncate } from '../../lib/format';
 import { taskRingState, taskStatusLabel, type RingState } from '../../lib/status';
 import { alert } from '../../lib/alert';
@@ -191,6 +192,7 @@ function GoalsContent() {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const [schedules, setSchedules] = useState<Schedule[] | null>(null);
+  const [serverTasks, setServerTasks] = useState<Task[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -230,6 +232,13 @@ function GoalsContent() {
       setError(null);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not load goals.');
+    }
+    // Full task history, closed tasks included. An older PC keeps the state list.
+    try {
+      const tasks = parseTasksList(await api.getTasks());
+      if (tasks) setServerTasks(tasks);
+    } catch {
+      setServerTasks(null);
     }
   }, [api]);
 
@@ -598,7 +607,8 @@ function GoalsContent() {
       scheduled: [],
       done: [],
     };
-    for (const task of appState?.tasks ?? []) {
+    const tasks = serverTasks ?? appState?.tasks ?? [];
+    for (const task of tasks) {
       if (task.botId && goalIds.has(task.botId)) continue;
       buckets[sectionForTask(task)].push(taskRow(task));
     }
@@ -609,7 +619,7 @@ function GoalsContent() {
     return (Object.keys(buckets) as SectionKey[])
       .map((key) => ({ key, title: sectionTitles[key], data: buckets[key] }))
       .filter((section) => section.data.length > 0);
-  }, [appState?.tasks, schedules, goalIds]);
+  }, [appState?.tasks, serverTasks, schedules, goalIds]);
 
   if (schedules === null && !error) {
     return (
@@ -676,7 +686,7 @@ function GoalsContent() {
           </Secondary>
         ) : null}
         {planned.visible.map(({ bot, mark }) => {
-          const doing = (appState?.tasks ?? []).find(
+          const doing = (serverTasks ?? appState?.tasks ?? []).find(
             (task) => task.botId === bot.id && (task.status === 'working' || task.status === 'queued'),
           );
           const lines = goalQuietLines({

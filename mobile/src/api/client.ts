@@ -37,6 +37,7 @@ import type {
   MessageHistoryPage,
   ModelSelection,
   ModelsResponse,
+  AzureModelsAnswer,
   OAuthStartResponse,
   OAuthStatusResponse,
   ScheduleIdea,
@@ -51,7 +52,10 @@ import type {
   LocalFilesKeepOut,
   SubmitMessageRequest,
   SubmitMessageResponse,
+  Task,
   TaskDetail,
+  TaskScheduleDraft,
+  WorkspaceCommand,
   TrustCommand,
   TrustEntriesResponse,
   TrustLimitPatch,
@@ -983,6 +987,134 @@ export class ApiClient {
 
   selectModel(selection: ModelSelection): Promise<unknown> {
     return this.request('/api/models/selection', { method: 'PUT', body: selection });
+  }
+
+  // --- Models connections, endpoint, backups, routes, pricing (TASK-18-MODELS) ---
+
+  /** POST /api/models/keys: adds a provider API-key connection. The key is never stored on the phone. */
+  addModelKey(body: Record<string, unknown>): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>('/api/models/keys', { method: 'POST', body });
+  }
+
+  /** GET /api/models/azure: Azure OpenAI discovery models and presets. */
+  getAzureModels(): Promise<AzureModelsAnswer> {
+    return this.request<AzureModelsAnswer>('/api/models/azure');
+  }
+
+  /** POST /api/models/endpoints: adds an OpenAI-compatible or Bifrost endpoint. */
+  addModelEndpoint(input: { url: string; key?: string; provider?: string }): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>('/api/models/endpoints', { method: 'POST', body: input });
+  }
+
+  /** PUT /api/models/backups: backup models used when the chosen model fails. */
+  setModelBackups(body: { backups: ModelSelection[] }): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>('/api/models/backups', { method: 'PUT', body });
+  }
+
+  /** PUT /api/models/routes: the small-job lane route. */
+  setModelRoute(
+    lane: 'schedule',
+    route: ModelSelection | 'light' | null,
+  ): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>('/api/models/routes', {
+      method: 'PUT',
+      body: { lane, route },
+    });
+  }
+
+  /** DELETE /api/models/connections/:id: removes one connection and its models. */
+  removeModelConnection(id: string): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>(
+      `/api/models/connections/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /** PUT /api/models/connections/:id/pricing: custom token prices per million. */
+  setModelPricing(
+    id: string,
+    body: { modelId: string; pricing: unknown },
+  ): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>(
+      `/api/models/connections/${encodeURIComponent(id)}/pricing`,
+      { method: 'PUT', body },
+    );
+  }
+
+  /** POST /api/models/connections/:id/refresh: reloads the model list of one connection. */
+  refreshModelConnection(id: string): Promise<ModelsResponse> {
+    return this.request<ModelsResponse>(
+      `/api/models/connections/${encodeURIComponent(id)}/refresh`,
+      { method: 'POST', body: {} },
+    );
+  }
+
+  // --- Schedules: model, preview, stop run (TASK-18-MODELS) ---
+
+  /** PUT /api/schedules/:id/model: a fixed model for one schedule, or null for default. */
+  setScheduleModel(id: string, body: { model: ModelSelection | null }): Promise<Schedule> {
+    return this.request<Schedule>(`/api/schedules/${encodeURIComponent(id)}/model`, {
+      method: 'PUT',
+      body,
+    });
+  }
+
+  /** POST /api/schedules/:id/preview: next run of a timing, before or after saving. */
+  previewSchedule(
+    id: string,
+    body: Record<string, string>,
+  ): Promise<{ nextRun: string | null }> {
+    return this.request<{ nextRun: string | null }>(
+      `/api/schedules/${encodeURIComponent(id)}/preview`,
+      { method: 'POST', body },
+    );
+  }
+
+  /** POST /api/schedules/:id/runs/:turnId/stop: stops one running schedule run. */
+  stopScheduleRun(id: string, turnId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      `/api/schedules/${encodeURIComponent(id)}/runs/${encodeURIComponent(turnId)}/stop`,
+      { method: 'POST', body: {} },
+    );
+  }
+
+  // --- Tasks: full list, commands, model, schedule draft (TASK-18-MODELS) ---
+
+  /** GET /api/tasks: every task, including closed and completed ones. */
+  getTasks(signal?: AbortSignal): Promise<Task[]> {
+    return this.request<Task[]>('/api/tasks', { signal });
+  }
+
+  /** GET /api/tasks/:id/commands: workspace commands run by one task. */
+  getTaskCommands(id: string, signal?: AbortSignal): Promise<{ commands: WorkspaceCommand[] }> {
+    return this.request<{ commands: WorkspaceCommand[] }>(
+      `/api/tasks/${encodeURIComponent(id)}/commands`,
+      { signal },
+    );
+  }
+
+  /** PUT /api/tasks/:id/model: a fixed model for one task, or null for default. */
+  setTaskModel(id: string, body: { model: ModelSelection | null }): Promise<Task> {
+    return this.request<Task>(`/api/tasks/${encodeURIComponent(id)}/model`, {
+      method: 'PUT',
+      body,
+    });
+  }
+
+  /** GET /api/tasks/:id/schedule-draft: a schedule suggested from a completed task. */
+  getTaskScheduleDraft(id: string, signal?: AbortSignal): Promise<TaskScheduleDraft> {
+    return this.request<TaskScheduleDraft>(
+      `/api/tasks/${encodeURIComponent(id)}/schedule-draft`,
+      { signal },
+    );
+  }
+
+  /** POST /api/uploads/renew: gives pending uploads a fresh upload link before a retry. */
+  renewUpload(ids: string[]): Promise<Artifact[]> {
+    return this.request<Artifact[]>('/api/uploads/renew', {
+      method: 'POST',
+      body: { ids },
+    });
   }
 
   // Activity and cost
