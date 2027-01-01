@@ -10,6 +10,7 @@ import { createMcp, appLink } from './mcp.mjs';
 import { formatBytes } from './media-common.mjs';
 import { SHARED_SETTING_NAMES, checkSharedSetting, defaultSharedSettings } from './shared-settings.mjs';
 import { MAX_PICTURE_BYTES, checkPictureForUpload } from './pictures.mjs';
+import { createToolboxService } from './toolbox-service.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAITERS = 20;
@@ -281,6 +282,7 @@ export function createRoutes({ store, settings, signal, media }) {
   const phoneHash = Buffer.from(settings.phoneKeySha256, 'hex');
   const mcpHash = createHash('sha256').update(settings.mcpKey, 'utf8').digest();
   const mcp = createMcp({ store, signal, media });
+  const toolbox = createToolboxService({ store });
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
@@ -382,6 +384,36 @@ export function createRoutes({ store, settings, signal, media }) {
       return;
     }
     sendJson(res, 200, reply);
+  }
+
+  async function handleToolboxApi(req, res, parts, method) {
+    if (parts.length === 2) {
+      requireMethod(method, ['GET']);
+      return sendJson(res, 200, toolbox.list());
+    }
+    if (parts.length === 3 && parts[2] === 'settings') {
+      requireMethod(method, ['PATCH']);
+      const body = await readJson(req, ['askBeforeAdding']);
+      if (body.askBeforeAdding === undefined) {
+        throw new AppError(400, 'askBeforeAdding is required: true or false.');
+      }
+      return sendJson(res, 200, toolbox.setAskBeforeAdding(body.askBeforeAdding));
+    }
+    if (parts.length === 3 && parts[2] === 'prune') {
+      requireMethod(method, ['POST']);
+      await readJsonOptional(req, []);
+      return sendJson(res, 200, toolbox.prune());
+    }
+    if (parts.length === 4 && parts[3] === 'approve') {
+      requireMethod(method, ['POST']);
+      await readJsonOptional(req, []);
+      return sendJson(res, 200, toolbox.approve({ id: parts[2] }));
+    }
+    if (parts.length === 3) {
+      requireMethod(method, ['DELETE']);
+      return sendJson(res, 200, toolbox.remove({ id: parts[2] }));
+    }
+    throw new AppError(404, 'Not found.');
   }
 
   async function handleMediaApi(req, res, url, parts, method) {
@@ -487,6 +519,10 @@ export function createRoutes({ store, settings, signal, media }) {
       throw new AppError(400, 'The path is not valid.');
     }
     const method = req.method ?? '';
+
+    if (parts.length >= 2 && parts[1] === 'toolbox') {
+      return handleToolboxApi(req, res, parts, method);
+    }
 
     if (parts.length >= 2 && parts[1] === 'media') {
       return handleMediaApi(req, res, url, parts, method);
