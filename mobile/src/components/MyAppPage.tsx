@@ -85,6 +85,7 @@ import {
   syncNotifications,
 } from '../notifications';
 import { getSession } from '../api/session';
+import { buildMyAppWidgetPayload, syncMyAppWidget } from '../lib/widgets.ts';
 import {
   PICTURE_MAX_BYTES,
   base64ByteLength,
@@ -149,7 +150,7 @@ interface PendingOpen {
 }
 
 export function MyAppPage({ appId, inMenu = false }: { appId: string; inMenu?: boolean }) {
-  const { api, serverUrl, online, refreshNow, busy, fillComposer, setReplyTo, refreshMyAppsIndex, sendMainChatMessage } = useApp();
+  const { api, serverUrl, online, refreshNow, busy, fillComposer, setReplyTo, refreshMyAppsIndex, sendMainChatMessage, chooseWidgetApp } = useApp();
   const { colors, scheme } = useTheme();
   const insets = useSafeAreaInsets();
 
@@ -337,6 +338,18 @@ export function MyAppPage({ appId, inMenu = false }: { appId: string; inMenu?: b
     },
     [api, appId, applyDetail, notifyChanged, persist, refreshMyAppsIndex, removeDeletedFromCache, serverUrl],
   );
+
+  // The opened app becomes the checklist widget's chosen app.
+  useEffect(() => {
+    if (!appId) return;
+    chooseWidgetApp(appId);
+  }, [appId, chooseWidgetApp]);
+
+  // Item changes on this screen refresh the widget at once.
+  useEffect(() => {
+    if (!appId || !detail) return;
+    void syncMyAppWidget(buildMyAppWidgetPayload(detail, items));
+  }, [appId, detail, items]);
 
   useEffect(() => {
     gateRef.current.close();

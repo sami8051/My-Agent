@@ -300,18 +300,18 @@ test('always-active helpers, notifications, AppProvider and settings are wired',
 });
 
 // ---------------------------------------------------------------------------
-// 5. Version 1.9.1 (versionCode 41)
+// 5. Version 1.9.2 (versionCode 42)
 // ---------------------------------------------------------------------------
 
-test('version is 1.9.1 (versionCode 41) in package.json, app.json and build.gradle', () => {
+test('version is 1.9.2 (versionCode 42) in package.json, app.json and build.gradle', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.9.1');
+  assert.equal(pkg.version, '1.9.2');
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.1');
-  assert.equal(appJson.expo.android.versionCode, 41);
+  assert.equal(appJson.expo.version, '1.9.2');
+  assert.equal(appJson.expo.android.versionCode, 42);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 41'));
-  assert.ok(gradle.includes('versionName "1.9.1"'));
+  assert.ok(gradle.includes('versionCode 42'));
+  assert.ok(gradle.includes('versionName "1.9.2"'));
 });
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { View } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { Linking, View } from 'react-native';
 import { Stack, router, usePathname } from 'expo-router';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Notifications from 'expo-notifications';
@@ -17,6 +17,7 @@ import {
 } from '../lib/notif-reply.ts';
 import { notificationResponseToken } from '../lib/reminder-press.ts';
 import { paymentRequestIdFromLink } from '../lib/payments.ts';
+import { parseWidgetDeepLink } from '../lib/widgets.ts';
 import {
   consumePendingShare,
   getActiveShare,
@@ -80,6 +81,7 @@ export default function RootLayout() {
         <ThemeProvider>
           <AppProvider>
             <NotificationTaps />
+            <WidgetLinkIntake />
             <ShareIntake />
             <View style={{ flex: 1 }}>
               <SideMenuProvider>
@@ -132,6 +134,44 @@ function ShareIntake() {
     if (!getActiveShare()) return;
     router.push('/share');
   }, [sessionReady, pathname]);
+
+  return null;
+}
+
+/** Widget taps open the chat, Tasks or one My App; the chat is focused, never sent. */
+function WidgetLinkIntake() {
+  const { focusComposer, requestComposerMic, openChat } = useApp();
+  const handledInitial = useRef(false);
+
+  useEffect(() => {
+    const handle = (raw: string | null | undefined) => {
+      const link = parseWidgetDeepLink(raw);
+      if (!link) return;
+      if (link.route === '/') {
+        void openChat(null)
+          .then(() => router.navigate('/'))
+          .catch(() => router.navigate('/'));
+        focusComposer();
+        if (link.startMic) requestComposerMic();
+        return;
+      }
+      if (link.route === '/todo') {
+        router.navigate('/todo');
+        return;
+      }
+      router.push({ pathname: '/my-app/[id]', params: { id: link.id } });
+    };
+    const subscription = Linking.addEventListener('url', (event) => handle(event?.url));
+    if (!handledInitial.current) {
+      handledInitial.current = true;
+      void Linking.getInitialURL()
+        .then((url) => {
+          if (url) handle(url);
+        })
+        .catch(() => undefined);
+    }
+    return () => subscription.remove();
+  }, [focusComposer, requestComposerMic, openChat]);
 
   return null;
 }

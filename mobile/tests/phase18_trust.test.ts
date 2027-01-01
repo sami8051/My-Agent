@@ -797,21 +797,21 @@ test('screens keep safety rules: KeyboardAvoider never inside Sheet, confirmatio
   }
 });
 
-test('version is 1.9.1 (versionCode 41) in package.json, app.json, build.gradle and version tests', () => {
+test('version is 1.9.2 (versionCode 42) in package.json, app.json, build.gradle and version tests', () => {
   const pkg = JSON.parse(read('../package.json')) as { version: string };
-  assert.equal(pkg.version, '1.9.1');
+  assert.equal(pkg.version, '1.9.2');
   const appJson = JSON.parse(read('../app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.1');
-  assert.equal(appJson.expo.android.versionCode, 41);
+  assert.equal(appJson.expo.version, '1.9.2');
+  assert.equal(appJson.expo.android.versionCode, 42);
   const gradle = read('../android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 41'));
-  assert.ok(gradle.includes('versionName "1.9.1"'));
+  assert.ok(gradle.includes('versionCode 42'));
+  assert.ok(gradle.includes('versionName "1.9.2"'));
   const phase19t = read('./phase19t.test.ts');
-  assert.ok(phase19t.includes("appJson.expo.version, '1.9.1'"));
-  assert.ok(phase19t.includes('appJson.expo.android.versionCode, 41'));
-  assert.ok(phase19t.includes("gradle.includes('versionCode 41')"));
-  assert.ok(phase19t.includes('gradle.includes(\'versionName "1.9.1"\')'));
+  assert.ok(phase19t.includes("appJson.expo.version, '1.9.2'"));
+  assert.ok(phase19t.includes('appJson.expo.android.versionCode, 42'));
+  assert.ok(phase19t.includes("gradle.includes('versionCode 42')"));
+  assert.ok(phase19t.includes('gradle.includes(\'versionName "1.9.2"\')'));
   const phase19w = read('./phase19w.test.ts');
-  assert.ok(phase19w.includes("assert.equal(pkg.version, '1.9.1')"));
-  assert.ok(phase19w.includes('appJson.expo.android.versionCode, 41'));
+  assert.ok(phase19w.includes("assert.equal(pkg.version, '1.9.2')"));
+  assert.ok(phase19w.includes('appJson.expo.android.versionCode, 42'));
 });

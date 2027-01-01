@@ -951,15 +951,15 @@ test('AppProvider renews an expired upload once and resends the same message', (
   assert.ok(provider.includes('response = await sendOnce();\n        }'), 'the same payload is sent again after renew');
 });
 
-test('version is 1.9.1 (versionCode 41) in package.json, app.json, build.gradle and the pinned tests', () => {
+test('version is 1.9.2 (versionCode 42) in package.json, app.json, build.gradle and the pinned tests', () => {
   const pkg = JSON.parse(read('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.9.1');
+  assert.equal(pkg.version, '1.9.2');
   const appJson = JSON.parse(read('app.json')) as { expo: { version: string; android: { versionCode: number } } };
-  assert.equal(appJson.expo.version, '1.9.1');
-  assert.equal(appJson.expo.android.versionCode, 41);
+  assert.equal(appJson.expo.version, '1.9.2');
+  assert.equal(appJson.expo.android.versionCode, 42);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 41'));
-  assert.ok(gradle.includes('versionName "1.9.1"'));
+  assert.ok(gradle.includes('versionCode 42'));
+  assert.ok(gradle.includes('versionName "1.9.2"'));
   for (const file of [
     'tests/phase19t.test.ts',
     'tests/phase19w.test.ts',
@@ -969,10 +969,10 @@ test('version is 1.9.1 (versionCode 41) in package.json, app.json, build.gradle 
     'tests/phase18_memory.test.ts',
   ]) {
     const source = read(file);
-    assert.ok(source.includes('1.9.1'), `${file} pins version 1.9.1`);
-    assert.ok(source.includes('versionCode 41') || source.includes('versionCode, 41') || source.includes("includes('41')"), `${file} pins versionCode 41`);
+    assert.ok(source.includes('1.9.2'), `${file} pins version 1.9.2`);
+    assert.ok(source.includes('versionCode 42') || source.includes('versionCode, 42') || source.includes("includes('42')"), `${file} pins versionCode 42`);
   }
   const modelsTest = read('tests/phase18_models.test.ts');
-  assert.ok(modelsTest.includes('appJson.expo.version, \'1.9.1\''));
-  assert.ok(modelsTest.includes('gradle.includes(\'versionCode 41\')'));
+  assert.ok(modelsTest.includes('appJson.expo.version, \'1.9.2\''));
+  assert.ok(modelsTest.includes('gradle.includes(\'versionCode 42\')'));
 });

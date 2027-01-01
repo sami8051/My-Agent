@@ -68,6 +68,7 @@ import {
   type ScheduledReminderEntry,
 } from '../lib/reminder-sync.ts';
 import { jobsNeedingNotification } from '../lib/make.ts';
+import { buildTodayWidgetItems, clearAllWidgets, syncTodayWidget } from '../lib/widgets.ts';
 import { writeSharedSetting } from '../state/shared-settings';
 import {
   acceptReminderPress,
@@ -387,6 +388,25 @@ function reminderInput(reminder: MyAppReminder) {
     repeat: reminder.repeat,
     days: reminder.days,
   };
+}
+
+async function pushTodayWidget(
+  api: ReturnType<typeof createClientFor>,
+  reminders: ReadonlyArray<FullReminder | MyAppReminder>,
+  stillCurrent: () => boolean,
+): Promise<void> {
+  try {
+    const schedules = await api.getSchedules().catch(() => []);
+    if (!stillCurrent()) return;
+    const items = buildTodayWidgetItems({
+      reminders,
+      schedules: Array.isArray(schedules) ? schedules : [],
+      now: new Date(),
+    });
+    await syncTodayWidget(items);
+  } catch {
+    // The widget is best effort and never fails a notification sync.
+  }
 }
 
 async function syncReminders(
@@ -1131,6 +1151,7 @@ async function runLegacyReminderSync(input: {
   const rescheduleAll =
     shouldRescheduleAllReminders({ firstForegroundSyncDone, inFront, fromBackground }) || allowedNow;
   await syncReminders(answer.reminders, settings.reminders, rescheduleAll, session.baseUrl, stillCurrent);
+  if (stillCurrent()) await pushTodayWidget(api, answer.reminders, stillCurrent);
   if (inFront && stillCurrent()) firstForegroundSyncDone = true;
 }
 
@@ -1226,6 +1247,8 @@ async function syncOnce(options: SyncOptions = {}): Promise<void> {
           dailyAt: todosAnswer.dailyAt,
           savedAt: now.toISOString(),
         });
+        if (!stillCurrent()) return;
+        await pushTodayWidget(api, [...timed, ...todos], stillCurrent);
         if (!stillCurrent()) return;
         const rings = planAllRings({ reminders: timed, todos, dailyAt: todosAnswer.dailyAt }, now);
         const upcoming = rings.length > 0;
@@ -1388,6 +1411,8 @@ export async function clearAllNotificationState(): Promise<void> {
   // Let a pending "seen" write finish, then delete the keys so none is written back.
   await seenWriteChain.catch(() => undefined);
   await clearReminderQueue().catch(() => undefined);
+  // No private text may stay in the widget store or RemoteViews after sign-out.
+  await clearAllWidgets();
   await Promise.all([
     safeDelete(LAST_LOOK_KEY),
     safeDelete(SEEN_IN_APP_KEY),

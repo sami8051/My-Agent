@@ -126,10 +126,21 @@ import { StreamStore } from './stream-store';
 import { DEFAULT_LAYOUT, layoutForServer, sanitizeLayout, type MyAppLayout } from '../lib/my-apps-layout';
 import { parseMyAppsLayout, revisionChanged, type MyAppSummary } from '../lib/my-apps-api';
 import { toast } from '../lib/toast';
-import { cacheWithLayout, cacheWithList } from '../lib/my-apps-cache';
+import { cacheWithItems, cacheWithLayout, cacheWithList } from '../lib/my-apps-cache';
+import {
+  buildMyAppWidgetPayload,
+  buildTodayWidgetItems,
+  clearChosenWidgetApp,
+  consumePendingWidgetTicks,
+  loadChosenWidgetApp,
+  saveChosenWidgetApp,
+  syncMyAppWidget,
+  syncTodayWidget,
+  type WidgetReminderInput,
+} from '../lib/widgets.ts';
 import { chatSeenTarget } from '../lib/messages-announce';
 import { KEY_REFUSED_MESSAGE } from '../lib/session-refusal';
-import { deleteMyAppsCache, updateMyAppsCache } from './my-apps-cache';
+import { deleteMyAppsCache, readMyAppsCache, updateMyAppsCache } from './my-apps-cache';
 import { clearOwnerStorage } from './owner-storage';
 import {
   clearSharedSettingsLocal,
@@ -214,6 +225,10 @@ interface AppContextValue {
   composerFill: ComposerFill | null;
   composerPictureFill: ComposerPictureFill | null;
   composerFocusNonce: number;
+  composerMicNonce: number;
+  focusComposer: () => void;
+  requestComposerMic: () => void;
+  chooseWidgetApp: (appId: string) => void;
   authError: string | null;
   api: ApiClient;
   myApps: MyAppSummary[];
@@ -440,6 +455,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [composerFill, setComposerFill] = useState<ComposerFill | null>(null);
   const [composerPictureFill, setComposerPictureFill] = useState<ComposerPictureFill | null>(null);
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
+  const [composerMicNonce, setComposerMicNonce] = useState(0);
+  const [widgetChosenAppId, setWidgetChosenAppId] = useState<string | null>(null);
+  const widgetChosenAppIdRef = useRef<string | null>(null);
+  widgetChosenAppIdRef.current = widgetChosenAppId;
   const uploadChatPicturesRef = useRef<(attachments?: Artifact[]) => Promise<void>>(async () => undefined);
   const deliveryChainsRef = useRef(createOrderedOutbox());
   const outboxRef = useRef<SavedOutgoing[]>([]);
@@ -601,6 +620,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setComposerFill(null);
     setComposerPictureFill(null);
     setComposerFocusNonce(0);
+    setComposerMicNonce(0);
+    await clearChosenWidgetApp();
+    setWidgetChosenAppId(null);
     await clearAllNotificationState();
     setMyApps([]);
     setMyAppsLayout({ tabs: [...DEFAULT_LAYOUT.tabs], hidden: [] });
@@ -1223,6 +1245,173 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
     };
   }, [api, sessionReady, refreshTick, online]);
+
+  // The chosen My App for the checklist widget stays across restarts; it is
+  // cleared on sign-out with the rest of the widget store.
+  useEffect(() => {
+    if (!sessionReady) {
+      setWidgetChosenAppId(null);
+      return undefined;
+    }
+    let cancelled = false;
+    void loadChosenWidgetApp()
+      .then((id) => {
+        if (!cancelled) setWidgetChosenAppId(id);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionReady]);
+
+  // Flush ticks made on the My App widget to the PC when the app is in front.
+  useEffect(() => {
+    if (!sessionReady || !serverUrl || !appActive) return undefined;
+    let cancelled = false;
+    const epoch = sessionEpoch.current;
+    const stillCurrent = () =>
+      !cancelled && epoch === sessionEpoch.current && getSession() !== null;
+    void (async () => {
+      const ticks = await consumePendingWidgetTicks();
+      if (!ticks.length || !stillCurrent()) return;
+      let sentAny = false;
+      for (const tick of ticks) {
+        if (!stillCurrent()) return;
+        try {
+          await api.updateMyAppItem(tick.appId, tick.itemId, { done: tick.done });
+          sentAny = true;
+        } catch {
+          // Try the other ticks; the next load brings the PC's truth back.
+        }
+      }
+      const appIds = Array.from(new Set(ticks.map((tick) => tick.appId)));
+      for (const appId of appIds) {
+        if (!stillCurrent()) return;
+        try {
+          const answer = await api.getMyAppItems(appId);
+          if (!stillCurrent()) return;
+          await updateMyAppsCache(serverUrl, stillCurrent, (cached) =>
+            cacheWithItems(cached, appId, answer),
+          );
+        } catch {
+          // Offline: the next foreground or sync catches up.
+        }
+      }
+      if (!stillCurrent()) return;
+      if (sentAny) void refreshState();
+      else setRefreshTick((value) => value + 1);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api, appActive, refreshState, serverUrl, sessionReady]);
+
+  // Today's reminders and next schedules go to the Today widget whenever they
+  // or the schedules change while signed in.
+  useEffect(() => {
+    if (!sessionReady || !serverUrl) return undefined;
+    let cancelled = false;
+    const epoch = sessionEpoch.current;
+    const stillCurrent = () =>
+      !cancelled && epoch === sessionEpoch.current && getSession() !== null;
+    const scheduleList = Array.isArray(schedules) ? schedules : [];
+    void (async () => {
+      let reminders: WidgetReminderInput[] = [];
+      try {
+        const todosAnswer = await api.getMyAppsTodos().catch(() => null);
+        if (!stillCurrent()) return;
+        let full: { reminders: unknown[] } | null = null;
+        try {
+          full = await api.getMyAppsRemindersFull();
+        } catch {
+          full = null;
+        }
+        if (!stillCurrent()) return;
+        if (full && Array.isArray(full.reminders)) {
+          reminders = reminders.concat(full.reminders as WidgetReminderInput[]);
+        }
+        if (todosAnswer && Array.isArray(todosAnswer.todos)) {
+          reminders = reminders.concat(todosAnswer.todos as WidgetReminderInput[]);
+        }
+        if (reminders.length === 0) {
+          const legacy = await api.getMyAppReminders().catch(() => null);
+          if (!stillCurrent()) return;
+          if (legacy && Array.isArray(legacy.reminders)) {
+            reminders = reminders.concat(legacy.reminders as WidgetReminderInput[]);
+          }
+        }
+      } catch {
+        reminders = [];
+      }
+      if (!stillCurrent()) return;
+      if (reminders.length === 0) {
+        const cached = await readMyAppsCache(serverUrl).catch(() => null);
+        if (!stillCurrent()) return;
+        if (cached?.reminders?.length) {
+          reminders = cached.reminders as WidgetReminderInput[];
+        }
+      }
+      const items = buildTodayWidgetItems({
+        reminders,
+        schedules: scheduleList,
+        now: new Date(),
+      });
+      await syncTodayWidget(items);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api, sessionReady, serverUrl, refreshTick, online, myAppsRevision, schedules]);
+
+  // The chosen My App's open items go to the checklist widget whenever the
+  // app, its items or the chosen app change.
+  useEffect(() => {
+    if (!sessionReady || !serverUrl) return undefined;
+    const appId = widgetChosenAppId;
+    if (!appId) return undefined;
+    let cancelled = false;
+    const epoch = sessionEpoch.current;
+    const stillCurrent = () =>
+      !cancelled && epoch === sessionEpoch.current && getSession() !== null;
+    void (async () => {
+      const summary = myApps.find((entry) => entry.id === appId) ?? null;
+      let app: { id: string; name: string } = { id: appId, name: summary?.name ?? '' };
+      let items: unknown[] = [];
+      try {
+        const answer = await api.getMyAppItems(appId);
+        if (!stillCurrent()) return;
+        items = answer.items;
+        if (!app.name) {
+          const cached = await readMyAppsCache(serverUrl).catch(() => null);
+          if (!stillCurrent()) return;
+          const page = cached?.pages?.[appId];
+          const listApp = cached?.apps.find((entry) => entry.id === appId);
+          app = { id: appId, name: page?.name ?? listApp?.name ?? '' };
+        }
+        if (!app.name) {
+          const detail = await api.getMyApp(appId).catch(() => null);
+          if (!stillCurrent()) return;
+          app = { id: appId, name: detail?.app?.name ?? '' };
+        }
+      } catch {
+        const cached = await readMyAppsCache(serverUrl).catch(() => null);
+        if (!stillCurrent()) return;
+        const page = cached?.pages?.[appId];
+        const listApp = cached?.apps.find((entry) => entry.id === appId);
+        items = cached?.items?.[appId] ?? [];
+        app = { id: appId, name: page?.name ?? listApp?.name ?? '' };
+      }
+      if (!stillCurrent()) return;
+      const payload = buildMyAppWidgetPayload(
+        { id: app.id, name: app.name || 'My App' },
+        items as Array<{ id?: unknown; text?: unknown; done?: unknown }>,
+      );
+      await syncMyAppWidget(payload);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api, sessionReady, serverUrl, widgetChosenAppId, myApps, myAppsRevision, refreshTick, online]);
 
   // App catalog logos, once per session, so Ideas and approval cards show real logos.
   // A failed load retries on the next state refresh.
@@ -2389,6 +2578,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setComposerFocusNonce((value) => value + 1);
   }, []);
 
+  // A widget deep link focuses the message field without sending anything.
+  const focusComposer = useCallback(() => {
+    setComposerFocusNonce((value) => value + 1);
+  }, []);
+
+  // Mic deep link: focus the field and start the hands-free microphone.
+  const requestComposerMic = useCallback(() => {
+    setComposerMicNonce((value) => value + 1);
+    setComposerFocusNonce((value) => value + 1);
+  }, []);
+
+  // The last My App opened becomes the widget's chosen app.
+  const chooseWidgetApp = useCallback((appId: string) => {
+    const id = typeof appId === 'string' ? appId.trim() : '';
+    if (!id) return;
+    setWidgetChosenAppId(id);
+    void saveChosenWidgetApp(id);
+  }, []);
+
   // --- Session ------------------------------------------------------------
 
   const signInWithSession = useCallback((baseUrl: string) => {
@@ -2707,6 +2915,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       composerFill,
       composerPictureFill,
       composerFocusNonce,
+      composerMicNonce,
+      focusComposer,
+      requestComposerMic,
+      chooseWidgetApp,
       authError,
       api,
       myApps,
@@ -2778,6 +2990,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       composerFill,
       composerPictureFill,
       composerFocusNonce,
+      composerMicNonce,
+      focusComposer,
+      requestComposerMic,
+      chooseWidgetApp,
       authError,
       api,
       myApps,

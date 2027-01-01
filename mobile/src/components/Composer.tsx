@@ -51,7 +51,7 @@ import { fitName } from '../lib/bidi';
 import { composerPlaceholder } from '../lib/chat-avatar';
 import { speechActionRowLabels, speechRowLayout } from '../lib/speech-row';
 import { EMPTY_CHAT_NOTE, composerChatName } from '../lib/chat-view';
-import { micLevelBars, micEventAt } from '../lib/mic-gesture';
+import { MIC_HANDSFREE_DP, micLevelBars, micEventAt } from '../lib/mic-gesture';
 import {
   initialMicSession,
   micReducer,
@@ -128,6 +128,7 @@ export function Composer() {
     bots,
     composerPictureFill,
     composerFocusNonce,
+    composerMicNonce,
     setDraft,
     setReplyTo,
     sendText,
@@ -271,6 +272,27 @@ export function Composer() {
     : 'My Agent';
   const activeChatName = composerChatName({ composingChat, activeBotName: savedChatName });
   // Its own piece of text: Android cuts a Persian name at the wrong end inside an English line.
+  // A widget deep link with mic=1 starts the hands-free microphone; it never sends.
+  const appliedMicNonce = useRef(0);
+  const micAutoRef = useRef(false);
+  useEffect(() => {
+    if (composerMicNonce <= 0 || composerMicNonce === appliedMicNonce.current) return;
+    if (!ready || uploading) return;
+    appliedMicNonce.current = composerMicNonce;
+    if (micRef.current.phase !== 'idle') return;
+    micAutoRef.current = true;
+    const startedAt = Date.now();
+    dispatchMic({ type: 'pressIn', at: startedAt });
+  }, [composerMicNonce, ready, uploading, dispatchMic]);
+  useEffect(() => {
+    if (!micAutoRef.current) return;
+    if (mic.phase === 'holding') {
+      micAutoRef.current = false;
+      dispatchMic({ type: 'move', dx: 0, dy: -MIC_HANDSFREE_DP * 2 });
+    } else if (mic.phase === 'idle') {
+      micAutoRef.current = false;
+    }
+  }, [mic.phase, dispatchMic]);
   const placeholderName = ready ? (activeChatName ?? '').trim() : '';
   const { width: windowWidth, fontScale } = useWindowDimensions();
   const letterSize = typeScale.message.fontSize * fontScale;
