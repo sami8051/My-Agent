@@ -33,6 +33,12 @@ export const DEFAULT_PHONE_TOOLS_PREFS: PhoneToolsPrefs = {
 
 export const MAX_PHONE_TOOL_LOG = 100;
 
+/** Calendar event limits: notes length, sane year range and maximum length. */
+export const MAX_CALENDAR_NOTES_LENGTH = 2000;
+export const MIN_CALENDAR_TIME_MS = Date.UTC(2000, 0, 1);
+export const MAX_CALENDAR_TIME_MS = Date.UTC(2100, 11, 31, 23, 59, 59, 999);
+export const MAX_CALENDAR_DURATION_MS = 366 * 24 * 60 * 60 * 1000;
+
 export const HEALTH_PRIVACY_NOTE =
   'Off by default. Health data is read only when you allow it and is never stored on your PC.';
 
@@ -230,11 +236,23 @@ export function validateCalendarEventInput(
   if (endMs <= startMs) {
     return { ok: false, error: 'The end time must be after the start time.' };
   }
+  if (startMs < MIN_CALENDAR_TIME_MS || endMs > MAX_CALENDAR_TIME_MS) {
+    return { ok: false, error: 'Use a date between the years 2000 and 2100.' };
+  }
+  if (endMs - startMs > MAX_CALENDAR_DURATION_MS) {
+    return { ok: false, error: 'An event can last at most 366 days.' };
+  }
   let notes = '';
   const rawNotes: unknown = input.notes;
   if (rawNotes !== undefined && rawNotes !== null) {
     if (typeof rawNotes !== 'string') return { ok: false, error: 'The notes must be text.' };
     notes = rawNotes.trim();
+    if (notes.length > MAX_CALENDAR_NOTES_LENGTH) {
+      return {
+        ok: false,
+        error: `Use ${MAX_CALENDAR_NOTES_LENGTH} characters or fewer for the notes.`,
+      };
+    }
   }
   return { ok: true, title, startMs, endMs, notes };
 }

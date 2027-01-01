@@ -70,6 +70,16 @@ function normalizeForMatch(value: string): string {
     .replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)));
 }
 
+const OTP_KEYWORD_PATTERNS: readonly RegExp[] = [
+  /\b(?:otp|passcode|pin|code|2fa)\b/i,
+  /کد/,
+  /رمز/,
+  /پین/,
+];
+
+/** A standalone 4 to 8 digit token, not part of a longer number. */
+const STANDALONE_OTP_DIGITS = /(?:^|[^\d])\d{4,8}(?=$|[^\d])/;
+
 const OTP_PATTERNS: readonly RegExp[] = [
   /\botp\b/i,
   /\bverification\s+code\b/i,
@@ -102,8 +112,15 @@ export function isOtpMessage(text: string, sender?: string): boolean {
   const from = typeof sender === 'string' ? sender : '';
   const haystack = normalizeForMatch(`${source}\n${from}`);
   if (!haystack.trim()) return false;
-  return OTP_PATTERNS.some((pattern) => pattern.test(haystack)) ||
-    PERSIAN_OTP_PATTERNS.some((pattern) => pattern.test(haystack));
+  if (
+    OTP_PATTERNS.some((pattern) => pattern.test(haystack)) ||
+    PERSIAN_OTP_PATTERNS.some((pattern) => pattern.test(haystack))
+  ) {
+    return true;
+  }
+  // Any standalone 4 to 8 digit code next to an OTP keyword, in either order.
+  const hasKeyword = OTP_KEYWORD_PATTERNS.some((pattern) => pattern.test(haystack));
+  return hasKeyword && STANDALONE_OTP_DIGITS.test(haystack);
 }
 
 const BANK_PATTERNS: readonly RegExp[] = [
@@ -120,6 +137,11 @@ const BANK_PATTERNS: readonly RegExp[] = [
   /\bfraud\s+alert\b/i,
   /\baccount\s+(?:balance|statement)\b/i,
   /\b(?:debit|credit)\s+card\b/i,
+  /\bcharged\b/i,
+  /\bpayment\s+sent\b/i,
+  /\btransfer\s+successful\b/i,
+  /\bdeposit\b/i,
+  /\bdirect\s+debit\b/i,
 ];
 
 const PERSIAN_BANK_PATTERNS: readonly RegExp[] = [
@@ -132,6 +154,9 @@ const PERSIAN_BANK_PATTERNS: readonly RegExp[] = [
   /شبا/,
   /حساب\s*بانکی/,
   /رمز\s*دوم/,
+  /پرداخت\s*موفق/,
+  /انتقال\s*وجه/,
+  /کسر\s*از\s*حساب/,
 ];
 
 /** Detects English and Persian bank / card / transfer messages. */

@@ -11,7 +11,7 @@ export const COMPUTER_CONTROL_PRIVACY_NOTE =
 export const COMMAND_MAX_LENGTH = 2000;
 export const DEFAULT_COMMAND_TIMEOUT_SEC = 120;
 export const MIN_COMMAND_TIMEOUT_SEC = 1;
-export const MAX_COMMAND_TIMEOUT_SEC = 3600;
+export const MAX_COMMAND_TIMEOUT_SEC = 120;
 
 function finiteOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -217,19 +217,28 @@ export function formatComputerGesture(gesture: ComputerGesture): FormattedComput
 
   if (kind === 'key') {
     const raw = String(gesture.key ?? '').trim();
-    const special = normalizeSpecialKey(raw);
-    const key = special ?? (raw.length === 1 ? raw.toUpperCase() : raw);
-    if (!key) {
+    const tokens = raw.split('+').map((token) => token.trim());
+    const specials = tokens.map((token) => normalizeSpecialKey(token));
+    if (!raw || tokens.some((token) => !token)) {
       return { ...base, allowed: false, reason: 'Pick a key first.' };
     }
-    if (special && locked) {
-      return {
-        ...base,
-        key,
-        allowed: false,
-        label: `Special key ${special} blocked while locked`,
-        reason: 'Unlock with your fingerprint or screen lock to use special keys.',
-      };
+    const key = tokens
+      .map((token, index) => specials[index] ?? (token.length === 1 ? token.toUpperCase() : token))
+      .join('+');
+    const special = specials.find((name) => name !== null) ?? null;
+    if (locked) {
+      const hasSpecial = special !== null;
+      const multiToken = tokens.length > 1;
+      const singlePrintable = tokens.length === 1 && raw.length === 1 && /[^\s]/.test(raw);
+      if (hasSpecial || multiToken || !singlePrintable) {
+        return {
+          ...base,
+          key,
+          allowed: false,
+          label: `${special ? `Special key ${special}` : `Key ${key}`} blocked while locked`,
+          reason: 'Unlock with your fingerprint or screen lock to use special keys.',
+        };
+      }
     }
     return { ...base, key, label: `Press ${key}` };
   }
@@ -302,6 +311,14 @@ const HIGH_RISK_RULES: Array<{ pattern: RegExp; warning: string }> = [
   {
     pattern: /\bSet-MpPreference\b/i,
     warning: 'This command changes Microsoft Defender protection settings.',
+  },
+  {
+    pattern: /\bDisableRealtimeMonitoring\b/i,
+    warning: 'This command turns off Microsoft Defender real-time protection.',
+  },
+  {
+    pattern: /\bbcdedit(?:\.exe)?\b/i,
+    warning: 'This command changes Windows boot settings. It can stop Windows from starting.',
   },
 ];
 

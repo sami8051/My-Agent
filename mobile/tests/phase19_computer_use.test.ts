@@ -276,6 +276,28 @@ test('formatComputerGesture normalizes special keys and blocks them when locked'
   assert.equal(ordinary.key, 'A');
 });
 
+test('M2: locked session rejects key combinations and function keys', () => {
+  for (const raw of ['Ctrl+S', 'Alt+F4', 'Win+R', 'ctrl+alt+delete', 'F5']) {
+    const locked = formatComputerGesture({ kind: 'key', key: raw, locked: true });
+    assert.equal(locked.allowed, false, `${raw} is blocked while locked`);
+    assert.ok(locked.reason.length > 0);
+    assert.ok(locked.label.includes('blocked'));
+  }
+  // Tokens are trimmed and normalized when unlocked.
+  const combo = formatComputerGesture({ kind: 'key', key: ' ctrl + s ', locked: false });
+  assert.equal(combo.allowed, true);
+  assert.equal(combo.key, 'Ctrl+S');
+  assert.equal(combo.label, 'Press Ctrl+S');
+  const f5 = formatComputerGesture({ kind: 'key', key: 'f5', locked: false });
+  assert.equal(f5.allowed, true);
+  assert.equal(f5.key, 'F5');
+  // A multi-character non-combo string is rejected while locked.
+  const longLocked = formatComputerGesture({ kind: 'key', key: 'hello', locked: true });
+  assert.equal(longLocked.allowed, false);
+  // An empty key is always rejected.
+  assert.equal(formatComputerGesture({ kind: 'key', key: '  ', locked: false }).allowed, false);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Command preview, high-risk detection and bounds
 // ---------------------------------------------------------------------------
@@ -325,7 +347,26 @@ test('evaluateCommandPreview enforces non-empty commands, 2000 character bound a
   assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: 45 }).timeoutSec, 45);
   assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: '30' }).timeoutSec, 30);
   assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: 0 }).timeoutSec, 1);
-  assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: 99999 }).timeoutSec, 3600);
+  assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: 99999 }).timeoutSec, 120);
+});
+
+test('L3: phone high-risk rules match the desktop list and timeout cap is 120s', () => {
+  const risky = [
+    'bcdedit /set testsigning on',
+    'bcdedit.exe /enum {current}',
+    'Set-MpPreference -DisableRealtimeMonitoring $true',
+  ];
+  for (const command of risky) {
+    assert.equal(isHighRiskCommand(command), true, `${command} is high risk`);
+    const preview = evaluateCommandPreview(command);
+    assert.equal(preview.highRisk, true, `${command} is flagged`);
+    assert.ok(preview.warning.length > 0);
+  }
+  const standalone = evaluateCommandPreview('DisableRealtimeMonitoring $true');
+  assert.equal(standalone.highRisk, true);
+  assert.equal(evaluateCommandPreview({ command: 'bcdedit /enum', timeoutSec: 500 }).timeoutSec, 120);
+  assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: 120 }).timeoutSec, 120);
+  assert.equal(evaluateCommandPreview({ command: 'Get-Date', timeoutSec: 121 }).timeoutSec, 120);
 });
 
 // ---------------------------------------------------------------------------

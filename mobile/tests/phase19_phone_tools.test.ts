@@ -299,23 +299,78 @@ test('validateCalendarEventInput checks title, timestamps and end after start', 
       notes: 'Bring card',
     },
   );
-  assert.equal(validateCalendarEventInput({ title: 'a'.repeat(160), startMs: 1, endMs: 2 }).ok, true);
-  assert.equal(validateCalendarEventInput({ title: 'a'.repeat(161), startMs: 1, endMs: 2 }).ok, false);
-  assert.equal(validateCalendarEventInput({ title: '   ', startMs: 1, endMs: 2 }).ok, false);
-  assert.equal(validateCalendarEventInput({ title: '', startMs: 1, endMs: 2 }).ok, false);
-  assert.equal(validateCalendarEventInput({ title: 'Same', startMs: 100, endMs: 100 }).ok, false);
-  assert.equal(validateCalendarEventInput({ title: 'Backwards', startMs: 100, endMs: 99 }).ok, false);
-  assert.equal(validateCalendarEventInput({ title: 'NaN', startMs: Number.NaN, endMs: 2 }).ok, false);
+  const start = 1_800_000_000_000;
+  const end = 1_800_003_600_000;
+  assert.equal(validateCalendarEventInput({ title: 'a'.repeat(160), startMs: start, endMs: end }).ok, true);
+  assert.equal(validateCalendarEventInput({ title: 'a'.repeat(161), startMs: start, endMs: end }).ok, false);
+  assert.equal(validateCalendarEventInput({ title: '   ', startMs: start, endMs: end }).ok, false);
+  assert.equal(validateCalendarEventInput({ title: '', startMs: start, endMs: end }).ok, false);
+  assert.equal(validateCalendarEventInput({ title: 'Same', startMs: start, endMs: start }).ok, false);
+  assert.equal(validateCalendarEventInput({ title: 'Backwards', startMs: end, endMs: start }).ok, false);
+  assert.equal(validateCalendarEventInput({ title: 'NaN', startMs: Number.NaN, endMs: end }).ok, false);
   assert.equal(
-    validateCalendarEventInput({ title: 'Infinite', startMs: 1, endMs: Number.POSITIVE_INFINITY }).ok,
+    validateCalendarEventInput({ title: 'Infinite', startMs: start, endMs: Number.POSITIVE_INFINITY }).ok,
     false,
   );
   assert.equal(
-    validateCalendarEventInput({ title: 'Bad notes', startMs: 1, endMs: 2, notes: 7 as never }).ok,
+    validateCalendarEventInput({ title: 'Bad notes', startMs: start, endMs: end, notes: 7 as never }).ok,
     false,
   );
   assert.equal(validateCalendarEventInput(null).ok, false);
   assert.equal(validateCalendarEventInput(undefined).ok, false);
+});
+
+test('L4: validateCalendarEventInput caps notes, timestamp range and duration', () => {
+  const start = 1_800_000_000_000;
+  const end = 1_800_003_600_000;
+  // Notes are capped at 2000 characters.
+  const notesLimit = validateCalendarEventInput({
+    title: 'Long notes',
+    startMs: start,
+    endMs: end,
+    notes: 'n'.repeat(2000),
+  });
+  assert.equal(notesLimit.ok, true);
+  const notesTooLong = validateCalendarEventInput({
+    title: 'Long notes',
+    startMs: start,
+    endMs: end,
+    notes: 'n'.repeat(2001),
+  });
+  assert.equal(notesTooLong.ok, false);
+
+  // Dates must be between the years 2000 and 2100.
+  const before2000 = Date.UTC(1999, 11, 31, 23, 59, 59);
+  const year2000 = Date.UTC(2000, 0, 1);
+  const year2100 = Date.UTC(2100, 11, 31, 23, 59, 59);
+  const after2100 = Date.UTC(2101, 0, 1);
+  assert.equal(
+    validateCalendarEventInput({ title: 'Old', startMs: before2000, endMs: year2000 }).ok,
+    false,
+  );
+  assert.equal(
+    validateCalendarEventInput({ title: 'Start 2000', startMs: year2000, endMs: year2000 + 3_600_000 }).ok,
+    true,
+  );
+  assert.equal(
+    validateCalendarEventInput({ title: 'End 2100', startMs: year2100 - 3_600_000, endMs: year2100 }).ok,
+    true,
+  );
+  assert.equal(
+    validateCalendarEventInput({ title: 'Future', startMs: year2100, endMs: after2100 }).ok,
+    false,
+  );
+
+  // Duration is capped at 366 days.
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(
+    validateCalendarEventInput({ title: 'Year', startMs: start, endMs: start + 366 * day }).ok,
+    true,
+  );
+  assert.equal(
+    validateCalendarEventInput({ title: 'Too long', startMs: start, endMs: start + 366 * day + 1 }).ok,
+    false,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -348,6 +403,15 @@ test('PhoneToolsModule exposes all methods and follows privacy rules', () => {
   assert.ok(module.includes('Intent.FLAG_ACTIVITY_NEW_TASK'));
   assert.ok(module.includes('hour !in 0..23 || minute !in 0..59'));
   assert.ok(module.includes('seconds !in 1..86400'));
+
+  // L4: calendar event notes cap and timestamp range checks.
+  assert.ok(module.includes('MAX_CALENDAR_NOTES_LENGTH = 2000'));
+  assert.ok(module.includes('cleanNotes.length > MAX_CALENDAR_NOTES_LENGTH'));
+  assert.ok(module.includes('MIN_CALENDAR_TIME_MS'));
+  assert.ok(module.includes('MAX_CALENDAR_TIME_MS'));
+  assert.ok(module.includes('MAX_CALENDAR_DURATION_MS'));
+  assert.ok(module.includes('startMs < MIN_CALENDAR_TIME_MS || endMs > MAX_CALENDAR_TIME_MS'));
+  assert.ok(module.includes('endMs - startMs > MAX_CALENDAR_DURATION_MS'));
 
   // Health Connect check is API safe and read-only.
   assert.ok(module.includes('com.google.android.apps.healthdata'));

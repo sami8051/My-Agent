@@ -91,6 +91,29 @@ test('isOtpMessage detects English and Persian verification codes', () => {
   assert.equal(isOtpMessage('Happy birthday Sam!'), false);
 });
 
+test('H5: isOtpMessage catches common English and Persian code phrasings with digits', () => {
+  const otpSamples = [
+    'Your code is 123456',
+    'Code: 123456',
+    'Use code 482193 to continue',
+    'Your PIN is 4821',
+    '123456 is your code',
+    'Your pin: 9001',
+    'Enter OTP 551234 now',
+    'کد شما: ۱۲۳۴۵',
+    'کد: 482193',
+    'رمز شما 4321 است',
+    'کد ورود شما 987654',
+  ];
+  for (const sample of otpSamples) {
+    assert.equal(isOtpMessage(sample), true, `OTP detected: ${sample}`);
+  }
+  // A keyword with no 4-8 digit token is not treated as an OTP by the new rule.
+  assert.equal(isOtpMessage('Use the code on the door to enter'), false);
+  assert.equal(isOtpMessage('کد تخفیف را در سایت وارد کنید'), false);
+  assert.equal(isOtpMessage('Call me at 5551234 tomorrow'), false);
+});
+
 // ---------------------------------------------------------------------------
 // 3. English AND Persian bank/financial detection
 // ---------------------------------------------------------------------------
@@ -120,6 +143,23 @@ test('isBankOrFinancialMessage detects English and Persian bank alerts', () => {
   assert.equal(isBankOrFinancialMessage(''), false);
   assert.equal(isBankOrFinancialMessage('See you tomorrow at the park'), false);
   assert.equal(isBankOrFinancialMessage('Dinner was great, thank you'), false);
+});
+
+test('H5: isBankOrFinancialMessage catches common financial wording', () => {
+  const bankSamples = [
+    'Your account was charged $40',
+    'Payment sent to Sam',
+    'Transfer successful: $120',
+    'Deposit received for $500',
+    'Direct debit of $25 was taken',
+    'پرداخت موفق: 500,000 ریال',
+    'انتقال وجه با موفقیت انجام شد',
+    'کسر از حساب: 120,000 ریال',
+  ];
+  for (const sample of bankSamples) {
+    assert.equal(isBankOrFinancialMessage(sample), true, `bank message detected: ${sample}`);
+  }
+  assert.equal(isBankOrFinancialMessage('Let us charge ahead with the plan'), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -156,6 +196,19 @@ test('filterPhoneMessage denies when off, when app is not allowed, and for OTP/b
     filterPhoneMessage(prefs, message({ body: 'بانک ملت: برداشت 500,000 ریال، مانده 1,200,000 ریال' })),
     { allowed: false, reason: 'bank_financial' },
   );
+  // H5 phrasings never leave the phone even when the app is enabled.
+  for (const body of ['Your code is 123456', 'کد شما: ۱۲۳۴۵', 'Your PIN is 4821']) {
+    assert.deepEqual(filterPhoneMessage(prefs, message({ body })), {
+      allowed: false,
+      reason: 'otp_code',
+    });
+  }
+  for (const body of ['Your account was charged $40', 'Payment sent', 'انتقال وجه انجام شد']) {
+    assert.deepEqual(filterPhoneMessage(prefs, message({ body })), {
+      allowed: false,
+      reason: 'bank_financial',
+    });
+  }
 
   // A normal personal message from an enabled, allowed app passes.
   assert.deepEqual(filterPhoneMessage(prefs, personal), { allowed: true });
