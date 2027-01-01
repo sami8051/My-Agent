@@ -346,11 +346,11 @@ test('Settings has a Voice section with Automatic, Persian, English and the priv
   const appJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'app.json'), 'utf8')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.8.5');
-  assert.equal(appJson.expo.android.versionCode, 35);
+  assert.equal(appJson.expo.version, '1.8.6');
+  assert.equal(appJson.expo.android.versionCode, 36);
   const gradle = fs.readFileSync(path.join(process.cwd(), 'android', 'app', 'build.gradle'), 'utf8');
-  assert.ok(gradle.includes('versionCode 35'));
-  assert.ok(gradle.includes('versionName "1.8.5"'));
+  assert.ok(gradle.includes('versionCode 36'));
+  assert.ok(gradle.includes('versionName "1.8.6"'));
 });
 
 // ---------------------------------------------------------------------------

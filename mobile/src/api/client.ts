@@ -26,6 +26,13 @@ import type {
   CatalogApp,
   Connection,
   ConnectResponse,
+  McpServerAnswer,
+  McpServerInput,
+  McpRenameAnswer,
+  DiscoveryAnswer,
+  DiscoveryActionAnswer,
+  AppSetupStatus,
+  AppIconAnswer,
   ArtifactVersion,
   AddedSkillPreview,
   LocalSkill,
@@ -797,6 +804,132 @@ export class ApiClient {
       `/api/apps/${encodeURIComponent(slug)}/accounts/${encodeURIComponent(connectionId)}/disconnect`,
       { method: 'POST', body: {} },
     );
+  }
+
+  /**
+   * One binary icon fetch from the owner's server. The access key goes only in
+   * the Authorization header, and the address must stay on the server origin.
+   */
+  private async appIcon(path: string, signal?: AbortSignal): Promise<AppIconAnswer> {
+    const session = this.requireSession();
+    const url = serverUrlFor(session.baseUrl, path);
+    if (!url) throw new ApiError('http', 'This address is not on your server.', 400);
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'GET',
+        headers: this.authHeaders({ Accept: 'image/png,image/svg+xml,image/*' }),
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (signal?.aborted) throw error;
+      throw new ApiError('not_reachable', NOT_REACHABLE_MESSAGE);
+    }
+    if (!response.ok) {
+      const info = await readErrorInfo(response);
+      throw this.responseError(response.status, info, false);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return {
+      bytes,
+      base64: bytesToBase64(bytes),
+      type: response.headers.get('content-type') || 'image/png',
+      cacheControl: response.headers.get('Cache-Control'),
+    };
+  }
+
+  /** GET /api/apps/:id/icon: real icon of a connected app, with header auth only. */
+  getAppIcon(id: string, signal?: AbortSignal): Promise<AppIconAnswer> {
+    return this.appIcon(`/api/apps/${encodeURIComponent(id)}/icon`, signal);
+  }
+
+  /** GET /api/apps/catalog/:slug/icon: real icon of a catalog app, with header auth only. */
+  getCatalogIcon(slug: string, signal?: AbortSignal): Promise<AppIconAnswer> {
+    return this.appIcon(`/api/apps/catalog/${encodeURIComponent(slug)}/icon`, signal);
+  }
+
+  /** POST /api/apps/mcp: adds a custom MCP server and returns its discovery id. */
+  addMcpServer(input: McpServerInput): Promise<McpServerAnswer> {
+    return this.request<McpServerAnswer>('/api/apps/mcp', { method: 'POST', body: input });
+  }
+
+  /** PATCH /api/apps/mcp/:service: renames an existing custom MCP server. */
+  updateMcpServer(service: string, change: { name: string }): Promise<McpRenameAnswer> {
+    return this.request<McpRenameAnswer>(`/api/apps/mcp/${encodeURIComponent(service)}`, {
+      method: 'PATCH',
+      body: change,
+    });
+  }
+
+  /** GET /api/apps/discovery/:id: discovery, sign-in and completion state. */
+  getDiscovery(id: string, signal?: AbortSignal): Promise<DiscoveryAnswer> {
+    return this.request<DiscoveryAnswer>(`/api/apps/discovery/${encodeURIComponent(id)}`, {
+      signal,
+    });
+  }
+
+  /** POST /api/apps/discovery/:id/instance: submits an instance address or token. */
+  submitDiscoveryInstance(
+    id: string,
+    body: { instanceUrl: string; clientId?: string; token?: string; returnTo?: 'window' },
+  ): Promise<DiscoveryActionAnswer> {
+    return this.request<DiscoveryActionAnswer>(
+      `/api/apps/discovery/${encodeURIComponent(id)}/instance`,
+      { method: 'POST', body },
+    );
+  }
+
+  /** POST /api/apps/discovery/:id/authorize: starts browser sign-in for discovery. */
+  authorizeDiscovery(
+    id: string,
+    body: {
+      clientId?: string;
+      returnTo?: 'window';
+      restart?: boolean;
+      restartAttempt?: string | null;
+    } = {},
+  ): Promise<DiscoveryActionAnswer> {
+    return this.request<DiscoveryActionAnswer>(
+      `/api/apps/discovery/${encodeURIComponent(id)}/authorize`,
+      { method: 'POST', body },
+    );
+  }
+
+  /** POST /api/apps/discovery/:id/complete: finishes discovery with a token. */
+  completeDiscovery(
+    id: string,
+    body: { token: string | Record<string, string>; accountName: string },
+  ): Promise<DiscoveryActionAnswer> {
+    return this.request<DiscoveryActionAnswer>(
+      `/api/apps/discovery/${encodeURIComponent(id)}/complete`,
+      { method: 'POST', body },
+    );
+  }
+
+  /** POST /api/apps/setup-status: checks in-progress app setup links. */
+  getSetupStatus(body: {
+    hashes: string[];
+    connectionIds?: string[];
+    pairingUrl?: string;
+  }): Promise<AppSetupStatus> {
+    return this.request<AppSetupStatus>('/api/apps/setup-status', { method: 'POST', body });
+  }
+
+  /** POST /api/apps/setup-return: tells the engine the owner came back from the browser. */
+  setupReturn(body: { hash: string; returnTo?: 'desktop' }): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/apps/setup-return', {
+      method: 'POST',
+      body: { hash: body.hash, returnTo: body.returnTo ?? 'desktop' },
+    });
+  }
+
+  /** POST /api/apps/setup-cancel: cancels an in-progress setup cleanly. */
+  setupCancel(hash: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('/api/apps/setup-cancel', {
+      method: 'POST',
+      body: { hash },
+    });
   }
 
   // Memory

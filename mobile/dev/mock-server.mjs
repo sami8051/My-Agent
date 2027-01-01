@@ -9,7 +9,7 @@
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { readFileSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 const PORT = Number(process.env.PORT || 4311);
 const TOKEN = process.env.MOCK_TOKEN || 'mock-token-4311';
@@ -135,6 +135,9 @@ const state = {
   processed: new Map(), // clientMessageId -> SubmitMessageResponse
   oauth: new Map(), // attempt -> { polls, status }
   connecting: new Map(), // slug -> connectedAt timestamp
+  mcpProposals: new Map(), // discovery id -> proposal row
+  mcpServers: new Map(), // custom MCP service -> { name }
+  pendingSetups: new Map(), // setup link hash -> { slug, name, available, completed }
   pendingSends: new Map(), // turnId -> { kind, timer }
   bots: [],
   botMessages: new Map(), // botId -> Message[]
@@ -2761,6 +2764,144 @@ function filterCatalog(query, categories) {
 
 const appCatalog = filterCatalog();
 
+const genericAppIconCache = { png: null };
+function mockGenericIconPng() {
+  if (!genericAppIconCache.png) {
+    const buf = makeCanvas();
+    fillCircle(buf, 32, 32, 27, rgba('#566943'));
+    fillCircle(buf, 32, 32, 12, rgba('#F7F6F1'));
+    genericAppIconCache.png = encodePng(64, 64, buf);
+  }
+  return genericAppIconCache.png;
+}
+
+function mockHash(value) {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function sendAppIcon(res, png) {
+  res.writeHead(200, {
+    'Content-Type': 'image/png',
+    'Content-Length': png.length,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Cache-Control': 'private, max-age=300',
+  });
+  return res.end(png);
+}
+
+function mockAttempt() {
+  return randomBytes(32).toString('base64url');
+}
+
+function mockDiscoveryPayload(proposal) {
+  const oauthStatus = proposal.oauthStatus === 'completing' ? 'pending' : (proposal.oauthStatus ?? null);
+  const firstPath = proposal.paths[0];
+  const callbackUrl =
+    firstPath &&
+    firstPath.kind !== 'cli' &&
+    firstPath.auth === 'oauth' &&
+    (firstPath.kind === 'mcp' || firstPath.clientIdRequired)
+      ? 'http://localhost/api/apps/callback'
+      : undefined;
+  return {
+    service: proposal.service,
+    name: proposal.name,
+    catalogApp: Boolean(proposal.catalogApp),
+    ...(proposal.hints ? { hints: proposal.hints } : {}),
+    ...(proposal.credentialLabels ? { credentialLabels: proposal.credentialLabels } : {}),
+    ...(proposal.needsAddress
+      ? { needsAddress: true, ...(proposal.localAddress ? { localAddress: proposal.localAddress } : {}) }
+      : {}),
+    oauthStatus,
+    ...(proposal.oauthError ? { oauthError: proposal.oauthError } : {}),
+    ...(proposal.authorizationUrl ? { authorizationUrl: proposal.authorizationUrl } : {}),
+    ...(proposal.attempt ? { attempt: proposal.attempt } : {}),
+    ...(callbackUrl ? { callbackUrl } : {}),
+    ...(proposal.setupUrl ? { setupUrl: proposal.setupUrl } : {}),
+    ...(proposal.setupText ? { setupText: proposal.setupText } : {}),
+    paths: proposal.paths.map((path) => ({
+      kind: path.kind,
+      endpoint: path.endpoint,
+      auth: path.auth,
+      ...(path.scope ? { scope: path.scope } : {}),
+      ...(path.clientIdRequired ? { clientIdRequired: true } : {}),
+    })),
+  };
+}
+
+function mockSaveMcpConnection(proposal, accountName) {
+  const service = proposal.service;
+  state.mcpServers.set(service, { name: proposal.name });
+  const existing = state.connections.find((item) => item.slug === service && item.status === 'connected');
+  if (existing) {
+    existing.name = proposal.name;
+    existing.accountName = accountName;
+  } else {
+    state.connections.push({
+      slug: service,
+      name: proposal.name,
+      description: 'Custom MCP server.',
+      status: 'connected',
+      connectionId: `conn-${service}`,
+      accountName,
+      triggersEnabled: false,
+      supportsTriggers: false,
+      canRename: true,
+    });
+  }
+  broadcast({ type: 'refresh' });
+}
+
+function mockMcpEndpoint(raw) {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Enter a valid server URL, such as https://example.com/mcp.' };
+  }
+  const value = raw.trim();
+  if (!value || value.length > 2048 || /\s/.test(value)) {
+    return { ok: false, error: 'Enter a valid server URL, such as https://example.com/mcp.' };
+  }
+  if (/[?#]/.test(value)) {
+    return { ok: false, error: 'Use a public HTTPS server address without a query or fragment.' };
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/^https?:\/\//i.test(value)) {
+    return { ok: false, error: 'Use a public HTTPS server address without a query or fragment.' };
+  }
+  const candidate = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, error: 'Enter a valid server URL, such as https://example.com/mcp.' };
+  }
+  if (!parsed.hostname || parsed.username || parsed.password) {
+    return { ok: false, error: 'Enter a valid server URL, such as https://example.com/mcp.' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'Use a public HTTPS server address without a query or fragment.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const local =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host.endsWith('.local') ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    !host.includes('.');
+  if (parsed.protocol === 'http:' && !local) {
+    return { ok: false, error: 'Use a public HTTPS server address without a query or fragment.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Enter a valid server URL, such as https://example.com/mcp.' };
+  }
+  const pathPart = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, endpoint: `${parsed.protocol}//${parsed.host}${pathPart}` };
+}
+
 function promoteConnections() {
   const now = Date.now();
   for (const [slug, readyAt] of state.connecting) {
@@ -2786,6 +2927,9 @@ function promoteConnections() {
           accountName: 'owner@example.com',
           triggersEnabled: true,
         });
+      }
+      for (const setup of state.pendingSetups.values()) {
+        if (setup.slug === slug) setup.completed = true;
       }
       broadcast({ type: 'refresh' });
     }
@@ -4829,6 +4973,29 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, browserDebugPayload());
     }
 
+    // Seeds an address-first discovery proposal (like connecting n8n) for TASK-18-APPS tests.
+    if (method === 'POST' && path === '/mock/apps/address-proposal') {
+      const body = await readJson(req);
+      const service = typeof body?.service === 'string' ? body.service : 'n8n';
+      const name = typeof body?.name === 'string' ? body.name : service;
+      const id = randomUUID();
+      state.mcpProposals.set(id, {
+        id,
+        service,
+        name,
+        catalogApp: true,
+        needsAddress: true,
+        paths: [],
+        oauthStatus: null,
+        oauthError: undefined,
+        authorizationUrl: undefined,
+        attempt: undefined,
+        polls: 0,
+        createdAt: Date.now(),
+      });
+      return sendJson(res, 200, { id, name, url: `/apps?connect=${id}` });
+    }
+
     // Changes the active key while clients are connected. The next call with the
     // old key answers 401, or 429 "Too many wrong keys..." when the body has
     // "paused": true (TASK-18E). Uses the current key like every other route.
@@ -6276,6 +6443,330 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, appCatalog);
     }
 
+    // Apps discovery, custom MCP servers, real icons and setup status (TASK-18-APPS).
+    const isNewAppsRoute =
+      path === '/api/apps/mcp' ||
+      path.startsWith('/api/apps/mcp/') ||
+      path === '/api/apps/setup-status' ||
+      path === '/api/apps/setup-return' ||
+      path === '/api/apps/setup-cancel' ||
+      path.startsWith('/api/apps/discovery/') ||
+      /^\/api\/apps\/[^/]+\/icon$/.test(path) ||
+      /^\/api\/apps\/catalog\/[^/]+\/icon$/.test(path);
+    if (OLD_SERVER && isNewAppsRoute) return sendError(res, 404, 'Not found.');
+
+    const catalogIconMatch = /^\/api\/apps\/catalog\/([^/]+)\/icon$/.exec(path);
+    if (method === 'GET' && catalogIconMatch) {
+      const slug = decodeURIComponent(catalogIconMatch[1]);
+      const known = appCatalog.some((app) => app.slug === slug);
+      const png = known ? mockAppLogoPng(slug) : null;
+      if (!png) return sendError(res, 404, 'The app icon is unavailable.');
+      return sendAppIcon(res, png);
+    }
+
+    const connectedIconMatch = /^\/api\/apps\/([^/]+)\/icon$/.exec(path);
+    if (method === 'GET' && connectedIconMatch) {
+      const id = decodeURIComponent(connectedIconMatch[1]);
+      const connection = state.connections.find((item) => item.connectionId === id);
+      if (!connection) return sendError(res, 404, 'The app icon is unavailable.');
+      const png = mockAppLogoPng(connection.slug) ?? mockGenericIconPng();
+      return sendAppIcon(res, png);
+    }
+
+    if (method === 'POST' && path === '/api/apps/setup-status') {
+      const body = await readJson(req);
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const hashes = body?.hashes;
+      const validHashes =
+        Array.isArray(hashes) &&
+        hashes.length >= 1 &&
+        hashes.length <= 100 &&
+        hashes.every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash));
+      const validIds =
+        body?.connectionIds === undefined ||
+        (Array.isArray(body.connectionIds) &&
+          body.connectionIds.length <= 100 &&
+          body.connectionIds.every(
+            (id) => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id),
+          ));
+      const validPairing =
+        body?.pairingUrl === undefined ||
+        (typeof body.pairingUrl === 'string' && body.pairingUrl.length <= 16000 && /^https?:\/\//i.test(body.pairingUrl));
+      if (
+        keys.some((key) => !['hashes', 'connectionIds', 'pairingUrl'].includes(key)) ||
+        !validHashes ||
+        !validIds ||
+        !validPairing
+      ) {
+        return sendError(res, 400, 'Send a list of setup links to check.');
+      }
+      const completed = [];
+      const apps = [];
+      for (const hash of hashes) {
+        const setup = state.pendingSetups.get(hash);
+        if (!setup) continue;
+        if (setup.completed) completed.push(hash);
+        else if (setup.available) {
+          apps.push({ hash, slug: setup.slug, name: setup.name, available: true });
+        }
+      }
+      return sendJson(res, 200, { completed, apps });
+    }
+
+    if (method === 'POST' && path === '/api/apps/setup-return') {
+      const body = await readJson(req);
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (
+        keys.sort().join(',') !== 'hash,returnTo' ||
+        typeof body?.hash !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(body.hash) ||
+        body?.returnTo !== 'desktop'
+      ) {
+        return sendError(res, 400, 'Send the setup link and where the owner returns.');
+      }
+      if (!state.pendingSetups.has(body.hash) || state.pendingSetups.get(body.hash).completed) {
+        return sendError(res, 409, 'This sign-in link is no longer available.');
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && path === '/api/apps/setup-cancel') {
+      const body = await readJson(req);
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (
+        keys.join(',') !== 'hash' ||
+        typeof body?.hash !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(body.hash)
+      ) {
+        return sendError(res, 400, 'Send the setup link to cancel.');
+      }
+      const setup = state.pendingSetups.get(body.hash);
+      if (setup) {
+        setup.available = false;
+        state.connecting.delete(setup.slug);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && path === '/api/apps/mcp') {
+      const body = await readJson(req);
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const name = typeof body?.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+      if (
+        keys.some((key) => !['name', 'endpoint', 'auth', 'clientIdRequired'].includes(key)) ||
+        !name ||
+        name.length > 80 ||
+        /[\p{Cc}\p{Cf}]/u.test(name)
+      ) {
+        return sendError(res, 400, 'Enter a name of 1 to 80 characters.');
+      }
+      const endpoint = mockMcpEndpoint(body?.endpoint);
+      if (!endpoint.ok) return sendError(res, 400, endpoint.error);
+      if (!['oauth', 'bearer', 'x-api-key'].includes(body?.auth)) {
+        return sendError(res, 400, 'Enter a name, server URL and authentication method.');
+      }
+      if (body?.clientIdRequired !== undefined && typeof body.clientIdRequired !== 'boolean') {
+        return sendError(res, 400, 'Enter a name, server URL and authentication method.');
+      }
+      if (body?.clientIdRequired === true && body.auth !== 'oauth') {
+        return sendError(res, 400, 'Enter a name, server URL and authentication method.');
+      }
+      const id = randomUUID();
+      const service = `mcp-${createHash('sha256').update(endpoint.endpoint).digest('hex').slice(0, 24)}`;
+      state.mcpProposals.set(id, {
+        id,
+        service,
+        name,
+        catalogApp: false,
+        needsAddress: false,
+        paths: [
+          {
+            kind: 'mcp',
+            endpoint: endpoint.endpoint,
+            auth: body.auth,
+            ...(body.clientIdRequired === true ? { clientIdRequired: true } : {}),
+          },
+        ],
+        oauthStatus: null,
+        oauthError: undefined,
+        authorizationUrl: undefined,
+        attempt: undefined,
+        polls: 0,
+        createdAt: Date.now(),
+      });
+      return sendJson(res, 200, { id, name });
+    }
+
+    const mcpEditMatch = /^\/api\/apps\/mcp\/([^/]+)$/.exec(path);
+    if (method === 'PATCH' && mcpEditMatch) {
+      const service = decodeURIComponent(mcpEditMatch[1]);
+      if (!/^mcp-[0-9a-f]{24}$/.test(service) || appCatalog.some((app) => app.slug === service)) {
+        return sendError(res, 404, 'This custom MCP server is unavailable.');
+      }
+      const body = await readJson(req);
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const name = typeof body?.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+      if (keys.join(',') !== 'name' || !name || name.length > 80 || /[\p{Cc}\p{Cf}]/u.test(name)) {
+        return sendError(res, 400, 'To rename this server, enter a name of 1 to 80 characters.');
+      }
+      const saved = state.mcpServers.get(service);
+      if (!saved) return sendError(res, 404, 'This custom MCP server is unavailable.');
+      saved.name = name;
+      for (const connection of state.connections) {
+        if (connection.slug === service) connection.name = name;
+      }
+      broadcast({ type: 'refresh' });
+      return sendJson(res, 200, { name });
+    }
+
+    const discoveryMatch = /^\/api\/apps\/discovery\/([^/]+)$/.exec(path);
+    const discoveryActionMatch = /^\/api\/apps\/discovery\/([^/]+)\/(instance|authorize|complete)$/.exec(path);
+    if (discoveryMatch || discoveryActionMatch) {
+      const id = decodeURIComponent((discoveryMatch ?? discoveryActionMatch)[1]);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        return sendError(res, 400, 'This connection request is not valid.');
+      }
+      const proposal = state.mcpProposals.get(id);
+      if (!proposal) return sendError(res, 404, 'This connection request expired.');
+      if (method === 'GET' && discoveryMatch) {
+        if (proposal.oauthStatus === 'pending') {
+          proposal.polls = (proposal.polls ?? 0) + 1;
+          if (proposal.polls >= 2) {
+            proposal.oauthStatus = 'connected';
+            mockSaveMcpConnection(proposal, proposal.accountName ?? proposal.name);
+          }
+        }
+        return sendJson(res, 200, mockDiscoveryPayload(proposal));
+      }
+      const action = discoveryActionMatch?.[2];
+      if (method === 'POST' && action) {
+        const body = await readJson(req);
+        const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+        if (action === 'instance') {
+          if (
+            keys.some((key) => !['instanceUrl', 'clientId', 'token', 'returnTo'].includes(key)) ||
+            typeof body?.instanceUrl !== 'string' ||
+            body.instanceUrl.trim().length < 3 ||
+            body.instanceUrl.length > 2048 ||
+            (body.clientId !== undefined && (typeof body.clientId !== 'string' || !body.clientId.trim() || body.clientId.length > 500)) ||
+            (body.token !== undefined && (typeof body.token !== 'string' || body.token.trim().length < 8 || body.token.length > 8192)) ||
+            (body.returnTo !== undefined && !['apps', 'onboarding', 'window', 'desktop'].includes(body.returnTo))
+          ) {
+            return sendError(res, 400, 'Enter the server address.');
+          }
+          if (!proposal.needsAddress || proposal.paths.length) {
+            return sendError(res, 400, 'This connection does not take an address.');
+          }
+          const typed = body.instanceUrl.trim();
+          if (/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) && !/^https?:\/\//i.test(typed)) {
+            return sendError(res, 400, `Enter an http or https address for ${proposal.name}.`);
+          }
+          if (/[?#]/.test(typed)) {
+            return sendError(res, 400, `Enter your ${proposal.name} address without ? or #.`);
+          }
+          let instanceUrl;
+          try {
+            instanceUrl = new URL(/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
+          } catch {
+            return sendError(res, 400, `Enter your ${proposal.name} address, such as https://you.app.n8n.cloud.`);
+          }
+          if (!instanceUrl.hostname || instanceUrl.username || instanceUrl.password) {
+            return sendError(res, 400, `Enter your ${proposal.name} address, such as https://you.app.n8n.cloud.`);
+          }
+          const host = instanceUrl.hostname.toLowerCase();
+          const local =
+            host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' ||
+            host.endsWith('.local') || /^10\./.test(host) || /^192\.168\./.test(host) ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(host) || !host.includes('.');
+          if (instanceUrl.protocol === 'http:' && !local) {
+            return sendError(res, 400, `Use a public HTTPS address for ${proposal.name}.`);
+          }
+          const typedPath = instanceUrl.pathname.replace(/\/+$/, '');
+          const servicePath = typedPath.endsWith('/mcp') ? typedPath : `${typedPath}/mcp`;
+          const endpoint = `${instanceUrl.origin}${servicePath}`;
+          proposal.paths = [
+            {
+              kind: 'mcp',
+              endpoint,
+              auth: body.token ? 'bearer' : 'oauth',
+              id: proposal.id,
+            },
+          ];
+          proposal.accountName = instanceUrl.host;
+          if (body.token) {
+            proposal.oauthStatus = null;
+            mockSaveMcpConnection(proposal, proposal.accountName);
+            state.mcpProposals.delete(id);
+            return sendJson(res, 200, { ok: true, continued: false });
+          }
+          const attempt = mockAttempt();
+          proposal.oauthStatus = 'pending';
+          proposal.oauthError = undefined;
+          proposal.attempt = attempt;
+          proposal.authorizationUrl = `https://auth.example.com/oauth/authorize?client_id=my-agent&state=${attempt}`;
+          proposal.polls = 0;
+          return sendJson(res, 200, { url: proposal.authorizationUrl, attempt });
+        }
+        if (action === 'authorize') {
+          if (
+            keys.some((key) => !['clientId', 'returnTo', 'restart', 'restartAttempt'].includes(key)) ||
+            (body?.clientId !== undefined && (typeof body.clientId !== 'string' || !body.clientId.trim() || body.clientId.length > 500)) ||
+            (body?.returnTo !== undefined && !['apps', 'onboarding', 'window', 'desktop'].includes(body.returnTo)) ||
+            (body?.restart !== undefined && typeof body.restart !== 'boolean') ||
+            (body?.restartAttempt !== undefined && body.restartAttempt !== null && (typeof body.restartAttempt !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(body.restartAttempt)))
+          ) {
+            return sendError(res, 400, 'This sign-in could not be started.');
+          }
+          const path = proposal.paths[0];
+          if (!path || path.kind === 'cli' || path.auth !== 'oauth') {
+            return sendError(res, 400, 'This connection uses a token.');
+          }
+          if (proposal.oauthStatus === 'connected') {
+            return sendError(res, 409, 'This app is already connected.');
+          }
+          if (proposal.oauthStatus === 'completing') {
+            return sendError(res, 409, 'Sign-in is finishing. Wait a moment.');
+          }
+          if (proposal.authorizationUrl && proposal.attempt && !body?.restart) {
+            return sendJson(res, 200, { url: proposal.authorizationUrl, attempt: proposal.attempt });
+          }
+          const attempt = mockAttempt();
+          proposal.oauthStatus = 'pending';
+          proposal.oauthError = undefined;
+          proposal.attempt = attempt;
+          proposal.authorizationUrl = `https://auth.example.com/oauth/authorize?client_id=my-agent&state=${attempt}`;
+          proposal.polls = 0;
+          return sendJson(res, 200, { url: proposal.authorizationUrl, attempt });
+        }
+        if (action === 'complete') {
+          if (keys.some((key) => !['token', 'accountName'].includes(key))) {
+            return sendError(res, 400, 'Enter the account name and token.');
+          }
+          const tokenValid =
+            typeof body?.token === 'string'
+              ? body.token.trim().length >= 1 && body.token.length <= 8192
+              : body?.token &&
+                typeof body.token === 'object' &&
+                !Array.isArray(body.token) &&
+                Object.values(body.token).every((value) => typeof value === 'string' && value.trim().length >= 1);
+          const accountName = typeof body?.accountName === 'string' ? body.accountName.trim() : '';
+          if (!tokenValid || !accountName || accountName.length > 200) {
+            return sendError(res, 400, 'Enter the account name and token.');
+          }
+          const path = proposal.paths[0];
+          if (path?.auth === 'oauth') {
+            return sendError(res, 400, 'Use the service sign-in link.');
+          }
+          if (typeof body.token === 'string' && body.token.trim() === 'bad-token') {
+            return sendError(res, 409, 'The connection could not be verified: The service did not confirm access.');
+          }
+          mockSaveMcpConnection(proposal, accountName);
+          state.mcpProposals.delete(id);
+          return sendJson(res, 200, { ok: true, continued: false });
+        }
+      }
+    }
+
     const logoMatch = /^\/api\/apps\/([^/]+)\/logo$/.exec(path);
     if (method === 'GET' && logoMatch) {
       const slug = decodeURIComponent(logoMatch[1]);
@@ -6297,7 +6788,16 @@ const server = http.createServer(async (req, res) => {
       }
       if (body.returnTo !== 'window') return sendError(res, 400, 'Send returnTo: "window".');
       state.connecting.set(slug, Date.now() + 4000);
-      return sendJson(res, 200, { url: `/mock-signin/${encodeURIComponent(slug)}` });
+      const signInPath = `/mock-signin/${encodeURIComponent(slug)}`;
+      for (const candidate of [`${signInPath}`, `http://${req.headers.host ?? `127.0.0.1:${PORT}`}${signInPath}`]) {
+        state.pendingSetups.set(mockHash(candidate), {
+          slug,
+          name: info.name,
+          available: true,
+          completed: false,
+        });
+      }
+      return sendJson(res, 200, { url: signInPath });
     }
 
     const disconnectMatch = /^\/api\/apps\/([^/]+)\/accounts\/([^/]+)\/disconnect$/.exec(path);

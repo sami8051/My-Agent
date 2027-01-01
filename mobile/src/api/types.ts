@@ -1238,6 +1238,81 @@ export interface ScheduleRunPresentation extends PresentationBase {
 
 export interface ConnectResponse {
   url: string;
+  name?: string;
+  attempt?: string;
+}
+
+export interface McpServerInput {
+  name: string;
+  endpoint: string;
+  auth: 'oauth' | 'bearer' | 'x-api-key';
+  clientIdRequired?: boolean;
+}
+
+export interface McpServerAnswer {
+  id: string;
+  name: string;
+}
+
+export interface McpRenameAnswer {
+  name: string;
+}
+
+export interface DiscoveryPath {
+  kind: string;
+  endpoint?: string;
+  command?: string;
+  auth: string;
+  env?: string[];
+  scope?: string;
+  clientIdRequired?: boolean;
+}
+
+export interface DiscoveryAnswer {
+  service?: string;
+  name: string;
+  catalogApp?: boolean;
+  hints?: Record<string, string>;
+  credentialLabels?: Record<string, string>;
+  needsAddress?: boolean;
+  localAddress?: string;
+  oauthStatus?: 'pending' | 'completing' | 'connected' | 'cancelled' | 'failed' | null;
+  oauthError?: string;
+  authorizationUrl?: string;
+  attempt?: string;
+  callbackUrl?: string;
+  setupUrl?: string;
+  setupText?: string;
+  paths?: DiscoveryPath[];
+}
+
+export interface DiscoveryActionAnswer {
+  url?: string;
+  attempt?: string;
+  ok?: boolean;
+  continued?: boolean;
+}
+
+export interface AppSetupStatusApp {
+  hash: string;
+  slug: string;
+  name: string;
+  available?: boolean;
+  error?: string;
+  logoUrl?: string;
+  pairingConfirmed?: boolean;
+}
+
+export interface AppSetupStatus {
+  completed: string[];
+  apps: AppSetupStatusApp[];
+}
+
+export interface AppIconAnswer {
+  bytes: Uint8Array;
+  base64: string;
+  type: string;
+  cacheControl: string | null;
 }
 
 export interface OAuthStartResponse {
