@@ -1,0 +1,548 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 5b830a0..f9ccff3 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -129,6 +129,11 @@ import {
+   MEETING_NOTICE_TEXT,
+   saveMeetingNotes,
+ } from './myagent/meeting-notes.mjs';
++import {
++  loadComputerSwitches,
++  normalizeComputerSwitches,
++  saveComputerSwitches,
++} from './myagent/computer-use-hybrid.mjs';
+ import {
+   applyCalmPrefsPatch,
+   loadCalmPrefs,
+@@ -2480,6 +2485,58 @@ async function cleanupMeetingAudioFilesNow() {
+   );
+ }
+ 
++function computerSwitchesPath() {
++  return join(app.getPath('userData'), 'computer-use-prefs.json');
++}
++
++let computerUsePaused = false;
++let computerUseTakenOver = false;
++let computerCommandController = null;
++
++function activeMonitorInfo() {
++  try {
++    const display = screen.getPrimaryDisplay();
++    const size = display?.size ?? {};
++    return {
++      id: Number.isInteger(display?.id) ? display.id : null,
++      name:
++        typeof display?.label === 'string' && display.label.trim()
++          ? display.label.trim()
++          : 'Primary display',
++      width: Number.isFinite(size.width) ? size.width : 0,
++      height: Number.isFinite(size.height) ? size.height : 0,
++      scaleFactor: Number.isFinite(display?.scaleFactor) ? display.scaleFactor : 1,
++      primary: true,
++    };
++  } catch {
++    return null;
++  }
++}
++
++function abortComputerUseCommand() {
++  const controller = computerCommandController;
++  if (!controller) return false;
++  computerCommandController = null;
++  try {
++    controller.abort();
++  } catch {}
++  return true;
++}
++
++async function computerUseStatus(explicitSwitches) {
++  const switches =
++    explicitSwitches ??
++    (await loadComputerSwitches(computerSwitchesPath()).catch(() => normalizeComputerSwitches()));
++  return {
++    ok: true,
++    switches,
++    paused: computerUsePaused,
++    takenOver: computerUseTakenOver,
++    runningCommand: Boolean(computerCommandController),
++    monitor: activeMonitorInfo(),
++  };
++}
++
+ async function engineRequest(path, options = {}) {
+   if (!engineBound) throw new Error('My Agent is not ready.');
+   return fetch(`${engineOrigin}${path}`, {
+@@ -6901,6 +6958,53 @@ else {
+           return { ok: false, message: 'The meeting note could not be deleted right now.' };
+         }
+       });
++      ipcMain.handle('myagent:computer:status', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return computerUseStatus();
++      });
++      ipcMain.handle('myagent:computer:setSwitches', async (event, patch) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
++          return { ok: false, message: 'The computer switch is not valid.' };
++        }
++        const keys = Object.keys(patch);
++        if (
++          !keys.length ||
++          keys.some((key) => !['apps', 'files', 'chrome', 'commands', 'liveScreen'].includes(key))
++        ) {
++          return { ok: false, message: 'One computer switch is not allowed.' };
++        }
++        if (keys.some((key) => typeof patch[key] !== 'boolean')) {
++          return { ok: false, message: 'Each computer switch must be true or false.' };
++        }
++        try {
++          const switches = await saveComputerSwitches(computerSwitchesPath(), patch);
++          return computerUseStatus(switches);
++        } catch {
++          return { ok: false, message: 'The computer switches could not be saved right now.' };
++        }
++      });
++      ipcMain.handle('myagent:computer:takeover', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (
++          !payload ||
++          typeof payload !== 'object' ||
++          Array.isArray(payload) ||
++          typeof payload.takenOver !== 'boolean'
++        ) {
++          return { ok: false, message: 'Choose take over or give back.' };
++        }
++        computerUseTakenOver = payload.takenOver;
++        computerUsePaused = payload.takenOver;
++        if (payload.takenOver) abortComputerUseCommand();
++        return computerUseStatus();
++      });
++      ipcMain.handle('myagent:computer:stopAll', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        computerUsePaused = true;
++        abortComputerUseCommand();
++        return computerUseStatus();
++      });
+       ipcMain.handle('myagent:quickbar:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return quickBarStatus();
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index bdfec6d..8c8ab36 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -196,6 +196,12 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     save: (payload) => invoke('myagent:meetings:save', payload),
+     deleteNote: (id) => invoke('myagent:meetings:delete', id),
+   },
++  computerUse: {
++    status: () => invoke('myagent:computer:status'),
++    setSwitches: (patch) => invoke('myagent:computer:setSwitches', patch),
++    takeover: (payload) => invoke('myagent:computer:takeover', payload),
++    stopAll: () => invoke('myagent:computer:stopAll'),
++  },
+   calm: {
+     get: () => invoke('myagent:calm:get'),
+     update: (patch) => invoke('myagent:calm:update', patch),
+diff --git a/src/web/components/account-settings.tsx b/src/web/components/account-settings.tsx
+index c89aa6c..9ba067c 100644
+--- a/src/web/components/account-settings.tsx
++++ b/src/web/components/account-settings.tsx
+@@ -20,6 +20,7 @@ import { LocalFilesSettings } from './local-files-settings';
+ import { ChromeBrowserSettings } from './chrome-browser-settings';
+ import { Phones } from '../pages/phones';
+ import { ComputerUseSettings } from './computer-use-settings';
++import { ComputerUseControl } from './computer-use-control';
+ import { ModelSettings } from './models';
+ import { BackupSettings } from '../pages/backup';
+ import { QuickBarSettings } from '../pages/quick-bar';
+@@ -417,6 +418,7 @@ export function AccountSettings({
+                     Computer use
+                   </h2>
+                   <ComputerUseSettings />
++                  <ComputerUseControl />
+                   <ChromeBrowserSettings />
+                 </section>
+                 <section
+diff --git a/src/web/components/computer-use-control.css b/src/web/components/computer-use-control.css
+new file mode 100644
+index 0000000..7e31109
+--- /dev/null
++++ b/src/web/components/computer-use-control.css
+@@ -0,0 +1,75 @@
++.cu-panel {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px 18px;
++  margin-bottom: 16px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.cu-head {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.cu-head h3 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 600;
++  color: var(--color-text);
++}
++
++.cu-note {
++  margin: 0;
++  font-size: 13px;
++  line-height: 1.5;
++  color: var(--color-text-secondary);
++}
++
++.cu-state,
++.cu-hint {
++  margin: 0;
++  font-size: 13px;
++  line-height: 1.45;
++  color: var(--color-text-secondary);
++}
++
++.cu-switches {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.cu-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 10px;
++}
++
++.cu-panel button:focus-visible,
++.cu-panel a:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++@media (max-width: 640px) {
++  .cu-panel {
++    padding: 14px;
++  }
++
++  .cu-actions {
++    flex-direction: column;
++    align-items: stretch;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .cu-panel * {
++    transition: none !important;
++    animation: none !important;
++  }
++}
+diff --git a/src/web/components/computer-use-control.tsx b/src/web/components/computer-use-control.tsx
+new file mode 100644
+index 0000000..97e268d
+--- /dev/null
++++ b/src/web/components/computer-use-control.tsx
+@@ -0,0 +1,147 @@
++import { useEffect, useState } from 'react';
++import { Switch } from '../ui/check-controls';
++import { SettingRow } from '../ui/setting-row';
++import { Button, Notice } from '../ui/ui';
++import {
++  myAgentComputerSetSwitches,
++  myAgentComputerStatus,
++  myAgentComputerStopAll,
++  myAgentComputerTakeover,
++  type MyAgentComputerStatus,
++  type MyAgentComputerSwitches,
++  type MyAgentComputerSwitchKey,
++} from '../lib/myagent-desktop';
++import './computer-use-control.css';
++
++const switches: readonly {
++  key: MyAgentComputerSwitchKey;
++  label: string;
++  hint: string;
++}[] = [
++  { key: 'apps', label: 'Apps', hint: 'Read and control app windows on this PC.' },
++  { key: 'files', label: 'Files', hint: 'List, read and change files on this PC.' },
++  { key: 'chrome', label: 'Chrome', hint: 'Work in your Chrome window.' },
++  {
++    key: 'commands',
++    label: 'Commands',
++    hint: 'Run PowerShell commands with a time limit and a live stop.',
++  },
++  {
++    key: 'liveScreen',
++    label: 'Live screen',
++    hint: 'See the screen and let you take over by hand.',
++  },
++];
++
++const offSwitches = {
++  apps: false,
++  files: false,
++  chrome: false,
++  commands: false,
++  liveScreen: false,
++};
++
++export function ComputerUseControl() {
++  const [status, setStatus] = useState<MyAgentComputerStatus | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++  const [loaded, setLoaded] = useState(false);
++
++  useEffect(() => {
++    let alive = true;
++    void myAgentComputerStatus().then((answer) => {
++      if (!alive) return;
++      setStatus(answer);
++      if (!answer.ok && answer.message) setError(answer.message);
++      setLoaded(true);
++    });
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  async function apply(request: () => Promise<MyAgentComputerStatus>) {
++    setBusy(true);
++    setError('');
++    try {
++      const answer = await request();
++      if (answer.ok) setStatus(answer);
++      else setError(answer.message ?? 'This PC change could not be made right now.');
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const current = status?.ok ? status : null;
++  const values = current?.switches ?? offSwitches;
++
++  return (
++    <section className="cu-panel" aria-labelledby="cu-title">
++      <header className="cu-head">
++        <h3 id="cu-title">This PC</h3>
++        <p className="cu-note">
++          My Agent never controls itself, passwords, banks, or UAC.
++        </p>
++      </header>
++      {!loaded && <p className="cu-hint">Reading this PC status…</p>}
++      {loaded && !current && (
++        <Notice>{error || 'This PC controls work in the My Agent desktop app.'}</Notice>
++      )}
++      {current && (
++        <>
++          <p className="cu-state" role="status" aria-live="polite">
++            {current.takenOver
++              ? 'You have control at the PC. My Agent waits until you give it back.'
++              : current.paused
++                ? 'Computer use is paused.'
++                : 'Each switch is off until you turn it on here.'}
++            {current.runningCommand ? ' A command is running.' : ''}
++          </p>
++          {current.monitor && (
++            <p className="cu-hint">
++              {current.monitor.name} · {current.monitor.width} × {current.monitor.height}
++              {current.monitor.scaleFactor && current.monitor.scaleFactor !== 1
++                ? ` · ${current.monitor.scaleFactor}× scale`
++                : ''}
++            </p>
++          )}
++          <div className="cu-switches">
++            {switches.map((item) => (
++              <SettingRow key={item.key} label={item.label} description={item.hint}>
++                <Switch
++                  checked={values[item.key] === true}
++                  disabled={busy}
++                  aria-label={item.label}
++                  onCheckedChange={(checked) => {
++                    const patch: Partial<MyAgentComputerSwitches> = {};
++                    patch[item.key] = checked;
++                    void apply(() => myAgentComputerSetSwitches(patch));
++                  }}
++                />
++              </SettingRow>
++            ))}
++          </div>
++          <div className="cu-actions">
++            <Button
++              variant="secondary"
++              size="sm"
++              disabled={busy}
++              onClick={() => void apply(() => myAgentComputerTakeover(!current.takenOver))}
++            >
++              {current.takenOver ? 'Give back' : 'Take over'}
++            </Button>
++            <Button
++              variant="destructive"
++              size="sm"
++              disabled={busy}
++              onClick={() => void apply(() => myAgentComputerStopAll())}
++            >
++              Stop everything
++            </Button>
++          </div>
++          {error && <Notice onDismiss={() => setError('')}>{error}</Notice>}
++        </>
++      )}
++    </section>
++  );
++}
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index a399056..9055044 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -156,6 +156,12 @@ export type MyAgentDesktopBridge = {
+     }): Promise<MyAgentMeetingsAnswer>;
+     deleteNote(id: string): Promise<MyAgentMeetingsAnswer>;
+   };
++  computerUse?: {
++    status(): Promise<MyAgentComputerStatus>;
++    setSwitches(patch: Partial<MyAgentComputerSwitches>): Promise<MyAgentComputerStatus>;
++    takeover(payload: { takenOver: boolean }): Promise<MyAgentComputerStatus>;
++    stopAll(): Promise<MyAgentComputerStatus>;
++  };
+   calm?: {
+     get(): Promise<MyAgentCalmAnswer>;
+     update(patch: Record<string, unknown>): Promise<MyAgentCalmAnswer>;
+@@ -491,6 +497,29 @@ export type MyAgentMeetingsAnswer = {
+   message?: string;
+ };
+ 
++export type MyAgentComputerSwitchKey = 'apps' | 'files' | 'chrome' | 'commands' | 'liveScreen';
++
++export type MyAgentComputerSwitches = Record<MyAgentComputerSwitchKey, boolean>;
++
++export type MyAgentComputerMonitor = {
++  id: number | null;
++  name: string;
++  width: number;
++  height: number;
++  scaleFactor: number;
++  primary: boolean;
++};
++
++export type MyAgentComputerStatus = {
++  ok: boolean;
++  switches?: MyAgentComputerSwitches;
++  paused?: boolean;
++  takenOver?: boolean;
++  runningCommand?: boolean;
++  monitor?: MyAgentComputerMonitor | null;
++  message?: string;
++};
++
+ 
+ export type MyAgentCalmTopic = 'calendar' | 'mail' | 'tasks' | 'apps' | 'finance' | 'suggestions';
+ 
+@@ -1316,6 +1345,100 @@ export async function myAgentMeetingsDelete(id: string): Promise<MyAgentMeetings
+   }
+ }
+ 
++type ComputerUseBridge = NonNullable<MyAgentDesktopBridge['computerUse']>;
++
++function computerUseBridge(): ComputerUseBridge | null {
++  const bridge = (window as unknown as { myAgentDesktop?: { computerUse?: ComputerUseBridge } })
++    .myAgentDesktop;
++  return bridge?.computerUse ?? null;
++}
++
++export async function myAgentComputerStatus(): Promise<MyAgentComputerStatus> {
++  const bridge = computerUseBridge();
++  if (typeof bridge?.status !== 'function') {
++    return { ok: false, message: 'This PC controls are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.status();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'This PC status could not be read right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'This PC status could not be read right now.',
++    };
++  }
++}
++
++export async function myAgentComputerSetSwitches(
++  patch: Partial<MyAgentComputerSwitches>,
++): Promise<MyAgentComputerStatus> {
++  const bridge = computerUseBridge();
++  if (typeof bridge?.setSwitches !== 'function') {
++    return { ok: false, message: 'This PC controls are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.setSwitches(patch);
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'The computer switch could not be saved right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'The computer switch could not be saved right now.',
++    };
++  }
++}
++
++export async function myAgentComputerTakeover(takenOver: boolean): Promise<MyAgentComputerStatus> {
++  const bridge = computerUseBridge();
++  if (typeof bridge?.takeover !== 'function') {
++    return { ok: false, message: 'This PC controls are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.takeover({ takenOver });
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'Take over could not be changed right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'Take over could not be changed right now.',
++    };
++  }
++}
++
++export async function myAgentComputerStopAll(): Promise<MyAgentComputerStatus> {
++  const bridge = computerUseBridge();
++  if (typeof bridge?.stopAll !== 'function') {
++    return { ok: false, message: 'This PC controls are not available in this window.' };
++  }
++  try {
++    const answer = await bridge.stopAll();
++    return answer && typeof answer === 'object'
++      ? answer
++      : { ok: false, message: 'Computer use could not be stopped right now.' };
++  } catch (cause) {
++    return {
++      ok: false,
++      message:
++        cause instanceof Error && cause.message
++          ? cause.message
++          : 'Computer use could not be stopped right now.',
++    };
++  }
++}
++
+ type CalmBridge = NonNullable<MyAgentDesktopBridge['calm']>;
+ 
+ function calmBridge(): CalmBridge | null {

@@ -525,6 +525,7 @@ const myagentParts = [
   'trust-health.mjs',
   'activity-hub.mjs',
   'meeting-notes.mjs',
+  'computer-use-hybrid.mjs',
   'calm-prefs.mjs',
   'people-privacy.mjs',
   'access-timer.mjs',
