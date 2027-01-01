@@ -530,7 +530,8 @@ test('placeholder ends in a whole letter or an ellipsis', () => {
 
 // --- 7. Speech row ----------------------------------------------------------
 
-test('speech row heights for 0, 1, 3 and 9 lines, Persian and English', () => {
+test('speech row heights for 0, 1, 3, 9 and 10 lines, Persian and English', () => {
+  assert.equal(SPEECH_MAX_LINES, 10);
   assert.equal(speechRowLayout({ text: '' }).lines, SPEECH_MIN_LINES);
   assert.equal(speechRowLayout({ text: '' }).height, SPEECH_LINE_HEIGHT);
   const one = 'Hello there';
@@ -546,23 +547,27 @@ test('speech row heights for 0, 1, 3 and 9 lines, Persian and English', () => {
   assert.equal(speechRowLayout({ text: faThree, width }).lines, 3);
   assert.equal(speechRowLayout({ text: enThree, width }).height, 3 * SPEECH_LINE_HEIGHT);
   assert.equal(speechRowLayout({ text: faThree, width }).height, 3 * SPEECH_LINE_HEIGHT);
-  // Nine wrapped lines clamp to four and keep the newest visible.
+  // Wrapped lines clamp to ten and keep the newest visible (TASK-19 Voice UI).
   const enNine = 'word '.repeat(90);
   const faNine = 'کلمه '.repeat(90);
-  assert.ok(speechTextLines(enNine, width) >= 9);
-  assert.ok(speechTextLines(faNine, width) >= 9);
+  assert.ok(speechTextLines(enNine, width) >= 10);
+  assert.ok(speechTextLines(faNine, width) >= 10);
   assert.equal(speechRowLayout({ text: enNine, width }).lines, SPEECH_MAX_LINES);
   assert.equal(speechRowLayout({ text: faNine, width }).height, SPEECH_MAX_LINES * SPEECH_LINE_HEIGHT);
-  // Holding shows only the dot, the hint and Cancel.
+  assert.equal(SPEECH_MAX_LINES * SPEECH_LINE_HEIGHT, 250);
+  // Holding shows the dot, the hint and Stop; no Cancel or Done.
   const holding = speechActionRowLabels({ phase: 'holding', localSpeechMode: true });
   assert.equal(holding.showLevel, false);
+  assert.equal(holding.showStop, true);
   assert.equal(holding.showDone, false);
+  assert.equal(holding.showCancel, false);
   assert.equal(holding.showSend, false);
-  assert.equal(holding.showCancel, true);
   assert.ok(holding.hint && holding.hint.length > 0);
   const rest = speechActionRowLabels({ phase: 'handsfree', localSpeechMode: true });
   assert.equal(rest.showLevel, true);
-  assert.equal(rest.showDone, true);
+  assert.equal(rest.showStop, true);
+  assert.equal(rest.showDone, false);
+  assert.equal(rest.showCancel, false);
   assert.equal(rest.showSend, true);
   assert.equal(rest.hint, null);
   const composer = read('src/components/Composer.tsx');

@@ -289,7 +289,7 @@ test('microphone: Done puts hands-free words into the field and returns to idle,
 // 6. Composer: live words in the row, Done and Send, old way only as fallback
 // ---------------------------------------------------------------------------
 
-test('Composer uses on-phone speech: live words up to 4 lines, paler open words, RTL, Done and Send, PC fallback kept', () => {
+test('Composer uses on-phone speech: live words up to 10 lines, paler open words, RTL, Stop and Send, PC fallback kept', () => {
   const composer = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'Composer.tsx'), 'utf8');
   assert.ok(composer.includes('localSpeechModule()'));
   assert.ok(composer.includes('isLocalSpeechAvailable()'));
@@ -299,16 +299,18 @@ test('Composer uses on-phone speech: live words up to 4 lines, paler open words,
   assert.ok(composer.includes('NO_SPEECH_MESSAGE'));
   assert.ok(composer.includes('setDraft(plan.text ?? \'\')'), 'Done puts the words into the field');
   assert.ok(composer.includes('await sendText({ text: plan.text ?? \'\', replyToId: replyTo })'), 'Send uses the normal text message path');
-  // Live words: up to four lines, the newest visible, RTL by text, open words paler.
+  // Live words: up to ten lines in a growing ScrollView, RTL by text, open words paler.
   assert.ok(composer.includes('speechRowLayout'));
-  assert.ok(composer.includes('height: speechLayout.height'));
-  assert.ok(composer.includes("justifyContent: 'flex-end'"));
-  assert.ok(composer.includes('overflow: \'hidden\''));
+  assert.ok(composer.includes('<ScrollView'));
+  assert.ok(composer.includes('maxHeight: SPEECH_MAX_LINES * SPEECH_LINE_HEIGHT'));
+  assert.ok(composer.includes('nestedScrollEnabled'));
+  assert.ok(composer.includes('keyboardShouldPersistTaps="handled"'));
+  assert.ok(composer.includes('scrollToEnd({ animated: false })'));
   assert.ok(composer.includes('opacity: 0.55'));
   assert.ok(composer.includes('writingDirection: speechDir.writingDirection'));
-  assert.ok(composer.includes('isPersianText(speechShown.full) ? fonts.persian : fonts.body'));
-  // Done button and Send button.
-  assert.ok(composer.includes('accessibilityLabel="Done"'));
+  assert.ok(composer.includes('isPersianText(speechFullText) ? fonts.persian : fonts.body'));
+  // Stop button and Send button.
+  assert.ok(composer.includes('accessibilityLabel="Stop recording"'));
   assert.ok(composer.includes("dispatchMic({ type: 'done' })"));
   // The old way (sound to the PC) is still there for devices without the module.
   assert.ok(composer.includes('await sendVoice('));
@@ -346,11 +348,11 @@ test('Settings has a Voice section with Automatic, Persian, English and the priv
   const appJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'app.json'), 'utf8')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.9.2');
-  assert.equal(appJson.expo.android.versionCode, 42);
+  assert.equal(appJson.expo.version, '1.9.3');
+  assert.equal(appJson.expo.android.versionCode, 43);
   const gradle = fs.readFileSync(path.join(process.cwd(), 'android', 'app', 'build.gradle'), 'utf8');
-  assert.ok(gradle.includes('versionCode 42'));
-  assert.ok(gradle.includes('versionName "1.9.2"'));
+  assert.ok(gradle.includes('versionCode 43'));
+  assert.ok(gradle.includes('versionName "1.9.3"'));
 });
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ import {
   PanResponder,
   Platform,
   Pressable,
+  ScrollView,
   Text,
   TextInput,
   View,
@@ -49,13 +50,17 @@ import { directionStyle, isPersianText } from '../lib/direction';
 import { shouldSyncNativeText } from '../lib/composer-input';
 import { fitName } from '../lib/bidi';
 import { composerPlaceholder } from '../lib/chat-avatar';
-import { speechActionRowLabels, speechRowLayout } from '../lib/speech-row';
+import {
+  SPEECH_LINE_HEIGHT,
+  SPEECH_MAX_LINES,
+  speechActionRowLabels,
+  speechRowLayout,
+} from '../lib/speech-row';
 import { EMPTY_CHAT_NOTE, composerChatName } from '../lib/chat-view';
 import { MIC_HANDSFREE_DP, micLevelBars, micEventAt } from '../lib/mic-gesture';
 import {
   initialMicSession,
   micReducer,
-  micShowsDone,
   micShowsRow,
   micShowsSend,
   type MicEffect,
@@ -63,6 +68,7 @@ import {
   type MicSessionState,
 } from '../lib/mic-session';
 import {
+  appendSpokenText,
   applySpeechEventForSession,
   emptySpeechText,
   NO_SPEECH_MESSAGE,
@@ -100,7 +106,7 @@ type PendingAttachment = Artifact;
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_RECORDING_MS = 5 * 60_000;
-// The recognised words stand in the row live, up to four lines, the newest visible (TASK-19T).
+// The recognised words stand in the row live, up to ten lines, the newest visible (TASK-19 Voice UI).
 // The server stores files up to 90 MB (../nod/src/shared/files.ts).
 const MAX_FILE_BYTES = 90 * 1024 * 1024;
 const MAX_PHOTOS = 20;
@@ -156,6 +162,7 @@ export function Composer() {
   const [attachMenu, setAttachMenu] = useState(false);
   const [attachAnchor, setAttachAnchor] = useState<{ left: number; top: number } | null>(null);
   const composerRowRef = useRef<React.ComponentRef<typeof View>>(null);
+  const speechScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectBusy, setConnectBusy] = useState(false);
   const [cameraSettings, setCameraSettings] = useState(false);
@@ -195,7 +202,6 @@ export function Composer() {
   }, []);
   const micRowShown = micShowsRow(mic);
   const micSendShown = micShowsSend(mic);
-  const micDoneShown = micShowsDone(mic);
   const micLive = mic.phase === 'starting' || mic.phase === 'holding' || mic.phase === 'handsfree';
 
   const recorderOptions = useMemo(
@@ -906,7 +912,8 @@ export function Composer() {
     clearLocalSpeech();
     const plan = planSpeechFinish({ finalText, draft: chat.draft, button: 'done' });
     if (plan.kind === 'empty') {
-      setError(NO_SPEECH_MESSAGE);
+      // Stop with no words returns to idle cleanly; only Send shows the no-speech message.
+      setError(null);
       return;
     }
     setError(null);
@@ -986,12 +993,16 @@ export function Composer() {
   );
 
   // Live words of on-phone speech: direction follows the words, the timer and bars follow the source.
-  const speechDir = useMemo(() => directionStyle(speechShown.full), [speechShown.full]);
+  const speechDraftText = localSpeechMode ? appendSpokenText(draft, speechShown.settled) : '';
+  const speechFullText = localSpeechMode ? appendSpokenText(draft, speechShown.full) : '';
+  const hasSpeechText = localSpeechMode && speechFullText.trim().length > 0;
+  const speechDir = useMemo(() => directionStyle(speechFullText), [speechFullText]);
   const speechLayout = speechRowLayout({ text: speechShown.full, phase: mic.phase === 'idle' ? 'handsfree' : mic.phase });
   const speechActions = speechActionRowLabels({
     phase: mic.phase === 'idle' ? 'handsfree' : mic.phase,
     localSpeechMode,
   });
+  const voiceSendEnabled = !localSpeechMode || Boolean(speechShown.full.trim() || draft.trim());
   const localDurationMs = localSpeechMode ? durationRef.current : recorderState.durationMillis;
   const rowDurationMs =
     mic.phase === 'paused' ? (localSpeechMode ? localDurationMs || mic.pausedAtMs : mic.pausedAtMs) : localDurationMs;
@@ -1186,100 +1197,113 @@ export function Composer() {
           opacity: ready ? 1 : 0.6,
         }}
       >
-        <View style={{ flexDirection: 'row', alignItems: micRowShown ? 'flex-end' : 'center', gap: 2 }}>
+        {micRowShown ? (
+          <View
+            accessible
+            accessibilityLabel={
+              mic.phase === 'paused'
+                ? `Paused, ${formatTimer(rowDurationMs)}`
+                : `Recording ${formatTimer(rowDurationMs)}`
+            }
+            style={{
+              paddingLeft: spacing.md,
+              paddingRight: spacing.md,
+              paddingTop: spacing.sm,
+            }}
+          >
+            <ScrollView
+              ref={speechScrollRef}
+              nestedScrollEnabled
+              keyboardShouldPersistTaps="handled"
+              onContentSizeChange={() => speechScrollRef.current?.scrollToEnd({ animated: false })}
+              style={{ maxHeight: SPEECH_MAX_LINES * SPEECH_LINE_HEIGHT }}
+            >
+              {hasSpeechText ? (
+                <Text
+                  accessibilityLiveRegion="polite"
+                  style={{
+                    ...typeScale.message,
+                    color: colors.ink,
+                    fontFamily:
+                      Platform.OS === 'android' ? fonts.persian : isPersianText(speechFullText) ? fonts.persian : fonts.body,
+                    writingDirection: speechDir.writingDirection,
+                    textAlign: speechDir.textAlign,
+                  }}
+                >
+                  {speechDraftText}
+                  {speechShown.open ? (
+                    <Text style={{ color: colors.ink, opacity: 0.55 }}>
+                      {speechDraftText ? ' ' : ''}
+                      {speechShown.open}
+                    </Text>
+                  ) : null}
+                </Text>
+              ) : (
+                <Text style={{ ...typeScale.message, color: colors.inkMuted }}>
+                  {mic.phase === 'paused' ? `Paused · ${formatTimer(rowDurationMs)}` : 'Listening…'}
+                </Text>
+              )}
+            </ScrollView>
+          </View>
+        ) : null}
+        <View
+          style={
+            micRowShown
+              ? {
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  paddingHorizontal: spacing.sm,
+                  paddingBottom: spacing.xs,
+                  gap: spacing.sm,
+                }
+              : { flexDirection: 'row', alignItems: 'center', gap: 2 }
+          }
+        >
           {/* Left part changes with the state; the microphone view below stays mounted
               in the same place from press to release (TASK-19C 1). */}
-          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'flex-end', gap: 2, minWidth: 0 }}>
           {micRowShown ? (
-            <View
-              accessible
-              accessibilityLabel={
-                mic.phase === 'paused'
-                  ? `Paused, ${formatTimer(rowDurationMs)}`
-                  : `Recording ${formatTimer(rowDurationMs)}`
-              }
-              style={{
-                flex: 1,
-                minWidth: 0,
-                paddingLeft: spacing.md,
-                paddingRight: spacing.xs,
-                paddingVertical: spacing.xs,
-                gap: 4,
-              }}
-            >
-              {/* Words on top, full width, with the field's normal padding (TASK-19B 7). */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexShrink: 1 }}>
               <View
-                accessible={false}
                 style={{
-                  height: speechLayout.height,
-                  justifyContent: 'flex-end',
-                  overflow: 'hidden',
+                  width: 10,
+                  height: 10,
+                  borderRadius: 5,
+                  backgroundColor: mic.phase === 'paused' ? colors.attention : colors.error,
                 }}
-              >
-                {localSpeechMode && speechShown.full ? (
-                  <Text
-                    accessibilityLiveRegion="polite"
-                    style={{
-                      ...typeScale.message,
-                      color: colors.ink,
-                      fontFamily: isPersianText(speechShown.full) ? fonts.persian : fonts.body,
-                      writingDirection: speechDir.writingDirection,
-                      textAlign: speechDir.textAlign,
-                    }}
+              />
+              {speechLayout.holdingOnly ? (
+                <Text numberOfLines={1} style={{ ...typeScale.caption, color: colors.inkMuted, flexShrink: 1 }}>
+                  {speechActions.hint}
+                </Text>
+              ) : (
+                <>
+                  <View
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                    style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 2, height: 22, width: 34 }}
                   >
-                    {speechShown.settled}
-                    {speechShown.open ? (
-                      <Text style={{ color: colors.ink, opacity: 0.55 }}>
-                        {speechShown.settled ? ' ' : ''}
-                        {speechShown.open}
-                      </Text>
-                    ) : null}
+                    {micLevelBars(localSpeechMode ? nativeLevelRef.current : recorderState.metering, levelTick).map(
+                      (value, index) => (
+                        <View
+                          key={index}
+                          style={{ width: 4, height: Math.max(3, Math.round(value * 20)), borderRadius: 2, backgroundColor: colors.accent }}
+                        />
+                      ),
+                    )}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    accessibilityLiveRegion="polite"
+                    style={{ ...typeScale.caption, color: colors.inkMuted, flexShrink: 0 }}
+                  >
+                    {formatTimer(rowDurationMs)}
                   </Text>
-                ) : (
-                  <Text numberOfLines={1} style={{ ...typeScale.message, color: colors.inkMuted }}>
-                    {mic.phase === 'paused' ? `Paused · ${formatTimer(mic.pausedAtMs)}` : 'Recording…'}
-                  </Text>
-                )}
-              </View>
-              {/* One line below: red dot and level at the left, Cancel/Done/Send at the right. */}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 28 }}>
-                <View
-                  style={{
-                    width: 10,
-                    height: 10,
-                    borderRadius: 5,
-                    backgroundColor: mic.phase === 'paused' ? colors.attention : colors.error,
-                  }}
-                />
-                {speechLayout.holdingOnly ? (
-                  <Text numberOfLines={1} style={{ ...typeScale.caption, color: colors.inkMuted, flex: 1 }}>
-                    {speechActions.hint}
-                  </Text>
-                ) : (
-                  <>
-                    <View
-                      accessibilityElementsHidden
-                      importantForAccessibility="no-hide-descendants"
-                      style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 2, height: 22, width: 34 }}
-                    >
-                      {micLevelBars(localSpeechMode ? nativeLevelRef.current : recorderState.metering, levelTick).map(
-                        (value, index) => (
-                          <View
-                            key={index}
-                            style={{ width: 4, height: Math.max(3, Math.round(value * 20)), borderRadius: 2, backgroundColor: colors.accent }}
-                          />
-                        ),
-                      )}
-                    </View>
-                    <Text numberOfLines={1} accessibilityLiveRegion="polite" style={{ ...typeScale.caption, color: colors.inkMuted }}>
-                      {formatTimer(rowDurationMs)}
-                    </Text>
-                  </>
-                )}
-              </View>
+                </>
+              )}
             </View>
           ) : (
-            <>
+            <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 2, minWidth: 0 }}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={attachMenu ? 'Close menu' : 'Add a photo, video or file'}
@@ -1439,97 +1463,83 @@ export function Composer() {
               />
             </View>
           </View>
-            </>
+            </View>
           )}
-          </View>
-          {/* This view owns the touch and never unmounts while recording (TASK-19C 1). */}
-          <View {...micPan.panHandlers} style={{ alignItems: 'center', justifyContent: 'center' }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Voice message"
-              accessibilityHint="Press and hold to record. Release to send. Slide left to cancel. Slide up for hands-free."
-              accessibilityState={{ disabled: uploading || !ready }}
-              disabled={uploading || !ready}
-              onPressIn={onMicPressIn}
-              onPressOut={onMicPressOut}
-              android_ripple={{ color: 'transparent' }}
-              style={({ pressed }) => ({
-                width: touchTarget,
-                height: touchTarget,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: uploading || !ready ? 0.4 : pressed ? 0.65 : 1,
-              })}
-            >
-              <Mic size={22} color={colors.ink} strokeWidth={1.75} />
-            </Pressable>
-          </View>
-          {micRowShown ? (
-            <>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Cancel recording"
-                onPress={() => dispatchMic({ type: 'cancel' })}
-                android_ripple={{ color: 'transparent' }}
-                style={({ pressed }) => ({
-                  minWidth: touchTarget,
-                  minHeight: touchTarget,
-                  paddingHorizontal: spacing.xs,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  opacity: pressed ? 0.65 : 1,
-                })}
-              >
-                <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold }}>
-                  Cancel
-                </Text>
-              </Pressable>
-              {micDoneShown && localSpeechMode ? (
+          <View
+            style={
+              micRowShown
+                ? { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexShrink: 0 }
+                : { flexDirection: 'row', alignItems: 'center', gap: 2 }
+            }
+          >
+            {/* This view owns the touch and never unmounts while recording (TASK-19C 1). */}
+            <View {...micPan.panHandlers} style={{ alignItems: 'center', justifyContent: 'center' }}>
+              {micRowShown ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Done"
-                  accessibilityHint="Puts the words into the message field to read and correct"
-                  onPress={() => dispatchMic({ type: 'done' })}
+                  accessibilityLabel="Stop recording"
+                  onPress={() => {
+                    if (localSpeechRef.current) dispatchMic({ type: 'done' });
+                    else dispatchMic({ type: 'cancel' });
+                  }}
                   android_ripple={{ color: 'transparent' }}
                   style={({ pressed }) => ({
-                    minWidth: touchTarget,
-                    minHeight: touchTarget,
-                    paddingHorizontal: spacing.xs,
+                    width: touchTarget,
+                    height: touchTarget,
+                    borderRadius: radii.pill,
+                    backgroundColor: colors.surfaceSage,
                     alignItems: 'center',
                     justifyContent: 'center',
                     opacity: pressed ? 0.65 : 1,
                   })}
                 >
-                  <Text style={{ ...typeScale.secondaryMedium, color: colors.ink, fontFamily: fonts.semibold }}>
-                    Done
-                  </Text>
+                  <Square size={16} color={colors.error} fill={colors.error} strokeWidth={2} />
                 </Pressable>
-              ) : null}
-              {micSendShown ? (
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Voice message"
+                  accessibilityHint="Press and hold to record. Release to send. Slide left to cancel. Slide up for hands-free."
+                  accessibilityState={{ disabled: uploading || !ready }}
+                  disabled={uploading || !ready}
+                  onPressIn={onMicPressIn}
+                  onPressOut={onMicPressOut}
+                  android_ripple={{ color: 'transparent' }}
+                  style={({ pressed }) => ({
+                    width: touchTarget,
+                    height: touchTarget,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: uploading || !ready ? 0.4 : pressed ? 0.65 : 1,
+                  })}
+                >
+                  <Mic size={22} color={colors.ink} strokeWidth={1.75} />
+                </Pressable>
+              )}
+            </View>
+            {micRowShown ? (
+              micSendShown ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Send voice message"
+                  accessibilityState={{ disabled: !voiceSendEnabled }}
+                  disabled={!voiceSendEnabled}
                   onPress={() => dispatchMic({ type: 'send' })}
                   android_ripple={{ color: 'transparent' }}
                   style={({ pressed }) => ({
-                    minWidth: touchTarget,
-                    minHeight: touchTarget,
-                    paddingHorizontal: spacing.md,
-                    marginRight: spacing.xs,
+                    width: touchTarget,
+                    height: touchTarget,
                     borderRadius: radii.pill,
                     backgroundColor: colors.primary,
                     alignItems: 'center',
                     justifyContent: 'center',
-                    opacity: pressed ? 0.8 : 1,
+                    opacity: !voiceSendEnabled ? 0.4 : pressed ? 0.8 : 1,
                   })}
                 >
-                  <Text style={{ ...typeScale.secondaryMedium, color: colors.onPrimary, fontFamily: fonts.semibold }}>
-                    Send
-                  </Text>
+                  <ArrowUp size={22} color={colors.onPrimary} strokeWidth={1.75} />
                 </Pressable>
-              ) : null}
-            </>
-          ) : canSend ? (
+              ) : null
+            ) : canSend ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Send message"
@@ -1573,6 +1583,7 @@ export function Composer() {
               <Square size={18} color={colors.onPrimary} fill={colors.onPrimary} strokeWidth={2} />
             </Pressable>
           ) : null}
+          </View>
         </View>
       </View>
     </View>

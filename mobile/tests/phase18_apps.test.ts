@@ -757,21 +757,21 @@ test('client and mock wire all 11 /api/apps endpoints and binary icons, with no 
   }
 });
 
-test('version is 1.9.2 (versionCode 42) in package.json, app.json, build.gradle and the pinned tests', () => {
+test('version is 1.9.3 (versionCode 43) in package.json, app.json, build.gradle and the pinned tests', () => {
   const pkg = JSON.parse(read('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.9.2');
+  assert.equal(pkg.version, '1.9.3');
   assert.ok('expo-image' in pkg.dependencies);
   const appJson = JSON.parse(read('app.json')) as {
     expo: { version: string; android: { versionCode: number } };
   };
-  assert.equal(appJson.expo.version, '1.9.2');
-  assert.equal(appJson.expo.android.versionCode, 42);
+  assert.equal(appJson.expo.version, '1.9.3');
+  assert.equal(appJson.expo.android.versionCode, 43);
   const gradle = read('android/app/build.gradle');
-  assert.ok(gradle.includes('versionCode 42'));
-  assert.ok(gradle.includes('versionName "1.9.2"'));
+  assert.ok(gradle.includes('versionCode 43'));
+  assert.ok(gradle.includes('versionName "1.9.3"'));
   for (const file of [
     'tests/phase19t.test.ts',
     'tests/phase19w.test.ts',
@@ -782,7 +782,7 @@ test('version is 1.9.2 (versionCode 42) in package.json, app.json, build.gradle 
     'tests/phase18_models.test.ts',
   ]) {
     const source = read(file);
-    assert.ok(source.includes('1.9.2'), `${file} pins version 1.9.2`);
-    assert.ok(source.includes('42'), `${file} pins versionCode 42`);
+    assert.ok(source.includes('1.9.3'), `${file} pins version 1.9.3`);
+    assert.ok(source.includes('43'), `${file} pins versionCode 43`);
   }
 });

@@ -3,7 +3,7 @@
 
 export const SPEECH_FONT_SIZE = 16;
 export const SPEECH_LINE_HEIGHT = 25;
-export const SPEECH_MAX_LINES = 4;
+export const SPEECH_MAX_LINES = 10;
 export const SPEECH_MIN_LINES = 1;
 /** Width used by the tests: a common phone column minus field padding. */
 export const SPEECH_DEFAULT_WIDTH = 300;
@@ -14,7 +14,7 @@ export const SPEECH_CHAR_WIDTH = 8.8;
 export interface SpeechRowLayout {
   /** Wrapped lines before the clamp (0 for empty text). */
   rawLines: number;
-  /** Lines reserved on screen: 1 to 4. */
+  /** Lines reserved on screen: 1 to 10. */
   lines: number;
   height: number;
   /** True when only the dot, the hint and Cancel show (finger still down). */
@@ -54,7 +54,7 @@ export function speechTextLines(text: string, width = SPEECH_DEFAULT_WIDTH): num
 
 /**
  * Layout of the words area and the action line. The words area starts one
- * line high and grows to four lines, newest words visible at the bottom.
+ * line high and grows to ten lines, newest words visible at the bottom.
  */
 export function speechRowLayout(input: {
   text: string;
@@ -67,27 +67,36 @@ export function speechRowLayout(input: {
   return { rawLines, lines, height: lines * SPEECH_LINE_HEIGHT, holdingOnly };
 }
 
-/** The single line below the words: dot and level left, actions right. */
+/** The single bar below the words: dot and level left, Stop and Send right. */
 export function speechActionRowLabels(input: {
   phase: 'starting' | 'holding' | 'handsfree' | 'paused';
   localSpeechMode: boolean;
-}): { showLevel: boolean; showDone: boolean; showSend: boolean; showCancel: boolean; hint: string | null } {
+}): {
+  showLevel: boolean;
+  showStop: boolean;
+  showSend: boolean;
+  showCancel: false;
+  showDone: false;
+  hint: string | null;
+} {
   const holding = input.phase === 'starting' || input.phase === 'holding';
   if (holding) {
     return {
       showLevel: false,
-      showDone: false,
+      showStop: true,
       showSend: false,
-      showCancel: true,
+      showCancel: false,
+      showDone: false,
       hint: 'Release to send. Slide up for hands-free. Slide left to cancel.',
     };
   }
   const rest = input.phase === 'handsfree' || input.phase === 'paused';
   return {
     showLevel: true,
-    showDone: rest && input.localSpeechMode,
+    showStop: true,
     showSend: rest,
-    showCancel: true,
+    showCancel: false,
+    showDone: false,
     hint: null,
   };
 }
