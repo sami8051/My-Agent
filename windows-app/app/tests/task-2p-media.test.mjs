@@ -91,7 +91,7 @@ function startFakeService() {
           send(200, { revision });
         }, 5000);
         waiters.add(waiter);
-        req.on('close', () => {
+        res.on('close', () => {
           waiters.delete(waiter);
           clearTimeout(waiter.timer);
         });

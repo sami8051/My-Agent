@@ -1,0 +1,1233 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 13ba61b..aca1ad7 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -123,6 +123,15 @@ import {
+   saveCalmPrefs,
+   validateCalmPrefsPatch,
+ } from './myagent/calm-prefs.mjs';
++import {
++  addNeverShare,
++  checkOutgoingMessage,
++  deletePerson,
++  loadPeoplePrivacy,
++  removeNeverShare,
++  savePeoplePrivacy,
++  upsertPerson,
++} from './myagent/people-privacy.mjs';
+ import { createSharedSync, STALE_MESSAGE } from './myagent/sync.mjs';
+ import { checkAppViewRect, roundAppViewArea, roundAppViewRect } from './myagent/my-apps-rect.mjs';
+ import {
+@@ -3352,6 +3361,10 @@ function calmPrefsPath() {
+   return join(app.getPath('userData'), 'calm-prefs.json');
+ }
+ 
++function peoplePrivacyPath() {
++  return join(app.getPath('userData'), 'people-privacy.json');
++}
++
+ function backupOwnerSources() {
+   return [
+     { name: 'profile', path: profileRoot },
+@@ -6336,6 +6349,73 @@ else {
+           return { ok: false, message: 'Your feedback could not be saved.' };
+         }
+       });
++      ipcMain.handle('myagent:people:get', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const store = await loadPeoplePrivacy(peoplePrivacyPath());
++        return { ok: true, store };
++      });
++      ipcMain.handle('myagent:people:savePerson', async (event, input) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const current = await loadPeoplePrivacy(peoplePrivacyPath());
++        const result = upsertPerson(current, input);
++        if (!result.ok) return { ok: false, message: result.message };
++        try {
++          const store = await savePeoplePrivacy(peoplePrivacyPath(), result.store);
++          return { ok: true, store, person: result.person };
++        } catch {
++          return { ok: false, message: 'The person could not be saved.' };
++        }
++      });
++      ipcMain.handle('myagent:people:deletePerson', async (event, id) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const current = await loadPeoplePrivacy(peoplePrivacyPath());
++        const result = deletePerson(current, id);
++        if (!result.ok) return { ok: false, message: result.message };
++        try {
++          const store = await savePeoplePrivacy(peoplePrivacyPath(), result.store);
++          return { ok: true, store };
++        } catch {
++          return { ok: false, message: 'The person could not be deleted.' };
++        }
++      });
++      ipcMain.handle('myagent:people:addNeverShare', async (event, input) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const current = await loadPeoplePrivacy(peoplePrivacyPath());
++        const result = addNeverShare(current, input);
++        if (!result.ok) return { ok: false, message: result.message };
++        try {
++          const store = await savePeoplePrivacy(peoplePrivacyPath(), result.store);
++          return { ok: true, store, entry: result.entry };
++        } catch {
++          return { ok: false, message: 'The phrase could not be added.' };
++        }
++      });
++      ipcMain.handle('myagent:people:removeNeverShare', async (event, id) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const current = await loadPeoplePrivacy(peoplePrivacyPath());
++        const result = removeNeverShare(current, id);
++        if (!result.ok) return { ok: false, message: result.message };
++        try {
++          const store = await savePeoplePrivacy(peoplePrivacyPath(), result.store);
++          return { ok: true, store };
++        } catch {
++          return { ok: false, message: 'The phrase could not be removed.' };
++        }
++      });
++      ipcMain.handle('myagent:people:checkMessage', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        const input =
++          payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
++        const store = await loadPeoplePrivacy(peoplePrivacyPath());
++        return {
++          ok: true,
++          verdict: checkOutgoingMessage({
++            recipient: input.recipient,
++            text: input.text,
++            store,
++          }),
++        };
++      });
+       ipcMain.handle('myagent:backup:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         const config = readBackupConfig(backupConfigPath());
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 4be5660..8cfcb2f 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -189,6 +189,14 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     update: (patch) => invoke('myagent:calm:update', patch),
+     feedback: (payload) => invoke('myagent:calm:feedback', payload),
+   },
++  people: {
++    get: () => invoke('myagent:people:get'),
++    savePerson: (input) => invoke('myagent:people:savePerson', input),
++    deletePerson: (id) => invoke('myagent:people:deletePerson', id),
++    addNeverShare: (input) => invoke('myagent:people:addNeverShare', input),
++    removeNeverShare: (id) => invoke('myagent:people:removeNeverShare', id),
++    checkMessage: (payload) => invoke('myagent:people:checkMessage', payload),
++  },
+ });
+ 
+ contextBridge.exposeInMainWorld('nodDesktop', {
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index 7f6412a..bf79069 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -2,6 +2,7 @@
+   "/": "Chat",
+   "/library": "Library",
+   "/search": "Search",
++  "/people": "People",
+   "/tasks": "Scheduled",
+   "/reminders": "Tasks & reminders",
+   "/apps": "Connections",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index e0ca660..aabe4ec 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -1,5 +1,5 @@
+ {
+-  "sidebar": ["/", "/search", "/library", "/tasks", "/reminders", "/apps", "/phones", "/channels", "/usage", "/vault"],
++  "sidebar": ["/", "/search", "/people", "/library", "/tasks", "/reminders", "/apps", "/phones", "/channels", "/usage", "/vault"],
+   "settings": [
+     "/settings",
+     "/settings/notifications",
+@@ -19,6 +19,7 @@
+   "workspace": [
+     "/",
+     "/search",
++    "/people",
+     "/library",
+     "/artifacts",
+     "/my-apps",
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index 7ae002f..e420951 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -4,6 +4,7 @@ import './page-title.css';
+ 
+ const subtitles: Record<string, string> = {
+   '/search': 'Find chats, files, My apps, tasks and memory in one place.',
++  '/people': 'What My Agent may tell each person.',
+   '/tasks': 'Every schedule in one place.',
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 46953ab..ec9b0cf 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -147,6 +147,14 @@ export type MyAgentDesktopBridge = {
+       title?: string;
+     }): Promise<MyAgentCalmAnswer>;
+   };
++  people?: {
++    get(): Promise<MyAgentPeopleAnswer>;
++    savePerson(input: Record<string, unknown>): Promise<MyAgentPeopleAnswer>;
++    deletePerson(id: string): Promise<MyAgentPeopleAnswer>;
++    addNeverShare(input: Record<string, unknown>): Promise<MyAgentPeopleAnswer>;
++    removeNeverShare(id: string): Promise<MyAgentPeopleAnswer>;
++    checkMessage(payload: { recipient: string; text: string }): Promise<MyAgentPeopleCheckAnswer>;
++  };
+ };
+ 
+ export type MyAgentCheckUpdate = { ok: boolean; missing?: boolean; running?: boolean; message?: string };
+@@ -402,6 +410,51 @@ export type MyAgentCalmAnswer = {
+   message?: string;
+ };
+ 
++export type MyAgentShareLevel = 'nothing' | 'basics' | 'free_times' | 'everything';
++
++export type MyAgentPerson = {
++  id: string;
++  name: string;
++  identifiers: string[];
++  level: MyAgentShareLevel;
++  notes: string;
++};
++
++export type MyAgentNeverShareEntry = {
++  id: string;
++  label: string;
++  phrase: string;
++};
++
++export type MyAgentPeopleStore = {
++  people: MyAgentPerson[];
++  neverShare: MyAgentNeverShareEntry[];
++};
++
++export type MyAgentPeopleCheckVerdict = {
++  allowed: boolean;
++  reason: 'never_share' | 'unknown_person' | 'level_nothing' | 'ok';
++  matchedNeverShare?: string[];
++  level: MyAgentShareLevel;
++  person: MyAgentPerson | null;
++  notes?: string;
++  message: string;
++};
++
++export type MyAgentPeopleAnswer = {
++  ok: boolean;
++  store?: MyAgentPeopleStore;
++  person?: MyAgentPerson;
++  entry?: MyAgentNeverShareEntry;
++  message?: string;
++};
++
++export type MyAgentPeopleCheckAnswer = {
++  ok: boolean;
++  verdict?: MyAgentPeopleCheckVerdict;
++  message?: string;
++};
++
+ export type MyAgentBackupResult = {
+   ok: boolean;
+   message?: string;
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index f370f84..a7ba128 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -5,6 +5,7 @@ const sidebarKeys: Record<string, string> = {
+   '/': '1',
+   '/library': '7',
+   '/search': '',
++  '/people': '',
+   '/tasks': '2',
+   '/reminders': '9',
+   '/apps': '3',
+diff --git a/src/web/pages/people.css b/src/web/pages/people.css
+new file mode 100644
+index 0000000..b25d733
+--- /dev/null
++++ b/src/web/pages/people.css
+@@ -0,0 +1,312 @@
++/* TASK-2V: People & Never share. Light and dark themes use the shared tokens. */
++.pp-page {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++  max-width: 880px;
++  padding-bottom: 48px;
++}
++
++.pp-notice {
++  margin: 0;
++  padding: 10px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.pp-confirm {
++  margin: 0;
++  color: var(--success);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.pp-card {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px 18px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++}
++
++.pp-card h2,
++.pp-card h3 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.pp-card-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px;
++}
++
++.pp-hint,
++.pp-empty {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.pp-form {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-end;
++  gap: 10px 12px;
++}
++
++.pp-field {
++  display: flex;
++  flex: 1 1 220px;
++  flex-direction: column;
++  gap: 5px;
++  min-width: 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++}
++
++.pp-field-grow {
++  flex: 2 1 280px;
++}
++
++.pp-field input,
++.pp-field textarea {
++  min-height: 32px;
++  padding: 6px 10px;
++  border: 1px solid var(--color-border);
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: var(--text-control);
++  line-height: 1.4;
++}
++
++.pp-field textarea {
++  resize: vertical;
++}
++
++.pp-search-field {
++  max-width: 360px;
++}
++
++.pp-primary,
++.pp-quiet,
++.pp-danger {
++  min-height: 32px;
++  padding: 0 14px;
++  border-radius: var(--control-radius);
++  font: inherit;
++  font-size: var(--text-control);
++  font-weight: 500;
++  cursor: pointer;
++}
++
++.pp-primary {
++  border: 1px solid var(--primary);
++  background: var(--primary);
++  color: var(--primary-foreground);
++}
++
++.pp-primary:hover:not(:disabled) {
++  background: var(--primary-hover);
++}
++
++.pp-quiet {
++  border: 1px solid var(--color-border);
++  background: var(--color-bg-page);
++  color: var(--color-text);
++}
++
++.pp-quiet:hover:not(:disabled) {
++  background: var(--control-hover);
++}
++
++.pp-danger {
++  border: 1px solid var(--destructive);
++  background: var(--color-bg-page);
++  color: var(--destructive);
++}
++
++.pp-primary:disabled,
++.pp-quiet:disabled,
++.pp-danger:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++
++.pp-primary:focus-visible,
++.pp-quiet:focus-visible,
++.pp-danger:focus-visible,
++.pp-field input:focus-visible,
++.pp-field textarea:focus-visible,
++.pp-level input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.pp-list {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.pp-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px 12px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.pp-row-copy {
++  display: flex;
++  flex: 1 1 180px;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.pp-row-title {
++  color: var(--color-text);
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.pp-row-sub {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.pp-badge {
++  display: inline-flex;
++  align-items: center;
++  min-height: 24px;
++  padding: 2px 10px;
++  border: 1px solid var(--color-border);
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.3;
++}
++
++.pp-editor {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.pp-levels {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  border: 0;
++}
++
++.pp-levels legend {
++  margin-bottom: 6px;
++  padding: 0;
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++}
++
++.pp-level {
++  display: flex;
++  align-items: flex-start;
++  gap: 8px;
++  padding: 8px 10px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 10px;
++  background: var(--color-bg-raised);
++  cursor: pointer;
++}
++
++.pp-level-copy {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
++.pp-level-label {
++  color: var(--color-text);
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.pp-level-hint {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++}
++
++.pp-editor-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px 10px;
++}
++
++.pp-verdict {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  padding: 12px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.pp-verdict-head {
++  margin: 0;
++  font-size: 13px;
++  font-weight: 600;
++  line-height: 1.45;
++}
++
++.pp-verdict-head.is-allow {
++  color: var(--success);
++}
++
++.pp-verdict-head.is-block {
++  color: var(--error);
++}
++
++.pp-verdict-line {
++  margin: 0;
++  color: var(--color-text);
++  font-size: 13px;
++  line-height: 1.5;
++  overflow-wrap: anywhere;
++}
+diff --git a/src/web/pages/people.tsx b/src/web/pages/people.tsx
+new file mode 100644
+index 0000000..f2e96fa
+--- /dev/null
++++ b/src/web/pages/people.tsx
+@@ -0,0 +1,639 @@
++// TASK-2V: People & Never share.
++// Only the owner can change these rules. Never share always comes first,
++// before any person's sharing level. Nothing is the default for every person.
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { Notice } from '../ui/ui';
++import type {
++  MyAgentNeverShareEntry,
++  MyAgentPeopleAnswer,
++  MyAgentPeopleCheckAnswer,
++  MyAgentPeopleCheckVerdict,
++  MyAgentPeopleStore,
++  MyAgentPerson,
++  MyAgentShareLevel,
++} from '../lib/myagent-desktop';
++import './people.css';
++
++type PeopleBridgeApi = {
++  get(): Promise<MyAgentPeopleAnswer>;
++  savePerson(input: Record<string, unknown>): Promise<MyAgentPeopleAnswer>;
++  deletePerson(id: string): Promise<MyAgentPeopleAnswer>;
++  addNeverShare(input: Record<string, unknown>): Promise<MyAgentPeopleAnswer>;
++  removeNeverShare(id: string): Promise<MyAgentPeopleAnswer>;
++  checkMessage(payload: { recipient: string; text: string }): Promise<MyAgentPeopleCheckAnswer>;
++};
++
++type PeopleResult = MyAgentPeopleAnswer & MyAgentPeopleCheckAnswer;
++
++async function peopleRun(
++  call: (bridge: PeopleBridgeApi) => Promise<unknown>,
++  fallback: string,
++): Promise<PeopleResult> {
++  const bridge = (window as unknown as { myAgentDesktop?: { people?: PeopleBridgeApi } })
++    .myAgentDesktop?.people;
++  if (!bridge) return { ok: false, message: 'People rules are not available in this window.' };
++  try {
++    const answer = await call(bridge);
++    return answer && typeof answer === 'object'
++      ? (answer as PeopleResult)
++      : { ok: false, message: fallback };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : fallback,
++    };
++  }
++}
++
++const myAgentPeopleGet = () =>
++  peopleRun((bridge) => bridge.get(), 'The people rules could not be read.');
++const myAgentPeopleSavePerson = (input: Record<string, unknown>) =>
++  peopleRun((bridge) => bridge.savePerson(input), 'The person could not be saved.');
++const myAgentPeopleDeletePerson = (id: string) =>
++  peopleRun((bridge) => bridge.deletePerson(id), 'The person could not be deleted.');
++const myAgentPeopleAddNeverShare = (input: Record<string, unknown>) =>
++  peopleRun((bridge) => bridge.addNeverShare(input), 'The phrase could not be added.');
++const myAgentPeopleRemoveNeverShare = (id: string) =>
++  peopleRun((bridge) => bridge.removeNeverShare(id), 'The phrase could not be removed.');
++const myAgentPeopleCheckMessage = (payload: { recipient: string; text: string }) =>
++  peopleRun((bridge) => bridge.checkMessage(payload), 'The message could not be checked.');
++
++const LEVELS: Array<{ value: MyAgentShareLevel; label: string; hint: string }> = [
++  { value: 'nothing', label: 'Nothing', hint: 'Share nothing. This is the default.' },
++  { value: 'basics', label: 'Basics', hint: 'Share only general basics.' },
++  { value: 'free_times', label: 'Free times', hint: 'Share free times and plans.' },
++  { value: 'everything', label: 'Everything', hint: 'Share all except Never share.' },
++];
++
++const LEVEL_LABELS: Record<MyAgentShareLevel, string> = {
++  nothing: 'Nothing',
++  basics: 'Basics',
++  free_times: 'Free times',
++  everything: 'Everything',
++};
++
++const EMPTY_STORE: MyAgentPeopleStore = { people: [], neverShare: [] };
++
++type PersonDraft = {
++  id: string;
++  name: string;
++  identifiers: string;
++  level: MyAgentShareLevel;
++  notes: string;
++};
++
++const EMPTY_DRAFT: PersonDraft = {
++  id: '',
++  name: '',
++  identifiers: '',
++  level: 'nothing',
++  notes: '',
++};
++
++function fold(value: string): string {
++  return value
++    .normalize('NFKC')
++    .toLowerCase()
++    .replace(/[\u064A\u0649]/g, '\u06CC')
++    .replace(/\u0643/g, '\u06A9')
++    .trim();
++}
++
++function splitIdentifiers(value: string): string[] {
++  const seen = new Set<string>();
++  const list: string[] = [];
++  for (const part of value.split(/[,\n]/)) {
++    const item = part.trim();
++    if (!item) continue;
++    const key = fold(item);
++    if (seen.has(key)) continue;
++    seen.add(key);
++    list.push(item);
++  }
++  return list;
++}
++
++export function PeoplePage() {
++  const [loaded, setLoaded] = useState(false);
++  const [store, setStore] = useState<MyAgentPeopleStore>(EMPTY_STORE);
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [phrase, setPhrase] = useState('');
++  const [phraseLabel, setPhraseLabel] = useState('');
++  const [search, setSearch] = useState('');
++  const [draft, setDraft] = useState<PersonDraft | null>(null);
++  const [confirmDelete, setConfirmDelete] = useState(false);
++  const [testRecipient, setTestRecipient] = useState('');
++  const [testText, setTestText] = useState('');
++  const [verdict, setVerdict] = useState<MyAgentPeopleCheckVerdict | null>(null);
++  const [checkError, setCheckError] = useState('');
++  const mounted = useRef(true);
++
++  useEffect(
++    () => () => {
++      mounted.current = false;
++    },
++    [],
++  );
++
++  const applyStore = useCallback((next: MyAgentPeopleStore | undefined) => {
++    if (next) setStore(next);
++  }, []);
++
++  const load = useCallback(async () => {
++    const answer = await myAgentPeopleGet();
++    if (!mounted.current) return;
++    if (!answer.ok || !answer.store) {
++      setError(answer.message || 'The people rules could not be read.');
++      setLoaded(true);
++      return;
++    }
++    applyStore(answer.store);
++    setLoaded(true);
++  }, [applyStore]);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  useEffect(() => {
++    if (!loaded) return;
++    const recipient = testRecipient.trim();
++    const text = testText.trim();
++    if (!recipient && !text) {
++      setVerdict(null);
++      setCheckError('');
++      return;
++    }
++    const timer = window.setTimeout(async () => {
++      const answer = await myAgentPeopleCheckMessage({ recipient, text });
++      if (!mounted.current) return;
++      if (!answer.ok || !answer.verdict) {
++        setVerdict(null);
++        setCheckError(answer.message || 'The message could not be checked.');
++        return;
++      }
++      setCheckError('');
++      setVerdict(answer.verdict);
++    }, 220);
++    return () => window.clearTimeout(timer);
++  }, [loaded, testRecipient, testText]);
++
++  async function addPhrase(event: { preventDefault(): void }) {
++    event.preventDefault();
++    if (busy) return;
++    const trimmed = phrase.trim();
++    if (trimmed.length < 2) {
++      setError('A Never share phrase needs at least 2 characters.');
++      setNotice('');
++      return;
++    }
++    setBusy('never-add');
++    setError('');
++    setNotice('');
++    const input: Record<string, unknown> = { phrase: trimmed };
++    if (phraseLabel.trim()) input.label = phraseLabel.trim();
++    const answer = await myAgentPeopleAddNeverShare(input);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The phrase could not be added.');
++      return;
++    }
++    applyStore(answer.store);
++    setPhrase('');
++    setPhraseLabel('');
++    setNotice('The phrase is on the Never share list.');
++  }
++
++  async function removePhrase(entry: MyAgentNeverShareEntry) {
++    if (busy) return;
++    setBusy(`never-remove:${entry.id}`);
++    setError('');
++    setNotice('');
++    const answer = await myAgentPeopleRemoveNeverShare(entry.id);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The phrase could not be removed.');
++      return;
++    }
++    applyStore(answer.store);
++    setNotice('The phrase is removed from the Never share list.');
++  }
++
++  function openAddPerson() {
++    setDraft({ ...EMPTY_DRAFT });
++    setConfirmDelete(false);
++    setError('');
++    setNotice('');
++  }
++
++  function openEditPerson(person: MyAgentPerson) {
++    setDraft({
++      id: person.id,
++      name: person.name,
++      identifiers: person.identifiers.join(', '),
++      level: person.level,
++      notes: person.notes,
++    });
++    setConfirmDelete(false);
++    setError('');
++    setNotice('');
++  }
++
++  async function saveDraft(event: { preventDefault(): void }) {
++    event.preventDefault();
++    if (!draft || busy) return;
++    if (!draft.name.trim()) {
++      setError('A person needs a name.');
++      setNotice('');
++      return;
++    }
++    setBusy(draft.id ? 'person-edit' : 'person-add');
++    setError('');
++    setNotice('');
++    const input: Record<string, unknown> = {
++      name: draft.name.trim(),
++      identifiers: splitIdentifiers(draft.identifiers),
++      level: draft.level,
++      notes: draft.notes.trim(),
++    };
++    if (draft.id) input.id = draft.id;
++    const answer = await myAgentPeopleSavePerson(input);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The person could not be saved.');
++      return;
++    }
++    applyStore(answer.store);
++    setDraft(null);
++    setConfirmDelete(false);
++    setNotice(draft.id ? 'The person is saved.' : 'The person is added.');
++  }
++
++  async function removePerson(id: string) {
++    if (busy) return;
++    setBusy('person-delete');
++    setError('');
++    setNotice('');
++    const answer = await myAgentPeopleDeletePerson(id);
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message || 'The person could not be deleted.');
++      return;
++    }
++    applyStore(answer.store);
++    setDraft(null);
++    setConfirmDelete(false);
++    setNotice('The person is deleted.');
++  }
++
++  const query = fold(search);
++  const filteredPeople = query
++    ? store.people.filter(
++        (person) =>
++          fold(person.name).includes(query) ||
++          person.identifiers.some((identifier) => fold(identifier).includes(query)),
++      )
++    : store.people;
++
++  return (
++    <section className="pp-page" aria-label="People & Never share">
++      <p className="pp-notice" role="note">
++        Only you can change these rules. My Agent cannot edit them. Never share always comes first.
++      </p>
++
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && (
++        <p className="pp-confirm" role="status" aria-live="polite" dir="auto">
++          {notice}
++        </p>
++      )}
++
++      <section className="pp-card" aria-labelledby="pp-never-heading">
++        <h2 id="pp-never-heading">Never share</h2>
++        <p className="pp-hint">
++          Nothing on this list is ever included in a message, even for Everything.
++        </p>
++        <form className="pp-form pp-never-form" onSubmit={addPhrase}>
++          <label className="pp-field pp-field-grow">
++            <span>Phrase or topic</span>
++            <input
++              type="text"
++              dir="auto"
++              maxLength={200}
++              autoComplete="off"
++              spellCheck={false}
++              placeholder="For example: the new job"
++              value={phrase}
++              disabled={busy !== null}
++              onChange={(event) => setPhrase(event.target.value)}
++            />
++          </label>
++          <label className="pp-field">
++            <span>Short label (optional)</span>
++            <input
++              type="text"
++              dir="auto"
++              maxLength={120}
++              autoComplete="off"
++              spellCheck={false}
++              placeholder="Uses the phrase"
++              value={phraseLabel}
++              disabled={busy !== null}
++              onChange={(event) => setPhraseLabel(event.target.value)}
++            />
++          </label>
++          <button
++            type="submit"
++            className="pp-primary"
++            disabled={busy !== null || phrase.trim().length < 2}
++          >
++            Add to Never share
++          </button>
++        </form>
++        {store.neverShare.length === 0 ? (
++          <p className="pp-empty">No Never share phrases yet.</p>
++        ) : (
++          <ul className="pp-list pp-never-list" aria-label="Never share phrases">
++            {store.neverShare.map((entry) => (
++              <li key={entry.id} className="pp-row">
++                <div className="pp-row-copy">
++                  <span className="pp-row-title" dir="auto">
++                    {entry.label}
++                  </span>
++                  {entry.label !== entry.phrase && (
++                    <span className="pp-row-sub" dir="auto">
++                      {entry.phrase}
++                    </span>
++                  )}
++                </div>
++                <button
++                  type="button"
++                  className="pp-quiet"
++                  aria-label={`Remove ${entry.label} from Never share`}
++                  disabled={busy !== null}
++                  onClick={() => void removePhrase(entry)}
++                >
++                  Remove
++                </button>
++              </li>
++            ))}
++          </ul>
++        )}
++      </section>
++
++      <section className="pp-card" aria-labelledby="pp-people-heading">
++        <div className="pp-card-head">
++          <h2 id="pp-people-heading">People</h2>
++          <button
++            type="button"
++            className="pp-primary"
++            disabled={busy !== null || !loaded}
++            onClick={openAddPerson}
++          >
++            Add person
++          </button>
++        </div>
++        <p className="pp-hint">
++          New and unknown people start at Nothing. Open a person to edit their rule.
++        </p>
++
++        <label className="pp-field pp-search-field">
++          <span>Find a person</span>
++          <input
++            type="search"
++            dir="auto"
++            aria-label="Find a person"
++            placeholder="Name, email or handle"
++            maxLength={120}
++            autoComplete="off"
++            spellCheck={false}
++            value={search}
++            onChange={(event) => setSearch(event.target.value)}
++          />
++        </label>
++
++        {!loaded ? (
++          <p className="pp-empty">Loading people…</p>
++        ) : filteredPeople.length === 0 ? (
++          <p className="pp-empty" dir="auto">
++            {store.people.length === 0
++              ? 'No people yet. Add a person to choose what My Agent may tell them.'
++              : 'No person matches this search.'}
++          </p>
++        ) : (
++          <ul className="pp-list" aria-label="People">
++            {filteredPeople.map((person) => (
++              <li key={person.id} className="pp-row">
++                <div className="pp-row-copy">
++                  <span className="pp-row-title" dir="auto">
++                    {person.name}
++                  </span>
++                  {person.identifiers.length > 0 && (
++                    <span className="pp-row-sub" dir="auto">
++                      {person.identifiers.join(', ')}
++                    </span>
++                  )}
++                </div>
++                <span className="pp-badge">{LEVEL_LABELS[person.level]}</span>
++                <button
++                  type="button"
++                  className="pp-quiet"
++                  aria-label={`Edit ${person.name}`}
++                  disabled={busy !== null}
++                  onClick={() => openEditPerson(person)}
++                >
++                  Edit
++                </button>
++              </li>
++            ))}
++          </ul>
++        )}
++
++        {draft && (
++          <form className="pp-editor" onSubmit={saveDraft} aria-label="Person details">
++            <h3>{draft.id ? 'Edit person' : 'New person'}</h3>
++            <label className="pp-field">
++              <span>Name</span>
++              <input
++                type="text"
++                dir="auto"
++                maxLength={120}
++                autoComplete="off"
++                spellCheck={false}
++                value={draft.name}
++                disabled={busy !== null}
++                onChange={(event) => setDraft({ ...draft, name: event.target.value })}
++              />
++            </label>
++            <fieldset className="pp-levels">
++              <legend>What My Agent may tell them</legend>
++              {LEVELS.map((choice) => (
++                <label key={choice.value} className="pp-level">
++                  <input
++                    type="radio"
++                    name="people-share-level"
++                    value={choice.value}
++                    checked={draft.level === choice.value}
++                    disabled={busy !== null}
++                    onChange={() => setDraft({ ...draft, level: choice.value })}
++                  />
++                  <span className="pp-level-copy">
++                    <span className="pp-level-label">{choice.label}</span>
++                    <span className="pp-level-hint">{choice.hint}</span>
++                  </span>
++                </label>
++              ))}
++            </fieldset>
++            <label className="pp-field">
++              <span>Identifiers (emails, handles, phone labels)</span>
++              <input
++                type="text"
++                dir="auto"
++                maxLength={400}
++                autoComplete="off"
++                spellCheck={false}
++                placeholder="Separate with commas"
++                value={draft.identifiers}
++                disabled={busy !== null}
++                onChange={(event) => setDraft({ ...draft, identifiers: event.target.value })}
++              />
++            </label>
++            <label className="pp-field">
++              <span>Private notes</span>
++              <textarea
++                dir="auto"
++                rows={3}
++                maxLength={1000}
++                placeholder="For example: Do not mention the new job"
++                value={draft.notes}
++                disabled={busy !== null}
++                onChange={(event) => setDraft({ ...draft, notes: event.target.value })}
++              />
++            </label>
++            <div className="pp-editor-actions">
++              <button type="submit" className="pp-primary" disabled={busy !== null}>
++                Save person
++              </button>
++              <button
++                type="button"
++                className="pp-quiet"
++                disabled={busy !== null}
++                onClick={() => {
++                  setDraft(null);
++                  setConfirmDelete(false);
++                }}
++              >
++                Cancel
++              </button>
++              {draft.id && !confirmDelete && (
++                <button
++                  type="button"
++                  className="pp-danger"
++                  disabled={busy !== null}
++                  onClick={() => setConfirmDelete(true)}
++                >
++                  Delete person
++                </button>
++              )}
++              {draft.id && confirmDelete && (
++                <>
++                  <button
++                    type="button"
++                    className="pp-danger"
++                    disabled={busy !== null}
++                    onClick={() => void removePerson(draft.id)}
++                  >
++                    Confirm delete
++                  </button>
++                  <button
++                    type="button"
++                    className="pp-quiet"
++                    disabled={busy !== null}
++                    onClick={() => setConfirmDelete(false)}
++                  >
++                    Keep person
++                  </button>
++                </>
++              )}
++            </div>
++          </form>
++        )}
++      </section>
++
++      <section className="pp-card" aria-labelledby="pp-check-heading">
++        <h2 id="pp-check-heading">Check a message</h2>
++        <p className="pp-hint">
++          Type a recipient and a message. The check runs Never share first, then the level.
++        </p>
++        <label className="pp-field">
++          <span>Recipient</span>
++          <input
++            type="text"
++            dir="auto"
++            maxLength={120}
++            autoComplete="off"
++            spellCheck={false}
++            placeholder="Name, email or handle"
++            value={testRecipient}
++            onChange={(event) => setTestRecipient(event.target.value)}
++          />
++        </label>
++        <label className="pp-field">
++          <span>Sample message</span>
++          <textarea
++            dir="auto"
++            rows={3}
++            maxLength={2000}
++            placeholder="Write the message you want to check"
++            value={testText}
++            onChange={(event) => setTestText(event.target.value)}
++          />
++        </label>
++        {checkError && <Notice kind="error">{checkError}</Notice>}
++        <div className="pp-verdict" role="status" aria-live="polite">
++          {!testRecipient.trim() && !testText.trim() ? (
++            <p className="pp-empty">Type a recipient or a message to check it.</p>
++          ) : verdict ? (
++            <>
++              <p className={`pp-verdict-head ${verdict.allowed ? 'is-allow' : 'is-block'}`}>
++                {verdict.allowed ? 'Allowed' : 'Blocked'} - {verdict.message}
++              </p>
++              <p className="pp-verdict-line">
++                Sharing level: <strong>{LEVEL_LABELS[verdict.level]}</strong>
++                {verdict.person ? (
++                  <>
++                    {' '}
++                    for <span dir="auto">{verdict.person.name}</span>
++                  </>
++                ) : (
++                  ' (no person matched)'
++                )}
++              </p>
++              {verdict.reason === 'never_share' && verdict.matchedNeverShare && (
++                <p className="pp-verdict-line" dir="auto">
++                  Matched Never share:{' '}
++                  <strong>{verdict.matchedNeverShare.join(', ')}</strong>
++                </p>
++              )}
++              {verdict.notes && verdict.notes.trim() && (
++                <p className="pp-verdict-line" dir="auto">
++                  Person note: <strong>{verdict.notes}</strong>
++                </p>
++              )}
++            </>
++          ) : (
++            <p className="pp-empty">Checking…</p>
++          )}
++        </div>
++      </section>
++    </section>
++  );
++}
++
++export default PeoplePage;
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index 0988f24..27b78b7 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -50,6 +50,7 @@ const TasksReminders = lazy(() =>
+ const SearchPage = lazy(() =>
+   import('./pages/search').then((m) => ({ default: m.SearchPage })),
+ );
++const PeoplePage = lazy(() => import('./pages/people'));
+ const BackupSettings = lazy(() =>
+   import('./pages/backup').then((m) => ({ default: m.BackupSettings })),
+ );
+@@ -436,6 +437,7 @@ export default function WorkspaceView({
+                   )}
+                   {path === '/phones' && <Phones />}
+                   {path === '/search' && <SearchPage />}
++                  {path === '/people' && <PeoplePage />}
+                   {path === '/reminders' && <TasksReminders />}
+                   {path === '/settings/backup' && <BackupSettings />}
+                   {path === '/settings/quick-bar' && <QuickBarSettings />}

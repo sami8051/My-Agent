@@ -445,11 +445,21 @@ function formatStamp(date) {
 }
 
 function nextBackupPath(destDir, now) {
+  let existing = [];
+  try {
+    existing = readdirSync(destDir).filter(
+      (name) => name.startsWith('my-agent-backup-') && name.endsWith(BACKUP_EXTENSION),
+    );
+  } catch {
+    existing = [];
+  }
+  // Never reuse a pruned name inside the same second: stay after the newest file.
+  const newest = existing.sort().at(-1) ?? '';
   let stampDate = new Date(now.getTime());
   for (let step = 0; step < 86400; step += 1) {
     const name = `my-agent-backup-${formatStamp(stampDate)}${BACKUP_EXTENSION}`;
     const target = join(destDir, name);
-    if (!existsSync(target)) return { name, path: target };
+    if (name > newest && !existsSync(target)) return { name, path: target };
     stampDate = new Date(stampDate.getTime() + 1000);
   }
   return null;
