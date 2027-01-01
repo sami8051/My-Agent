@@ -4,7 +4,17 @@ import { Stack, router, usePathname } from 'expo-router';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Notifications from 'expo-notifications';
 import '../notifications/background';
-import { claimNotificationResponseToken, handleReminderNotificationResponse } from '../notifications';
+import {
+  claimNotificationResponseToken,
+  handleMessageOrApprovalNotificationResponse,
+  handleReminderNotificationResponse,
+} from '../notifications';
+import {
+  ACTION_APPROVE,
+  ACTION_DENY,
+  ACTION_OPEN,
+  ACTION_REPLY,
+} from '../lib/notif-reply.ts';
 import { notificationResponseToken } from '../lib/reminder-press.ts';
 import { paymentRequestIdFromLink } from '../lib/payments.ts';
 import {
@@ -188,11 +198,25 @@ function NotificationTaps() {
       const data = (request.content.data ?? {}) as Record<string, unknown>;
       const actionIdentifier = response.actionIdentifier;
       if (actionIdentifier && actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) {
-        // A notification button (Done, In 1 hour, Tomorrow): handled without opening the app.
+        // A notification button (Done, In 1 hour, Tomorrow, Reply, Approve, Don't, Open).
         const token = notificationResponseToken(request.identifier, actionIdentifier, response.notification.date);
         void (async () => {
+          if (
+            actionIdentifier === ACTION_REPLY ||
+            actionIdentifier === ACTION_APPROVE ||
+            actionIdentifier === ACTION_DENY
+          ) {
+            // The reply/approval handler has its own token dedupe.
+            await handleMessageOrApprovalNotificationResponse(response).catch(() => undefined);
+            await Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+            return;
+          }
           if (!(await claimNotificationResponseToken(token))) return;
-          await handleReminderNotificationResponse(response).catch(() => undefined);
+          if (actionIdentifier === ACTION_OPEN) {
+            routeTap(data);
+          } else {
+            await handleReminderNotificationResponse(response).catch(() => undefined);
+          }
           await Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
         })();
         return;

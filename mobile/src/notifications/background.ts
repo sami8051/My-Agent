@@ -7,6 +7,7 @@ import { BackgroundTaskResult } from 'expo-background-task';
 import {
   BACKGROUND_TASK_NAME,
   REMINDER_ACTIONS_TASK,
+  handleMessageOrApprovalNotificationResponse,
   handleReminderNotificationResponse,
   rescheduleNotificationsForTimeChange,
   syncNotifications,
@@ -41,7 +42,9 @@ TaskManager.defineTask(REMINDER_ACTIONS_TASK, async ({ data, error }) => {
       await rescheduleNotificationsForTimeChange();
       return;
     }
-    await handleReminderNotificationResponse(data as Notifications.NotificationResponse);
+    const response = data as Notifications.NotificationResponse;
+    const handled = await handleMessageOrApprovalNotificationResponse(response);
+    if (!handled) await handleReminderNotificationResponse(response);
   } catch {
     // The button press is remembered in the queue before anything else can fail.
   }

@@ -9,7 +9,7 @@ import * as TaskManager from 'expo-task-manager';
 
 import { createClientFor, MyAppsError } from '../api/client';
 import { getSession, loadSession } from '../api/session';
-import type { AppState as NodState, Bot, Message } from '../api/types';
+import type { AppState as NodState, Bot, Message, MessageApproval } from '../api/types';
 import type { MyAppReminder } from '../lib/my-apps-api';
 import {
   chooseReminderDiff,
@@ -39,7 +39,23 @@ import {
   REMINDER_CATEGORY,
 } from '../lib/reminder-actions.ts';
 import { localTimeKey, planAllRings, type FullReminder } from '../lib/reminders-plan.ts';
-import { planReminderPress, type PressScheduledEntry } from '../lib/reminder-press.ts';
+import { notificationResponseToken, planReminderPress, type PressScheduledEntry } from '../lib/reminder-press.ts';
+import {
+  ACTION_APPROVE,
+  ACTION_DENY,
+  ACTION_REPLY,
+  APPROVAL_ACTION_CATEGORY,
+  APPROVAL_CHANGED_REFUSAL,
+  APPROVAL_OPEN_ONLY_CATEGORY,
+  MESSAGE_REPLY_CATEGORY,
+  classifyApprovalForNotification,
+  validateApprovalStillCurrent,
+  validateInlineReply,
+  type ApprovalClassification,
+  type ApprovalNotificationInput,
+  type LiveApproval,
+} from '../lib/notif-reply.ts';
+import { buildApprovalPayload, buildMessagePayload } from '../lib/payloads';
 import {
   MESSAGE_CHANNEL,
   REMINDER_CHANNEL,
@@ -128,6 +144,29 @@ export function configureNotifications(): void {
     { identifier: 'done', buttonTitle: 'Done', options: { opensAppToForeground: false } },
     { identifier: 'in-hour', buttonTitle: 'In 1 hour', options: { opensAppToForeground: false } },
     { identifier: 'tomorrow', buttonTitle: 'Tomorrow', options: { opensAppToForeground: false } },
+  ]).catch(() => undefined);
+  void Notifications.setNotificationCategoryAsync(MESSAGE_REPLY_CATEGORY, [
+    {
+      identifier: ACTION_REPLY,
+      buttonTitle: 'Reply',
+      textInput: { submitButtonTitle: 'Send', placeholder: 'Reply…' },
+      options: { opensAppToForeground: false },
+    },
+  ]).catch(() => undefined);
+  void Notifications.setNotificationCategoryAsync(APPROVAL_ACTION_CATEGORY, [
+    {
+      identifier: ACTION_APPROVE,
+      buttonTitle: 'Approve',
+      options: { opensAppToForeground: false, isAuthenticationRequired: true },
+    },
+    {
+      identifier: ACTION_DENY,
+      buttonTitle: "Don't",
+      options: { opensAppToForeground: false, isDestructive: true },
+    },
+  ]).catch(() => undefined);
+  void Notifications.setNotificationCategoryAsync(APPROVAL_OPEN_ONLY_CATEGORY, [
+    { identifier: 'open', buttonTitle: 'Open', options: { opensAppToForeground: true } },
   ]).catch(() => undefined);
   void Notifications.registerTaskAsync(REMINDER_ACTIONS_TASK).catch(() => undefined);
   if (Platform.OS === 'android') {
@@ -656,6 +695,132 @@ export async function handleReminderNotificationResponse(response: Notifications
   }
 }
 
+async function postPlainNotification(identifier: string, body: string): Promise<void> {
+  await Notifications.cancelScheduledNotificationAsync(identifier).catch(() => undefined);
+  await Notifications.scheduleNotificationAsync({
+    identifier,
+    content: {
+      title: 'My Agent',
+      body,
+      sound: 'default',
+      data: { kind: 'notice' },
+    },
+    trigger: null,
+  }).catch(() => undefined);
+}
+
+/**
+ * Reply, Approve or Don't from a message or approval notification.
+ * Approve/Don't re-checks the live server state before it submits anything.
+ */
+export async function handleMessageOrApprovalNotificationResponse(
+  response: Notifications.NotificationResponse,
+): Promise<boolean> {
+  const actionIdentifier = response?.actionIdentifier;
+  if (
+    actionIdentifier !== ACTION_REPLY &&
+    actionIdentifier !== ACTION_APPROVE &&
+    actionIdentifier !== ACTION_DENY
+  ) {
+    return false;
+  }
+  const request = response.notification?.request;
+  if (!request) return false;
+  const identifier = request.identifier;
+  const data = (request.content?.data ?? {}) as Record<string, unknown>;
+  const chat = typeof data.chat === 'string' && data.chat ? data.chat : 'main';
+  const botId =
+    typeof data.botId === 'string' && data.botId
+      ? data.botId
+      : chat.startsWith('bot:')
+        ? chat.slice(4)
+        : null;
+  const messageId = typeof data.messageId === 'string' ? data.messageId : '';
+  const token = notificationResponseToken(
+    identifier,
+    actionIdentifier,
+    response.notification?.date ?? '',
+  );
+  if (!(await claimNotificationResponseToken(token))) return true;
+  try {
+    let session = getSession();
+    if (!session) {
+      await loadSession().catch(() => null);
+      session = getSession();
+    }
+    if (!session) return true;
+    const api = createClientFor(session.baseUrl, session.token);
+    if (actionIdentifier === ACTION_REPLY) {
+      const reply = validateInlineReply(response.userText);
+      if (!reply.ok) return true;
+      try {
+        const state = await api.getState();
+        const payload = buildMessagePayload(
+          { text: reply.text, threadId: state.threadId, botId: botId ?? undefined },
+          uuidv4(),
+        );
+        await api.postMessage(payload);
+        await Notifications.dismissNotificationAsync(identifier).catch(() => undefined);
+        if (messageId) await markChatSeenInApp(chat, messageId);
+      } catch {
+        await postPlainNotification(
+          `myagent-reply-error:${chat}`,
+          'Could not send reply. Open My Agent to try again.',
+        );
+      }
+      return true;
+    }
+    const approvalId = typeof data.approvalId === 'string' ? data.approvalId : '';
+    const expectedFingerprint =
+      typeof data.approvalFingerprint === 'string' ? data.approvalFingerprint : '';
+    const refuse = async () => {
+      await Notifications.dismissNotificationAsync(identifier).catch(() => undefined);
+      await Notifications.cancelScheduledNotificationAsync(identifier).catch(() => undefined);
+      await postPlainNotification(`myagent-approval-refused:${chat}`, APPROVAL_CHANGED_REFUSAL);
+    };
+    try {
+      const state = await api.getState();
+      let messages: Message[] = Array.isArray(state.messages) ? state.messages : [];
+      if (botId) {
+        const page = await api.getBotMessages(botId).catch(() => null);
+        if (page?.messages?.length) messages = [...messages, ...page.messages];
+      }
+      const liveApprovals = approvalInputsFromMessages(messages);
+      const valid = validateApprovalStillCurrent({
+        expectedId: approvalId,
+        expectedFingerprint,
+        liveApprovals,
+      });
+      if (!valid.ok) {
+        await refuse();
+        return true;
+      }
+      const liveMessage = messages.find((message) => message.approval?.id === approvalId);
+      if (!liveMessage) {
+        await refuse();
+        return true;
+      }
+      const payload = buildApprovalPayload({
+        message: liveMessage,
+        approved: actionIdentifier === ACTION_APPROVE,
+        threadId: state.threadId,
+        clientMessageId: uuidv4(),
+        botId: botId ?? undefined,
+      });
+      await api.postMessage(payload);
+      await Notifications.dismissNotificationAsync(identifier).catch(() => undefined);
+    } catch {
+      await postPlainNotification(
+        `myagent-approval-error:${chat}`,
+        'Could not send your answer. Open My Agent to try again.',
+      );
+    }
+    return true;
+  } finally {
+    await Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+  }
+}
+
 /** One notification for a made picture or video that took over 20 seconds, when the app is not in front. */
 async function syncJobNotifications(
   api: ReturnType<typeof createClientFor>,
@@ -703,6 +868,78 @@ async function syncJobNotifications(
     if (job.status === 'done' || job.status === 'failed' || job.status === 'stopped') notified.add(job.id);
   }
   if (stillCurrent()) await safeSet(JOB_NOTIFIED_KEY, JSON.stringify([...notified].slice(-200)));
+}
+
+function approvalFieldsText(approval: MessageApproval): string {
+  const pieces: string[] = [];
+  const body = typeof approval.body === 'string' ? approval.body.trim() : '';
+  if (body) pieces.push(body);
+  for (const field of approval.fields ?? []) {
+    const label = typeof field?.label === 'string' ? field.label.trim() : '';
+    const value = typeof field?.value === 'string' ? field.value.trim() : '';
+    if (label || value) pieces.push(label && value ? `${label}: ${value}` : label || value);
+  }
+  return pieces.join('\n');
+}
+
+function approvalToNotificationInput(approval: MessageApproval): ApprovalNotificationInput {
+  const revision = (approval as MessageApproval & { revision?: string | number }).revision;
+  return {
+    id: approval.id,
+    title: approval.title,
+    summary: approvalFieldsText(approval),
+    question: typeof approval.cardQuestion === 'string' ? approval.cardQuestion : '',
+    actionLabel: typeof approval.decline === 'string' ? approval.decline : '',
+    bodyCut: approval.bodyCut === true,
+    revision: revision ?? '',
+  };
+}
+
+interface PendingApprovalNotice {
+  chat: string;
+  name: string;
+  botId: string | null;
+  messageId: string;
+  approvalId: string;
+  classified: ApprovalClassification;
+}
+
+function pendingApprovalNotice(input: {
+  chat: string;
+  name: string;
+  botId: string | null;
+  messages: Message[];
+}): PendingApprovalNotice | null {
+  const messages = Array.isArray(input.messages) ? input.messages : [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    const approval = message?.approval;
+    if (!approval || approval.state !== 'pending') continue;
+    return {
+      chat: input.chat,
+      name: input.name,
+      botId: input.botId,
+      messageId: message.id,
+      approvalId: approval.id,
+      classified: classifyApprovalForNotification(approvalToNotificationInput(approval)),
+    };
+  }
+  return null;
+}
+
+function approvalInputsFromMessages(messages: Message[]): LiveApproval[] {
+  const result: LiveApproval[] = [];
+  for (const message of messages) {
+    const approval = message?.approval;
+    if (!approval) continue;
+    result.push({
+      ...approvalToNotificationInput(approval),
+      state: approval.state,
+      answered: approval.state === 'done' || approval.state === 'declined',
+      expired: approval.state === 'expired',
+    });
+  }
+  return result;
 }
 
 function chatsFromState(state: NodState): AnnounceChat[] {
@@ -759,6 +996,27 @@ async function syncMessages(
       lastSeenIds: lastLook,
       seenInApp,
     });
+    const approvalNotices: PendingApprovalNotice[] = [];
+    const mainNotice = pendingApprovalNotice({
+      chat: 'main',
+      name: 'My Agent',
+      botId: null,
+      messages: Array.isArray(state.messages) ? state.messages : [],
+    });
+    if (mainNotice) approvalNotices.push(mainNotice);
+    const bots: Bot[] = Array.isArray(state.bots) ? state.bots : [];
+    for (const bot of bots) {
+      if (bot.status !== 'needs_you') continue;
+      const page = await api.getBotMessages(bot.id).catch(() => null);
+      if (!stillCurrent()) return;
+      const notice = pendingApprovalNotice({
+        chat: `bot:${bot.id}`,
+        name: bot.name || 'My Agent',
+        botId: bot.id,
+        messages: page?.messages ?? [],
+      });
+      if (notice) approvalNotices.push(notice);
+    }
     // The native Always Active service owns message notifications while it runs.
     // Posting here as well would show the same message twice.
     const nativeRunning = (await getAlwaysActiveStatus()).running === true;
@@ -767,6 +1025,7 @@ async function syncMessages(
       for (const announcement of result.announcements) {
         // Signed out while this sync was running: nothing is shown and no key is written back.
         if (!stillCurrent()) return;
+        if (approvalNotices.some((notice) => notice.chat === announcement.chat)) continue;
         try {
           // One notification per matter (chat): a new one replaces the old one (TASK-19B 5).
           const identifier = messageNotificationIdentifier(announcement.chat);
@@ -777,6 +1036,7 @@ async function syncMessages(
               title: announcement.title,
               body: announcement.body,
               sound: 'default',
+              categoryIdentifier: MESSAGE_REPLY_CATEGORY,
               data: {
                 kind: 'message',
                 chat: announcement.chat,
@@ -788,6 +1048,39 @@ async function syncMessages(
           });
         } catch {
           // The next message is still announced.
+        }
+      }
+      for (const notice of approvalNotices) {
+        if (!stillCurrent()) return;
+        try {
+          const identifier = messageNotificationIdentifier(notice.chat);
+          const fingerprint = notice.classified.mode === 'inline_approve' ? notice.classified.fingerprint : '';
+          const existing = scheduled.find((request) => request.identifier === identifier);
+          const existingData = existing ? ((existing.content?.data ?? {}) as Record<string, unknown>) : {};
+          if (existingData.approvalId === notice.approvalId && existingData.approvalFingerprint === fingerprint) {
+            continue;
+          }
+          await Notifications.cancelScheduledNotificationAsync(identifier).catch(() => undefined);
+          await Notifications.scheduleNotificationAsync({
+            identifier,
+            content: {
+              title: notice.name,
+              body: notice.classified.body,
+              sound: 'default',
+              categoryIdentifier: notice.classified.category,
+              data: {
+                kind: 'message',
+                chat: notice.chat,
+                botId: notice.botId,
+                messageId: notice.messageId,
+                approvalId: notice.approvalId,
+                approvalFingerprint: fingerprint,
+              },
+            },
+            trigger: { channelId: CHANNEL_MESSAGES },
+          });
+        } catch {
+          // The next approval is still announced.
         }
       }
     }
