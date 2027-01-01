@@ -31,6 +31,7 @@ import { pruneRemembered, type RememberedMap } from '../lib/my-apps-actions.ts';
 import { cacheWithReminders } from '../lib/my-apps-cache.ts';
 import { updateMyAppsCache } from '../state/my-apps-cache';
 import { uuidv4 } from '../lib/ids.ts';
+import { getAlwaysActiveStatus, markAlwaysActiveSeen, stopAlwaysActive } from '../lib/always-active';
 import {
   applyQueueToReminders,
   BUTTON_ACTIONS,
@@ -138,7 +139,7 @@ export function configureNotifications(): void {
     }).catch(() => undefined);
     void Notifications.setNotificationChannelAsync(CHANNEL_MESSAGES, {
       name: 'Messages',
-      importance: Notifications.AndroidImportance.DEFAULT,
+      importance: Notifications.AndroidImportance.HIGH,
       sound: 'default',
     }).catch(() => undefined);
   }
@@ -281,6 +282,7 @@ export function markChatSeenInApp(chat: string, messageId: string): Promise<void
     const current = await readSeenInApp();
     const next = mergeSeenInApp(current, chat, messageId);
     if (next !== current) await safeSet(SEEN_IN_APP_KEY, JSON.stringify(next));
+    await markAlwaysActiveSeen(chat, messageId);
   });
   seenWriteChain = run;
   return run;
@@ -745,7 +747,7 @@ async function syncMessages(
     }
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const state = await api.getState(controller.signal);
     if (!stillCurrent()) return;
@@ -757,7 +759,11 @@ async function syncMessages(
       lastSeenIds: lastLook,
       seenInApp,
     });
-    if (lastLook !== null && enabled) {
+    // The native Always Active service owns message notifications while it runs.
+    // Posting here as well would show the same message twice.
+    const nativeRunning = (await getAlwaysActiveStatus()).running === true;
+    if (!stillCurrent()) return;
+    if (lastLook !== null && enabled && !nativeRunning) {
       for (const announcement of result.announcements) {
         // Signed out while this sync was running: nothing is shown and no key is written back.
         if (!stillCurrent()) return;
@@ -783,6 +789,13 @@ async function syncMessages(
         } catch {
           // The next message is still announced.
         }
+      }
+    }
+    // Keep the JS seen map and the native seen set in step for announced messages.
+    if (enabled) {
+      for (const announcement of result.announcements) {
+        if (!stillCurrent()) return;
+        await markChatSeenInApp(announcement.chat, announcement.messageId);
       }
     }
     if (stillCurrent()) await safeSet(LAST_LOOK_KEY, JSON.stringify(result.nextSeenIds));
@@ -1077,6 +1090,8 @@ export async function clearAllNotificationState(): Promise<void> {
     // No pending response.
   }
   await stopBackgroundTask();
+  // Sign-out stops the background connection at once and wipes its saved credentials.
+  await stopAlwaysActive(true);
   // Let a pending "seen" write finish, then delete the keys so none is written back.
   await seenWriteChain.catch(() => undefined);
   await clearReminderQueue().catch(() => undefined);

@@ -95,6 +95,20 @@ import {
   trustSubtitle,
 } from '../lib/trust';
 import { parseSession, profileSummaryLine } from '../lib/account';
+import { getSession } from '../api/session';
+import {
+  DEFAULT_ALWAYS_ACTIVE,
+  buildKeepAliveConfig,
+  classifyAlwaysActiveStatus,
+  getAlwaysActiveStatus,
+  loadAlwaysActivePreference,
+  requestBatteryUnrestricted,
+  saveAlwaysActivePreference,
+  startAlwaysActive,
+  stopAlwaysActive,
+  updateAlwaysActiveConfig,
+  type AlwaysActiveStatus,
+} from '../lib/always-active';
 import { VOICE_SUBTITLE_DEFAULT, parseSpeechSettings, speechSubtitle } from '../lib/voice-settings';
 import {
   CHANNELS_SUBTITLE_DEFAULT,
@@ -130,6 +144,10 @@ function SettingsContent() {
     messages: true,
   });
   const [savingNotifications, setSavingNotifications] = useState(false);
+  const [alwaysActive, setAlwaysActive] = useState(DEFAULT_ALWAYS_ACTIVE);
+  const [alwaysStatus, setAlwaysStatus] = useState<AlwaysActiveStatus | null>(null);
+  const [alwaysBusy, setAlwaysBusy] = useState(false);
+  const [batteryBusy, setBatteryBusy] = useState(false);
   const [speechLanguage, setSpeechLanguage] = useState<SpeechLanguageChoice>('auto');
   const [about, setAbout] = useState<MyAgentAbout | null>(null);
   const [aboutError, setAboutError] = useState<string | null>(null);
@@ -449,8 +467,20 @@ function SettingsContent() {
     void loadNotificationSettings().then((settings) => {
       if (mounted) setNotificationSettings(settings);
     });
+    const refreshAlways = () => {
+      void getAlwaysActiveStatus().then((status) => {
+        if (mounted) setAlwaysStatus(status);
+      });
+    };
+    void loadAlwaysActivePreference().then((value) => {
+      if (mounted) setAlwaysActive(value);
+    });
+    refreshAlways();
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') refresh();
+      if (state === 'active') {
+        refresh();
+        refreshAlways();
+      }
     });
     return () => {
       mounted = false;
@@ -473,6 +503,52 @@ function SettingsContent() {
     const next = await saveNotificationSettings(patch);
     setNotificationSettings(next);
     void syncNotifications();
+    const session = getSession();
+    if (session && alwaysActive) {
+      const config = buildKeepAliveConfig({
+        baseUrl: session.baseUrl,
+        token: session.token,
+        messagesEnabled: next.messages,
+        remindersEnabled: next.reminders,
+      });
+      if (config) void updateAlwaysActiveConfig(config);
+    }
+  };
+
+  const changeAlwaysActive = async (next: boolean) => {
+    if (alwaysBusy) return;
+    setAlwaysBusy(true);
+    try {
+      setAlwaysActive(next);
+      await saveAlwaysActivePreference(next);
+      const session = getSession();
+      if (!next || !session) {
+        await stopAlwaysActive(true);
+      } else {
+        const settings = await loadNotificationSettings();
+        const config = buildKeepAliveConfig({
+          baseUrl: session.baseUrl,
+          token: session.token,
+          messagesEnabled: settings.messages,
+          remindersEnabled: settings.reminders,
+        });
+        if (config) await startAlwaysActive(config);
+      }
+      setAlwaysStatus(await getAlwaysActiveStatus());
+    } finally {
+      setAlwaysBusy(false);
+    }
+  };
+
+  const allowUnrestrictedBattery = async () => {
+    if (batteryBusy) return;
+    setBatteryBusy(true);
+    try {
+      await requestBatteryUnrestricted();
+      setAlwaysStatus(await getAlwaysActiveStatus());
+    } finally {
+      setBatteryBusy(false);
+    }
   };
 
   const confirmSignOut = () => {
@@ -502,6 +578,7 @@ function SettingsContent() {
   };
 
   const blockedNotice = blockedPermissionNotice(permission);
+  const alwaysLine = alwaysStatus ? classifyAlwaysActiveStatus(alwaysStatus) : null;
   const permissionText = permission.granted
     ? 'Allowed. Reminders and message notifications can show on this phone.'
     : blockedNotice
@@ -618,6 +695,53 @@ function SettingsContent() {
               thumbColor={notificationSettings.messages ? colors.accent : colors.inkMuted}
             />
           </View>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.md,
+              minHeight: 48,
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={{ ...typeScale.message, color: colors.ink }}>Always active in background</Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                Keeps a quiet connection to your PC so replies, approvals and reminders arrive right
+                away, even when the app is closed or after a restart.
+              </Text>
+            </View>
+            <Switch
+              accessibilityLabel="Always active in background"
+              value={alwaysActive}
+              disabled={alwaysBusy}
+              onValueChange={(value) => void changeAlwaysActive(value)}
+              trackColor={{ false: colors.line, true: colors.surfaceSage }}
+              thumbColor={alwaysActive ? colors.accent : colors.inkMuted}
+            />
+          </View>
+          {alwaysLine ? (
+            <Text
+              style={{
+                ...typeScale.caption,
+                color: alwaysLine.tone === 'attention' ? colors.attention : colors.inkMuted,
+              }}
+            >
+              {alwaysLine.headline}. {alwaysLine.detail}
+            </Text>
+          ) : null}
+          {alwaysActive && alwaysStatus && !alwaysStatus.batteryUnrestricted ? (
+            <View style={{ flexDirection: 'row' }}>
+              <Button
+                label="Allow unrestricted battery"
+                variant="outline"
+                fullWidth={false}
+                loading={batteryBusy}
+                onPress={() => void allowUnrestrictedBattery()}
+                accessibilityHint="Lets My Agent keep its quiet connection to your PC while the phone saves battery"
+              />
+            </View>
+          ) : null}
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>

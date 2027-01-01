@@ -143,10 +143,19 @@ import {
   clearChatNotifications,
   configureNotifications,
   ensureBackgroundTask,
+  loadNotificationSettings,
   markChatSeenInApp,
   rescheduleNotificationsForTimeChange,
   syncNotifications,
 } from '../notifications';
+import {
+  buildKeepAliveConfig,
+  loadAlwaysActivePreference,
+  setAlwaysActiveForeground,
+  startAlwaysActive,
+  stopAlwaysActive,
+  updateAlwaysActiveConfig,
+} from '../lib/always-active';
 
 /** Clear text for a failed My apps call. */
 function myAppsErrorText(error: unknown, fallback: string): string {
@@ -1031,6 +1040,63 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     configureNotifications();
   }, []);
 
+  // Always Active: start or update the native background connection when signed in.
+  useEffect(() => {
+    if (!sessionReady || !serverUrl) return undefined;
+    let cancelled = false;
+    void (async () => {
+      const session = getSession();
+      if (!session) return;
+      const enabled = await loadAlwaysActivePreference();
+      if (cancelled) return;
+      if (!enabled) {
+        await stopAlwaysActive(true);
+        return;
+      }
+      const settings = await loadNotificationSettings();
+      if (cancelled) return;
+      const config = buildKeepAliveConfig({
+        baseUrl: session.baseUrl,
+        token: session.token,
+        messagesEnabled: settings.messages,
+        remindersEnabled: settings.reminders,
+      });
+      if (!config) return;
+      await startAlwaysActive(config);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionReady, serverUrl]);
+
+  // Keep the native service switches in step with the notification settings,
+  // but never store credentials while the owner has Always Active off.
+  useEffect(() => {
+    if (!sessionReady || !serverUrl) return undefined;
+    let cancelled = false;
+    void (async () => {
+      const enabled = await loadAlwaysActivePreference();
+      if (cancelled || !enabled) return;
+      const session = getSession();
+      if (!session) return;
+      const config = buildKeepAliveConfig({
+        baseUrl: session.baseUrl,
+        token: session.token,
+        messagesEnabled: sharedSettings.notificationSettings.messages,
+        remindersEnabled: sharedSettings.notificationSettings.reminders,
+      });
+      if (config) await updateAlwaysActiveConfig(config);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    sessionReady,
+    serverUrl,
+    sharedSettings.notificationSettings.messages,
+    sharedSettings.notificationSettings.reminders,
+  ]);
+
   // Shared settings: read the server copy when the session starts, when the app
   // comes back to the front and whenever /my-apps/api/changes says something changed.
   useEffect(() => {
@@ -1112,9 +1178,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [sessionReady, myAppsRevision]);
 
   useEffect(() => {
+    setAlwaysActiveForeground(RNAppState.currentState === 'active');
     const subscription = RNAppState.addEventListener('change', (next) => {
       const active = next === 'active';
       setAppActive(active);
+      setAlwaysActiveForeground(active);
       if (active && getSession()) void refreshState();
     });
     return () => subscription.remove();

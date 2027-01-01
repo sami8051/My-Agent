@@ -1,6 +1,6 @@
 {
   "name": "my-agent",
-  "version": "1.8.8",
+  "version": "1.8.9",
   "main": "index.js",
   "dependencies": {
     "@expo-google-fonts/inter": "^0.4.3",
