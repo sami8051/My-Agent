@@ -864,6 +864,22 @@ function SettingsContent() {
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Phone messages</Heading>
+          <Secondary>
+            Notifications and SMS for chosen apps (codes and bank messages stay on this phone)
+          </Secondary>
+          <View style={{ flexDirection: 'row' }}>
+            <Button
+              label="Phone messages"
+              variant="outline"
+              fullWidth={false}
+              onPress={() => router.push('/phone-messages')}
+              accessibilityHint="Opens the Phone messages switches, chosen apps and on-phone filter check"
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
           <Heading>Tools it added</Heading>
           <Secondary>Tools and skills My Agent added, with approval, removal and unused cleanup</Secondary>
           <View style={{ flexDirection: 'row' }}>
