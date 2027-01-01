@@ -15,7 +15,7 @@ import { createPhones } from './phones.mjs';
 import { startMyAppsService } from './my-apps-service.mjs';
 import { startGateway } from './gateway.mjs';
 import { createTailscale } from './tailscale.mjs';
-import { makeConnectCode } from './connect-code.mjs';
+import { makeConnectCode, pickHomeWifiAddress } from './connect-code.mjs';
 import {
   parseBridgeMessage,
   answerBridgeCall,
@@ -471,6 +471,7 @@ export function createPhoneAccess({
   startGatewayImpl = startGateway,
   createTailscaleImpl = createTailscale,
   makeConnectCodeImpl = makeConnectCode,
+  getNetworkInterfaces = os.networkInterfaces,
   spawnImpl,
   spawnSyncImpl = spawnSyncProcess,
   phonesOptions = {},
@@ -488,7 +489,10 @@ export function createPhoneAccess({
   let gateway = null;
   let tailscale = null;
   let listenersAttached = false;
-  let enabled = loadEnabled();
+  const loadedState = loadState();
+  let enabled = loadedState.enabled;
+  let homeWifiEnabled = loadedState.homeWifiEnabled;
+  let homeWifiQueue = Promise.resolve();
   let started = false;
   let startPromise = null;
   let stopping = false;
@@ -520,13 +524,17 @@ export function createPhoneAccess({
     }
   }
 
-  function loadEnabled() {
+  function loadState() {
     try {
       const text = fs.readFileSync(stateFile, 'utf8');
       const parsed = JSON.parse(text);
-      return parsed && parsed.version === 1 && parsed.enabled === true;
+      const on = parsed && parsed.version === 1 && parsed.enabled === true;
+      return {
+        enabled: on,
+        homeWifiEnabled: on && parsed.homeWifiEnabled === true,
+      };
     } catch {
-      return false;
+      return { enabled: false, homeWifiEnabled: false };
     }
   }
 
@@ -534,13 +542,44 @@ export function createPhoneAccess({
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
       const tmp = `${stateFile}.tmp-${randomUUID()}`;
-      fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, enabled: true }, null, 2)}\n`, {
+      const saved = { version: 1, enabled: true, ...(homeWifiEnabled ? { homeWifiEnabled: true } : {}) };
+      fs.writeFileSync(tmp, `${JSON.stringify(saved, null, 2)}\n`, {
         encoding: 'utf8',
         mode: 0o600,
       });
       fs.renameSync(tmp, stateFile);
     } catch {
       safe('The phone access setting could not be saved.');
+    }
+  }
+
+  /** The Home Wi-Fi address for a phone on this LAN, or null when it is off. */
+  function homeWifiAddress() {
+    if (!homeWifiEnabled) return null;
+    let interfaces = null;
+    try {
+      interfaces = getNetworkInterfaces();
+    } catch {
+      interfaces = null;
+    }
+    const address = pickHomeWifiAddress(interfaces);
+    return address ? `http://${address}:${config.gatewayPort}` : null;
+  }
+
+  /** The Home Wi-Fi QR SVG while a pairing code is active. The key stays out of the snapshot. */
+  function homeWifiQrSvg() {
+    if (!homeWifiEnabled || !pendingCode || !pendingCode.token) return null;
+    const address = homeWifiAddress();
+    if (!address) return null;
+    try {
+      return makeConnectCodeImpl({
+        address,
+        token: pendingCode.token,
+        title: 'My Agent Home Wi-Fi connection code',
+        alt: `Home Wi-Fi connection code for ${pendingCode.name}`,
+      }).svg;
+    } catch {
+      return null;
     }
   }
 
@@ -589,6 +628,9 @@ export function createPhoneAccess({
       tailscaleChecked,
       appsState: portProblem?.service === 'apps' ? 'blocked' : appsStatus ? appsStatus.state : myAppsService ? 'starting' : 'off',
       gatewayRunning: Boolean(gateway),
+      homeWifiEnabled,
+      homeWifiAddress: homeWifiAddress(),
+      homeWifiQrSvg: homeWifiQrSvg(),
     };
   }
 
@@ -746,6 +788,7 @@ export function createPhoneAccess({
     if (!phones) throw new Error('The phone list is not ready.');
     return startGatewayImpl({
       port: config.gatewayPort,
+      host: homeWifiEnabled ? '0.0.0.0' : '127.0.0.1',
       engine: () => engineInfo(),
       myApps: () => (myAppsService ? myAppsService.myApps() : null),
       phones,
@@ -986,6 +1029,7 @@ export function createPhoneAccess({
     openCheckedLink,
     useThisApp,
     listMyApps,
+    setHomeWifi,
     serviceCall: (method, apiPath, options) => serviceRequest(method, apiPath, options),
     fetchMyApp,
     pinMyApp,
@@ -1200,30 +1244,36 @@ export function createPhoneAccess({
     return true;
   }
 
-  async function addPhone(nameInput) {
+  async function addPhone(nameInput, options = {}) {
     if (stopping || stopped) throw new Error('My Agent is closing.');
     const name = normalizeName(nameInput);
     if (olderSetup) throw new Error(OLDER_SETUP_MESSAGE);
     if (!phones) throw new Error('The phone list is not ready. Try again.');
     if (portProblem) throw new Error(portProblem.message);
-    if (!tailscale) throw new Error('Tailscale is not available.');
-    if (
-      !tailscaleInfo ||
-      tailscaleInfo.state !== 'ready' ||
-      !tailscaleInfo.rootShared ||
-      tailscaleInfo.old_apps_share === true
-    ) {
-      let result;
-      try {
-        result = await tailscale.connect();
-      } catch (error) {
-        safe(`Tailscale connect failed: ${error && error.code ? error.code : 'error'}`);
-        result = { state: 'unknown', message: 'Tailscale did not answer. Try again.' };
-      }
-      applyTailscale(result);
-      if (tailscaleInfo.state !== 'ready' || !tailscaleInfo.rootShared) {
-        emitChanged();
-        return snapshot();
+    const mode = options && options.mode === 'home-wifi' ? 'home-wifi' : 'tailscale';
+    if (mode === 'home-wifi') {
+      if (!homeWifiEnabled) throw new Error('Turn on Home Wi-Fi first.');
+      if (!homeWifiAddress()) throw new Error('This PC is not on a home Wi-Fi network.');
+    } else {
+      if (!tailscale) throw new Error('Tailscale is not available.');
+      if (
+        !tailscaleInfo ||
+        tailscaleInfo.state !== 'ready' ||
+        !tailscaleInfo.rootShared ||
+        tailscaleInfo.old_apps_share === true
+      ) {
+        let result;
+        try {
+          result = await tailscale.connect();
+        } catch (error) {
+          safe(`Tailscale connect failed: ${error && error.code ? error.code : 'error'}`);
+          result = { state: 'unknown', message: 'Tailscale did not answer. Try again.' };
+        }
+        applyTailscale(result);
+        if (tailscaleInfo.state !== 'ready' || !tailscaleInfo.rootShared) {
+          emitChanged();
+          return snapshot();
+        }
       }
     }
     if (!enabled) {
@@ -1245,18 +1295,25 @@ export function createPhoneAccess({
     recentConnected = null;
     const added = phones.add(name);
     let code;
+    const codeAddress = mode === 'home-wifi' ? homeWifiAddress() : tailscaleInfo.address;
     try {
       code = makeConnectCodeImpl({
-        address: tailscaleInfo.address,
+        address: codeAddress,
         token: added.token,
-        title: 'My Agent connection code',
-        alt: `Connection code for ${added.name}`,
+        title: mode === 'home-wifi' ? 'My Agent Home Wi-Fi connection code' : 'My Agent connection code',
+        alt: `${mode === 'home-wifi' ? 'Home Wi-Fi connection code' : 'Connection code'} for ${added.name}`,
       });
     } catch {
       try { phones.cancelPending(added.id); } catch { /* ignored */ }
       throw new Error('The connection code could not be made. Try again.');
     }
-    pendingCode = { id: added.id, name: added.name, expiresAt: added.expiresAt };
+    pendingCode = {
+      id: added.id,
+      name: added.name,
+      expiresAt: added.expiresAt,
+      token: added.token,
+      mode,
+    };
     try {
       codeWindow?.show({
         svg: code.svg,
@@ -1275,6 +1332,55 @@ export function createPhoneAccess({
   function cancelCode() {
     if (cancelPendingInternal(true)) emitChanged();
     return snapshot();
+  }
+
+  /** Close and reopen the gateway on the new bind address. Tailscale Serve is not changed. */
+  async function applyHomeWifi(next) {
+    if (stopping || stopped) throw new Error('My Agent is closing.');
+    if (olderSetup) throw new Error(OLDER_SETUP_MESSAGE);
+    const changed = homeWifiEnabled !== next;
+    homeWifiEnabled = next;
+    if (next && !enabled) enabled = true;
+    persistEnabled();
+    if (changed) {
+      if (gateway && phones && !portProblem) {
+        const current = gateway;
+        gateway = null;
+        const closed = await raceTimeout(
+          Promise.resolve().then(() => current.close()).catch(() => safe('The phone gateway did not close cleanly.')),
+          gatewayCloseTimeoutMs,
+        );
+        if (!closed) safe('The phone gateway did not close in time.');
+        if (!stopping && !stopped && phones && !portProblem) {
+          try {
+            gateway = await startGatewayService();
+            lastError = null;
+          } catch (error) {
+            gateway = null;
+            await handleGatewayFailure(error);
+          }
+        }
+      } else if (next && !gateway && phones && !portProblem && shouldRunGateway()) {
+        try {
+          gateway = await startGatewayService();
+          lastError = null;
+        } catch (error) {
+          gateway = null;
+          await handleGatewayFailure(error);
+        }
+      }
+    }
+    emitChanged();
+    return snapshot();
+  }
+
+  function setHomeWifi(enabledInput) {
+    if (typeof enabledInput !== 'boolean') {
+      return Promise.reject(new Error('Choose on or off.'));
+    }
+    const run = homeWifiQueue.then(() => applyHomeWifi(enabledInput));
+    homeWifiQueue = run.catch(() => {});
+    return run;
   }
 
   function codeWindowClosed() {

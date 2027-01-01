@@ -1,0 +1,470 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 78752dd..bd5dd03 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -6177,10 +6177,10 @@ else {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return phoneAccess ? phoneAccess.state() : null;
+       });
+-      ipcMain.handle('myagent:phones:add', async (event, name) => {
++      ipcMain.handle('myagent:phones:add', async (event, name, mode) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
+-        return phoneAccess.addPhone(name);
++        return phoneAccess.addPhone(name, mode ? { mode } : {});
+       });
+       ipcMain.handle('myagent:phones:cancel', (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+@@ -6221,6 +6221,12 @@ else {
+         if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
+         return phoneAccess.useThisApp();
+       });
++      ipcMain.handle('myagent:phones:set-home-wifi', async (event, enabled) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        if (typeof enabled !== 'boolean') throw new Error('Choose on or off.');
++        if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
++        return phoneAccess.setHomeWifi(enabled);
++      });
+       ipcMain.handle('myagent:about', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return myAgentAboutInfo();
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index cd0d0fe..2d9fd4f 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -124,7 +124,7 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   },
+   phones: {
+     state: () => invoke('myagent:phones:state'),
+-    add: (name) => invoke('myagent:phones:add', name),
++    add: (name, mode) => invoke('myagent:phones:add', name, mode),
+     cancel: () => invoke('myagent:phones:cancel'),
+     rename: (id, name) => invoke('myagent:phones:rename', id, name),
+     remove: (id) => invoke('myagent:phones:remove', id),
+@@ -134,6 +134,7 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     signIn: () => invoke('myagent:phones:signin'),
+     openLink: () => invoke('myagent:phones:open-link'),
+     useThisApp: () => invoke('myagent:phones:use-this-app'),
++    setHomeWifi: (enabled) => invoke('myagent:phones:set-home-wifi', enabled),
+     onChanged: (listener) => subscribe('myagent:phones:changed', listener),
+   },
+   apps: {
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 2c50e8f..e3e13e4 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -41,6 +41,9 @@ export type PhoneAccessSnapshot = {
+   tailscaleChecked: boolean;
+   appsState: string;
+   gatewayRunning: boolean;
++  homeWifiEnabled: boolean;
++  homeWifiAddress: string | null;
++  homeWifiQrSvg: string | null;
+ };
+ 
+ export type MyAppSummary = {
+@@ -63,7 +66,7 @@ export type MyAgentDesktopBridge = {
+   onPage(listener: (page: string) => void): () => void;
+   phones: {
+     state(): Promise<PhoneAccessSnapshot | null>;
+-    add(name: string): Promise<PhoneAccessSnapshot>;
++    add(name: string, mode?: 'tailscale' | 'home-wifi'): Promise<PhoneAccessSnapshot>;
+     cancel(): Promise<PhoneAccessSnapshot | null>;
+     rename(id: string, name: string): Promise<PhoneAccessSnapshot>;
+     remove(id: string): Promise<PhoneAccessSnapshot>;
+@@ -73,6 +76,7 @@ export type MyAgentDesktopBridge = {
+     signIn(): Promise<PhoneAccessSnapshot | null>;
+     openLink(): Promise<PhoneAccessSnapshot | null>;
+     useThisApp(): Promise<PhoneAccessSnapshot>;
++    setHomeWifi(enabled: boolean): Promise<PhoneAccessSnapshot>;
+     onChanged(listener: (snapshot: PhoneAccessSnapshot | null) => void): () => void;
+   };
+   apps: {
+diff --git a/src/web/pages/phones.tsx b/src/web/pages/phones.tsx
+index 8076ce0..3373d70 100644
+--- a/src/web/pages/phones.tsx
++++ b/src/web/pages/phones.tsx
+@@ -240,7 +240,12 @@ function AddPhoneDialog({
+   const [renameValue, setRenameValue] = useState('');
+   const nameRef = useRef<HTMLInputElement>(null);
+   const renameRef = useRef<HTMLInputElement>(null);
+-  const ready = snapshot.tailscale?.state === 'ready' && snapshot.tailscale.rootShared === true;
++  const tailscaleReady = snapshot.tailscale?.state === 'ready' && snapshot.tailscale.rootShared === true;
++  const homeReady = Boolean(snapshot.homeWifiEnabled && snapshot.homeWifiAddress);
++  const ready = tailscaleReady || homeReady;
++  const [mode, setMode] = useState<'tailscale' | 'home-wifi'>(() =>
++    !tailscaleReady && homeReady ? 'home-wifi' : 'tailscale',
++  );
+   const pending = snapshot.pending;
+   const connected = snapshot.connected;
+ 
+@@ -271,7 +276,8 @@ function AddPhoneDialog({
+   async function getCode(event: React.FormEvent) {
+     event.preventDefault();
+     if (!bridge || busy || !name.trim()) return;
+-    await run(() => bridge.phones.add(name.trim()), 'The code could not be made. Try again.');
++    const chosen = mode === 'home-wifi' && homeReady ? 'home-wifi' : 'tailscale';
++    await run(() => bridge.phones.add(name.trim(), chosen), 'The code could not be made. Try again.');
+   }
+ 
+   async function cancelCode() {
+@@ -309,8 +315,14 @@ function AddPhoneDialog({
+               {ready ? '✓' : '1'}
+             </span>
+             <div>
+-              <strong>Tailscale on this PC</strong>
+-              <span>{ready ? 'Done.' : 'Needs your attention on this page.'}</span>
++              <strong>{mode === 'home-wifi' ? 'Home Wi-Fi on this PC' : 'Tailscale on this PC'}</strong>
++              <span>
++                {ready
++                  ? 'Done.'
++                  : mode === 'home-wifi'
++                    ? 'Turn on Home Wi-Fi below.'
++                    : 'Needs your attention on this page.'}
++              </span>
+             </div>
+             {ready && <span className="sr-only">Done</span>}
+           </li>
+@@ -321,7 +333,11 @@ function AddPhoneDialog({
+             <div>
+               <strong>My Agent on your phone</strong>
+               <span>
+-                {pending || connected ? 'Done.' : 'Open My Agent on your phone and sign in to Tailscale there.'}
++                {pending || connected
++                  ? 'Done.'
++                  : mode === 'home-wifi'
++                    ? 'Open My Agent on your phone and connect it to the same home Wi-Fi.'
++                    : 'Open My Agent on your phone and sign in to Tailscale there.'}
+               </span>
+             </div>
+             {(pending || connected) && <span className="sr-only">Done</span>}
+@@ -393,6 +409,31 @@ function AddPhoneDialog({
+           </div>
+         ) : (
+           <form onSubmit={getCode}>
++            {tailscaleReady && homeReady && (
++              <fieldset className="ma-mode-picker">
++                <legend>How does this phone connect?</legend>
++                <label>
++                  <input
++                    type="radio"
++                    name="ma-phone-mode"
++                    checked={mode === 'tailscale'}
++                    onChange={() => setMode('tailscale')}
++                    disabled={busy}
++                  />
++                  <span>Tailscale (works outside home)</span>
++                </label>
++                <label>
++                  <input
++                    type="radio"
++                    name="ma-phone-mode"
++                    checked={mode === 'home-wifi'}
++                    onChange={() => setMode('home-wifi')}
++                    disabled={busy}
++                  />
++                  <span>Home Wi-Fi (at home, no Tailscale)</span>
++                </label>
++              </fieldset>
++            )}
+             <label htmlFor="ma-phone-name">Phone name</label>
+             <input
+               id="ma-phone-name"
+@@ -439,6 +480,7 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+   const [removing, setRemoving] = useState<PhoneSummary | null>(null);
+   const [renamingId, setRenamingId] = useState<string | null>(null);
+   const [renameValue, setRenameValue] = useState('');
++  const [showHomeQr, setShowHomeQr] = useState(false);
+ 
+   const refresh = useCallback(async () => {
+     if (!bridge) return;
+@@ -509,6 +551,20 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+     }
+   }
+ 
++  async function toggleHomeWifi(enabled: boolean) {
++    if (!bridge || busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      const next = await bridge.phones.setHomeWifi(enabled);
++      if (next) setSnapshot(next);
++    } catch (cause) {
++      setError(errorText(cause, 'Home Wi-Fi could not be changed. Try again.'));
++    } finally {
++      setBusy(false);
++    }
++  }
++
+   async function rename(id: string) {
+     if (!bridge || busy || !renameValue.trim()) return;
+     setBusy(true);
+@@ -554,7 +610,9 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+ 
+   const loaded = snapshot !== undefined;
+   const view = snapshot ? stateView(snapshot) : null;
+-  const ready = Boolean(snapshot && view?.tone === 'ready');
++  const tailscaleReady = Boolean(snapshot && view?.tone === 'ready');
++  const homeWifiReady = Boolean(snapshot?.homeWifiEnabled);
++  const ready = tailscaleReady || homeWifiReady;
+   const olderSetup = Boolean(snapshot?.olderSetup);
+   const phones = snapshot?.phones ?? [];
+   const notices = snapshot?.notices ?? [];
+@@ -609,6 +667,74 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+         </Notice>
+       )}
+ 
++      {snapshot && !olderSetup && (
++        <section className="ma-home-wifi" aria-labelledby="ma-home-wifi-title">
++          <div className="ma-home-wifi-head">
++            <div>
++              <h2 id="ma-home-wifi-title">Allow phones on Home Wi-Fi (no Tailscale)</h2>
++              <p>
++                Works only on your home Wi-Fi. Traffic on your home Wi-Fi uses plain HTTP; use
++                Tailscale outside home.
++              </p>
++            </div>
++            <button
++              type="button"
++              role="switch"
++              aria-checked={snapshot.homeWifiEnabled}
++              aria-label="Allow phones on Home Wi-Fi (no Tailscale)"
++              className="ma-switch"
++              disabled={busy}
++              onClick={() => void toggleHomeWifi(!snapshot.homeWifiEnabled)}
++            >
++              <span className="ma-switch-thumb" aria-hidden="true" />
++            </button>
++          </div>
++          {snapshot.homeWifiEnabled && (
++            <div className="ma-home-wifi-body">
++              {snapshot.homeWifiAddress ? (
++                <>
++                  <p className="ma-home-wifi-address">
++                    Home Wi-Fi address: <code>{snapshot.homeWifiAddress}</code>
++                  </p>
++                  <div className="ma-home-wifi-actions">
++                    <Button
++                      type="button"
++                      variant="secondary"
++                      size="sm"
++                      disabled={!snapshot.homeWifiQrSvg}
++                      aria-expanded={showHomeQr && Boolean(snapshot.homeWifiQrSvg)}
++                      onClick={() => setShowHomeQr((value) => !value)}
++                    >
++                      {showHomeQr && snapshot.homeWifiQrSvg
++                        ? 'Hide Home Wi-Fi QR code'
++                        : 'Show Home Wi-Fi QR code'}
++                    </Button>
++                  </div>
++                  {!snapshot.homeWifiQrSvg && (
++                    <p className="ma-hint">Add a phone to make a Home Wi-Fi code.</p>
++                  )}
++                  {showHomeQr && snapshot.homeWifiQrSvg && (
++                    <div className="ma-home-wifi-qr" role="region" aria-label="Home Wi-Fi QR code">
++                      <div
++                        className="ma-home-wifi-qr-svg"
++                        dangerouslySetInnerHTML={{ __html: snapshot.homeWifiQrSvg }}
++                      />
++                      <p className="ma-hint">
++                        Scan this code with My Agent on a phone connected to the same home Wi-Fi.
++                      </p>
++                    </div>
++                  )}
++                </>
++              ) : (
++                <p className="ma-hint">
++                  This PC is not connected to a home Wi-Fi network yet.
++                </p>
++              )}
++            </div>
++          )}
++        </section>
++      )}
++
+       {snapshot && view && (
+         <section className={`ma-state ma-state-${view.tone}`} aria-labelledby="ma-state-title">
+           <div>
+@@ -643,8 +769,9 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+         <section className="ma-empty" aria-labelledby="ma-empty-title">
+           <h2 id="ma-empty-title">Add your phone</h2>
+           <p>
+-            Chat with My Agent and use your My apps from your phone. Your phone reaches this PC through
+-            Tailscale, and nobody else can connect without its own key.
++            {snapshot.homeWifiEnabled
++              ? 'Chat with My Agent and use your My apps from your phone on this home Wi-Fi. Nobody else can connect without its own key.'
++              : 'Chat with My Agent and use your My apps from your phone. Your phone reaches this PC through Tailscale, and nobody else can connect without its own key.'}
+           </p>
+           <Button type="button" onClick={() => setAddOpen(true)}>
+             Add phone
+diff --git a/src/web/pages/phones.css b/src/web/pages/phones.css
+index ee2932c..afce306 100644
+--- a/src/web/pages/phones.css
++++ b/src/web/pages/phones.css
+@@ -138,6 +138,156 @@
+   align-items: center;
+   gap: 4px;
+ }
++.ma-home-wifi {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++.ma-home-wifi-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 12px 16px;
++}
++.ma-home-wifi-head h2 {
++  margin: 0 0 4px;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++.ma-home-wifi-head p {
++  margin: 0;
++  max-width: 62ch;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.55;
++}
++.ma-switch {
++  position: relative;
++  flex: none;
++  width: 48px;
++  height: 28px;
++  padding: 0;
++  border: 1px solid var(--color-border);
++  border-radius: 999px;
++  background: var(--switch-off);
++  cursor: pointer;
++}
++.ma-switch[aria-checked='true'] {
++  border-color: var(--accent-border);
++  background: var(--primary);
++}
++.ma-switch-thumb {
++  position: absolute;
++  top: 3px;
++  left: 3px;
++  width: 20px;
++  height: 20px;
++  border-radius: 50%;
++  background: var(--switch-thumb);
++  transition: transform 140ms ease;
++}
++.ma-switch[aria-checked='true'] .ma-switch-thumb {
++  transform: translateX(20px);
++}
++.ma-switch:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++.ma-switch:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++.ma-home-wifi-body {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding-top: 12px;
++  border-top: 1px solid var(--color-border-secondary);
++}
++.ma-home-wifi-address {
++  margin: 0;
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++.ma-home-wifi-address code {
++  display: inline-block;
++  padding: 2px 8px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 6px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text);
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++  font-size: 13px;
++  direction: ltr;
++  unicode-bidi: isolate;
++}
++.ma-home-wifi-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++.ma-home-wifi-qr {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 8px;
++  padding: 16px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++  text-align: center;
++}
++.ma-home-wifi-qr-svg {
++  width: 220px;
++  max-width: 100%;
++  padding: 12px;
++  border-radius: 10px;
++  background: #ffffff;
++}
++.ma-home-wifi-qr-svg svg {
++  display: block;
++  width: 100%;
++  height: auto;
++}
++.ma-mode-picker {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  margin: 0 0 14px;
++  padding: 0;
++  border: 0;
++}
++.ma-mode-picker legend {
++  margin-bottom: 6px;
++  padding: 0;
++  font-size: 13px;
++  font-weight: 600;
++}
++.ma-mode-picker label {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  margin: 0;
++  font-size: var(--text-control);
++  font-weight: 400;
++}
++.ma-mode-picker input {
++  width: 16px;
++  min-height: 0;
++  height: 16px;
++  margin: 0;
++  padding: 0;
++}
++.ma-home-wifi-actions .button {
++  min-height: var(--control-height);
++  padding: 8px 16px;
++}
+ .ma-bottom-hint {
+   margin: 0;
+ }
+@@ -305,7 +455,8 @@
+ @media (prefers-reduced-motion: reduce) {
+   .ma-modal,
+   .ma-state,
+-  .ma-empty {
++  .ma-empty,
++  .ma-switch-thumb {
+     transition: none;
+     animation: none;
+   }

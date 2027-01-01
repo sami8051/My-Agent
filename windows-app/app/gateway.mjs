@@ -3,6 +3,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { senderOfRequest } from './phones.mjs';
+import { isPrivateLanHost } from './connect-code.mjs';
 
 const DEFAULT_HEADER_LIMIT_BYTES = 16 * 1024;
 const DEFAULT_IDLE_MS = 30_000;
@@ -241,7 +242,24 @@ function sendText(res, status, text, extraHeaders = {}, close = true) {
 }
 
 /**
- * Start the phone gateway on 127.0.0.1 only.
+ * True for loopback and home LAN source addresses only: 127.0.0.1, 10.x,
+ * 172.16-31.x, 192.168.x, ::1 and IPv4-mapped IPv6 forms of those.
+ * @param {unknown} remoteAddress
+ * @returns {boolean}
+ */
+export function isLocalOrPrivateIp(remoteAddress) {
+  if (typeof remoteAddress !== 'string') return false;
+  let address = remoteAddress.trim();
+  if (!address) return false;
+  if (address.startsWith('[') && address.endsWith(']')) address = address.slice(1, -1);
+  if (address.toLowerCase().startsWith('::ffff:')) address = address.slice(7);
+  if (address === '127.0.0.1' || address === '::1') return true;
+  return isPrivateLanHost(address);
+}
+
+/**
+ * Start the phone gateway on 127.0.0.1 (default) or 0.0.0.0 when the owner
+ * turns on Home Wi-Fi mode.
  * @param {{
  *   port: number,
  *   engine: () => ({ address?: string, key?: string, host?: string } | null),
@@ -260,10 +278,12 @@ function sendText(res, status, text, extraHeaders = {}, close = true) {
  *   connectTimeoutMs?: number,
  *   headersTimeoutMs?: number,
  *   uploadIdleMs?: number,
+ *   host?: '127.0.0.1' | '0.0.0.0',
  * }} options
  */
 export async function startGateway({
   port,
+  host = '127.0.0.1',
   engine,
   myApps,
   phones,
@@ -282,6 +302,9 @@ export async function startGateway({
   uploadIdleMs = DEFAULT_UPLOAD_IDLE_MS,
 }) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('The gateway port must be a whole number from 0 to 65535.');
+  if (host !== '127.0.0.1' && host !== '0.0.0.0') {
+    throw new Error('The gateway host must be 127.0.0.1 or 0.0.0.0.');
+  }
   if (typeof engine !== 'function') throw new Error('The engine callback is required.');
   if (typeof myApps !== 'function') throw new Error('The My apps callback is required.');
   if (!phones || typeof phones.authenticate !== 'function') throw new Error('A phones store is required.');
@@ -394,7 +417,19 @@ export async function startGateway({
 
   // The phone app uses HTTP and server-sent events only (no WebSocket anywhere
   // in ../mobile/src), so every upgrade is refused.
-  server.on('upgrade', (_req, socket) => {
+  server.on('upgrade', (req, socket) => {
+    if (host === '0.0.0.0' && !isLocalOrPrivateIp(req && req.socket ? req.socket.remoteAddress : undefined)) {
+      const text = 'Only devices on your home Wi-Fi can connect here.';
+      try {
+        socket.write(
+          `HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`,
+        );
+      } catch {
+        // The socket may already be closed.
+      }
+      socket.destroy();
+      return;
+    }
     try {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     } catch {
@@ -420,6 +455,11 @@ export async function startGateway({
    * @param {import('node:http').ServerResponse} res
    */
   function handleRequest(req, res) {
+    if (host === '0.0.0.0' && !isLocalOrPrivateIp(req && req.socket ? req.socket.remoteAddress : undefined)) {
+      if (typeof req.resume === 'function') req.resume();
+      sendText(res, 403, 'Only devices on your home Wi-Fi can connect here.');
+      return;
+    }
     const socket = req.socket;
     clearIdle(socket);
     res.on('finish', () => armIdle(socket));
@@ -431,6 +471,7 @@ export async function startGateway({
       return;
     }
 
+    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
     const origin = req.headers.origin;
     if (origin !== undefined && origin !== '') {
       req.resume();
@@ -442,6 +483,15 @@ export async function startGateway({
       `127.0.0.1:${actualPort}`,
       `localhost:${actualPort}`,
     ]);
+    // In Home Wi-Fi mode the phone connects by this PC's own LAN address.
+    if (host === '0.0.0.0') {
+      const colonAt = hostHeader.lastIndexOf(':');
+      if (colonAt > 0) {
+        const name = hostHeader.slice(0, colonAt);
+        const portNumber = Number(hostHeader.slice(colonAt + 1));
+        if (portNumber === actualPort && isPrivateLanHost(name)) allowedHosts.add(hostHeader);
+      }
+    }
     try {
       const publicValue = publicHost();
       if (typeof publicValue === 'string' && publicValue.trim() !== '') {
@@ -450,7 +500,6 @@ export async function startGateway({
     } catch {
       // A broken public host hint must not open the gateway to other hosts.
     }
-    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
     if (hostHeader === '' || !allowedHosts.has(hostHeader)) {
       req.resume();
       sendText(res, 403, 'This address is not allowed.');
@@ -765,7 +814,7 @@ export async function startGateway({
       }
     };
     server.once('error', onError);
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(port, host, () => {
       server.off('error', onError);
       resolve(undefined);
     });
@@ -777,7 +826,7 @@ export async function startGateway({
 
   const address = server.address();
   actualPort = address && typeof address === 'object' ? address.port : port;
-  safeLog(`Phone gateway is listening on 127.0.0.1:${actualPort}.`);
+  safeLog(`Phone gateway is listening on ${host}:${actualPort}.`);
 
   async function close() {
     if (typeof phones.off === 'function') phones.off('removed', onPhoneRemoved);
@@ -794,7 +843,7 @@ export async function startGateway({
     });
   }
 
-  return { server, port: actualPort, address: '127.0.0.1', close };
+  return { server, port: actualPort, address: host, close };
 }
 
 export default startGateway;
