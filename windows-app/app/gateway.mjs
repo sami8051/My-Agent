@@ -3,6 +3,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { senderOfRequest } from './phones.mjs';
+import { buildForwardedProfileHeader } from './shared-spaces-bridge.mjs';
 import { isPrivateLanHost } from './connect-code.mjs';
 
 const DEFAULT_HEADER_LIMIT_BYTES = 16 * 1024;
@@ -184,6 +185,9 @@ function upstreamRequestHeaders(req, target, addKey = true) {
     if (STRIPPED_REQUEST_HEADERS.has(name)) continue;
     if (HOP_BY_HOP.has(name) || namedByConnection.has(name)) continue;
     if (name.startsWith('x-forwarded-') || name.startsWith('x-nod-')) continue;
+    // TASK-3D anti-spoofing: a client never sets the profile header; only the
+    // authenticated phone's saved profile is added below.
+    if (name === 'x-myagent-profile') continue;
     headers[name] = value;
   }
   headers.host = target.hostHeader;
@@ -624,6 +628,9 @@ export async function startGateway({
     }
 
     const headers = upstreamRequestHeaders(req, target, !browserPath);
+    if (!browserPath && destination === 'myApps' && auth && auth.phone) {
+      Object.assign(headers, buildForwardedProfileHeader(auth.phone));
+    }
     const transport = target.protocol === 'https:' ? https : http;
     const upstreamPath = `${target.basePath}${url.rawUrl}`;
     const proxyReq = transport.request({

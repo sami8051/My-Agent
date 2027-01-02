@@ -506,6 +506,7 @@ const myagentParts = [
   'phone-access.mjs',
   'phones.mjs',
   'gateway.mjs',
+  'shared-spaces-bridge.mjs',
   'tailscale.mjs',
   'connect-code.mjs',
   'my-apps-service.mjs',

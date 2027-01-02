@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createPhones } from './phones.mjs';
+import { DEFAULT_PROFILE_ID, validateProfileId } from './shared-spaces-bridge.mjs';
 import { startMyAppsService } from './my-apps-service.mjs';
 import { startGateway } from './gateway.mjs';
 import { createTailscale } from './tailscale.mjs';
@@ -1022,6 +1023,9 @@ export function createPhoneAccess({
     codeWindowClosed,
     renamePhone,
     removePhone,
+    setPhoneProfile,
+    listPhones,
+    myAppsTarget,
     checkAgain,
     retryPorts,
     installTailscale,
@@ -1402,6 +1406,36 @@ export function createPhoneAccess({
     if (!phones) throw new Error('The phone list is not ready.');
     phones.remove(idInput);
     if (recentConnected && recentConnected.id === idInput) recentConnected = null;
+    emitChanged();
+    return snapshot();
+  }
+
+  function listPhones() {
+    if (!phones) return [];
+    try {
+      return phones.list().map((phone) => ({
+        id: phone.id,
+        name: phone.name,
+        profileId: validateProfileId(phone.profileId) ? phone.profileId : DEFAULT_PROFILE_ID,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  function myAppsTarget() {
+    try {
+      return myAppsService ? myAppsService.myApps() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function setPhoneProfile(idInput, profileInput) {
+    if (typeof idInput !== 'string' || !isUuid(idInput)) throw new Error('Phone not found.');
+    if (!validateProfileId(profileInput)) throw new Error('Choose a valid profile.');
+    if (!phones) throw new Error('The phone list is not ready.');
+    const phone = phones.setProfile(idInput, profileInput);
     emitChanged();
     return snapshot();
   }

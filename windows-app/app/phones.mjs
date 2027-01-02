@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_PROFILE_ID, validateProfileId } from './shared-spaces-bridge.mjs';
 
 const FILE_VERSION = 1;
 const MAX_TOKEN_CHARS = 512;
@@ -209,7 +210,13 @@ export class Phones extends EventEmitter {
 
   /** @returns {string} */
   publicPhone(phone) {
-    return { id: phone.id, name: phone.name, addedAt: phone.addedAt, lastSeen: phone.lastSeen };
+    return {
+      id: phone.id,
+      name: phone.name,
+      addedAt: phone.addedAt,
+      lastSeen: phone.lastSeen,
+      profileId: validateProfileId(phone.profileId) ? phone.profileId : DEFAULT_PROFILE_ID,
+    };
   }
 
   load() {
@@ -236,6 +243,7 @@ export class Phones extends EventEmitter {
         hash: Buffer.from(item.hash, 'hex'),
         addedAt: item.addedAt,
         lastSeen: item.lastSeen ?? null,
+        profileId: validateProfileId(item.profileId) ? item.profileId : DEFAULT_PROFILE_ID,
       });
     }
     for (const item of parsed.pending ?? []) {
@@ -269,6 +277,7 @@ export class Phones extends EventEmitter {
       if (!isHexHash(item.hash)) throw new Error('bad phone key hash');
       if (!isIsoDate(item.addedAt)) throw new Error('bad added time');
       if (item.lastSeen !== null && item.lastSeen !== undefined && !isIsoDate(item.lastSeen)) throw new Error('bad last seen time');
+      if (item.profileId !== undefined && !validateProfileId(item.profileId)) throw new Error('bad phone profile');
       seen.add(item.id);
     }
     for (const item of parsed.pending ?? []) {
@@ -326,6 +335,7 @@ export class Phones extends EventEmitter {
         .filter((p) => p.id !== excludePhoneId)
         .map((p) => ({
           id: p.id, name: p.name, hash: p.hash.toString('hex'), addedAt: p.addedAt, lastSeen: p.lastSeen,
+          profileId: validateProfileId(p.profileId) ? p.profileId : DEFAULT_PROFILE_ID,
         })),
       pending: [...this.pending.values()]
         .filter((p) => p.id !== excludePendingId)
@@ -468,6 +478,7 @@ export class Phones extends EventEmitter {
       hash,
       addedAt: iso(this.now()),
       lastSeen: null,
+      profileId: DEFAULT_PROFILE_ID,
     };
     this.phones.set(entry.id, entry);
     this.persist();
@@ -489,6 +500,7 @@ export class Phones extends EventEmitter {
       hash: pending.hash,
       addedAt: iso(nowMs),
       lastSeen: iso(nowMs),
+      profileId: DEFAULT_PROFILE_ID,
     };
     this.phones.set(entry.id, entry);
     this.persist();
@@ -655,6 +667,33 @@ export class Phones extends EventEmitter {
     phone.name = clean;
     this.persist();
     this.emit('renamed', id);
+    return this.publicPhone(phone);
+  }
+
+  /**
+   * Assign a profile to one paired phone. The save happens before memory
+   * changes so a failed save leaves the old profile in place.
+   * @param {string} id
+   * @param {string} profileId
+   */
+  setProfile(id, profileId) {
+    if (!validateProfileId(profileId)) throw new Error('Choose a valid profile.');
+    const phone = this.phones.get(id);
+    if (!phone) {
+      const err = new Error('Phone not found.');
+      err.code = 'PHONE_NOT_FOUND';
+      throw err;
+    }
+    const previous = validateProfileId(phone.profileId) ? phone.profileId : DEFAULT_PROFILE_ID;
+    if (previous === profileId) return this.publicPhone(phone);
+    phone.profileId = profileId;
+    try {
+      this.persist();
+    } catch (error) {
+      phone.profileId = previous;
+      throw error;
+    }
+    this.emit('profile', id);
     return this.publicPhone(phone);
   }
 

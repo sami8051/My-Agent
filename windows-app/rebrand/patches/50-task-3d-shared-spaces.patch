@@ -1,0 +1,878 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 72391cf..2d7ee07 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -135,6 +135,11 @@ import {
+   runPowerShellCommand,
+   saveComputerSwitches,
+ } from './myagent/computer-use-hybrid.mjs';
++import {
++  fetchSpacesSnapshot,
++  validateProfileId,
++  validateSharedSpaceRole,
++} from './myagent/shared-spaces-bridge.mjs';
+ import {
+   applyCalmPrefsPatch,
+   loadCalmPrefs,
+@@ -2562,6 +2567,248 @@ async function runComputerCommand(command, payload = {}) {
+   }
+ }
+ 
++function sharedSpacesPath() {
++  return join(app.getPath('userData'), 'shared-spaces.json');
++}
++
++let sharedSpacesQueue = Promise.resolve();
++
++function normalizeSharedSpaceName(value) {
++  if (typeof value !== 'string') throw new Error('The shared space name must be text.');
++  const name = value.trim();
++  if (name.length === 0) throw new Error('Type a name for the shared space.');
++  if (Array.from(name).length > 80) throw new Error('The shared space name must be at most 80 characters.');
++  if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('The shared space name has a character that cannot be used.');
++  return name;
++}
++
++function normalizeSharedSpaceDescription(value) {
++  if (value === undefined || value === null) return '';
++  if (typeof value !== 'string') throw new Error('The shared space description must be text.');
++  const text = value.trim();
++  if (Array.from(text).length > 300) throw new Error('The shared space description must be at most 300 characters.');
++  if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error('The shared space description has a character that cannot be used.');
++  return text;
++}
++
++function normalizeSharedSpaceList(raw) {
++  if (!raw || typeof raw !== 'object' || raw.version !== 1 || !Array.isArray(raw.spaces)) return [];
++  const spaces = [];
++  for (const item of raw.spaces) {
++    if (!item || typeof item !== 'object') continue;
++    if (typeof item.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(item.id)) continue;
++    if (typeof item.name !== 'string' || !item.name.trim()) continue;
++    const members = [];
++    if (Array.isArray(item.members)) {
++      for (const member of item.members) {
++        if (!member || typeof member !== 'object') continue;
++        if (!validateProfileId(member.profileId) || member.profileId === 'owner') continue;
++        if (!validateSharedSpaceRole(member.role)) continue;
++        if (members.some((entry) => entry.profileId === member.profileId)) continue;
++        members.push({ profileId: member.profileId, role: member.role });
++      }
++    }
++    spaces.push({
++      id: item.id,
++      name: item.name.trim().slice(0, 80),
++      description: typeof item.description === 'string' ? item.description.trim().slice(0, 300) : '',
++      createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
++      members,
++    });
++  }
++  return spaces;
++}
++
++async function loadSharedSpaces() {
++  try {
++    const text = await readFile(sharedSpacesPath(), 'utf8');
++    return normalizeSharedSpaceList(JSON.parse(text));
++  } catch {
++    return [];
++  }
++}
++
++async function saveSharedSpaces(spaces) {
++  const file = sharedSpacesPath();
++  const temporary = `${file}.tmp-${randomUUID()}`;
++  const text = `${JSON.stringify({ version: 1, spaces }, null, 2)}\n`;
++  await mkdir(dirname(file), { recursive: true });
++  try {
++    await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 });
++    await rename(temporary, file);
++  } catch (error) {
++    await rm(temporary, { force: true }).catch(() => {});
++    throw error;
++  }
++}
++
++function updateSharedSpaces(mutator) {
++  const run = sharedSpacesQueue.then(async () => {
++    const spaces = await loadSharedSpaces();
++    mutator(spaces);
++    await saveSharedSpaces(spaces);
++  });
++  sharedSpacesQueue = run.then(() => {}, () => {});
++  return run;
++}
++
++function normalizedSpaceProfiles(raw) {
++  if (!Array.isArray(raw)) return [];
++  const seen = new Set();
++  const profiles = [];
++  for (const item of raw) {
++    if (!item || typeof item !== 'object') continue;
++    if (!validateProfileId(item.profileId) || seen.has(item.profileId)) continue;
++    seen.add(item.profileId);
++    profiles.push({
++      profileId: item.profileId,
++      displayName:
++        typeof item.displayName === 'string' && item.displayName.trim()
++          ? item.displayName.trim()
++          : item.profileId,
++      role: item.role === 'owner' || item.profileId === 'owner' ? 'owner' : 'member',
++    });
++  }
++  return profiles;
++}
++
++function spacesErrorAnswer(message) {
++  return { ok: false, profiles: [], shared: [], phones: [], offline: false, message };
++}
++
++async function spacesSnapshot() {
++  const target = phoneAccess?.myAppsTarget?.() ?? null;
++  const remote = await fetchSpacesSnapshot({
++    myAppsUrl: target?.address,
++    myAppsKey: target?.key,
++  });
++  const shared = await loadSharedSpaces();
++  const phones = typeof phoneAccess?.listPhones === 'function' ? phoneAccess.listPhones() : [];
++  const offline = remote.offline === true;
++  return {
++    ok: true,
++    profiles: normalizedSpaceProfiles(remote.profiles),
++    shared,
++    phones,
++    offline,
++    message: offline
++      ? 'Shared spaces are not available yet. Each phone still keeps its own private space.'
++      : '',
++  };
++}
++
++async function assignSpacePhone(payload) {
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    return spacesErrorAnswer('Choose a phone and profile.');
++  }
++  if (typeof payload.phoneId !== 'string' || payload.phoneId.length === 0) {
++    return spacesErrorAnswer('Phone not found.');
++  }
++  if (!validateProfileId(payload.profileId)) {
++    return spacesErrorAnswer('Choose a valid profile.');
++  }
++  if (!phoneAccess || typeof phoneAccess.setPhoneProfile !== 'function') {
++    return spacesErrorAnswer('Phone access is not ready. Try again.');
++  }
++  try {
++    phoneAccess.setPhoneProfile(payload.phoneId, payload.profileId);
++  } catch (error) {
++    return spacesErrorAnswer(
++      error && error.message ? error.message : 'The phone profile could not be changed right now.',
++    );
++  }
++  return spacesSnapshot();
++}
++
++async function createSharedSpace(payload) {
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    return spacesErrorAnswer('Type a name for the shared space.');
++  }
++  let name;
++  let description;
++  try {
++    name = normalizeSharedSpaceName(payload.name);
++    description = normalizeSharedSpaceDescription(payload.description);
++  } catch (error) {
++    return spacesErrorAnswer(
++      error && error.message ? error.message : 'The shared space could not be created.',
++    );
++  }
++  try {
++    await updateSharedSpaces((spaces) => {
++      if (spaces.length >= 50) throw new Error('There are already 50 shared spaces.');
++      spaces.push({
++        id: randomUUID(),
++        name,
++        description,
++        createdAt: new Date().toISOString(),
++        members: [],
++      });
++    });
++  } catch (error) {
++    return spacesErrorAnswer(
++      error && error.message ? error.message : 'The shared space could not be saved right now.',
++    );
++  }
++  return spacesSnapshot();
++}
++
++async function setSharedSpaceMember(payload) {
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    return spacesErrorAnswer('Choose a space, a profile and a role.');
++  }
++  if (typeof payload.spaceId !== 'string' || payload.spaceId.length === 0) {
++    return spacesErrorAnswer('Choose a shared space.');
++  }
++  if (!validateProfileId(payload.profileId)) {
++    return spacesErrorAnswer('Choose a valid profile.');
++  }
++  if (payload.profileId === 'owner') {
++    return spacesErrorAnswer('The owner already sees every shared space.');
++  }
++  if (!validateSharedSpaceRole(payload.role)) {
++    return spacesErrorAnswer('Choose Can View, Can Use or Can Edit Code.');
++  }
++  try {
++    await updateSharedSpaces((spaces) => {
++      const space = spaces.find((item) => item.id === payload.spaceId);
++      if (!space) throw new Error('That shared space was not found.');
++      const existing = space.members.find((item) => item.profileId === payload.profileId);
++      if (existing) existing.role = payload.role;
++      else space.members.push({ profileId: payload.profileId, role: payload.role });
++    });
++  } catch (error) {
++    return spacesErrorAnswer(
++      error && error.message ? error.message : 'The shared space member could not be saved right now.',
++    );
++  }
++  return spacesSnapshot();
++}
++
++async function removeSharedSpaceMember(payload) {
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    return spacesErrorAnswer('Choose a space and a member.');
++  }
++  if (typeof payload.spaceId !== 'string' || payload.spaceId.length === 0) {
++    return spacesErrorAnswer('Choose a shared space.');
++  }
++  if (!validateProfileId(payload.profileId)) {
++    return spacesErrorAnswer('Choose a valid profile.');
++  }
++  try {
++    await updateSharedSpaces((spaces) => {
++      const space = spaces.find((item) => item.id === payload.spaceId);
++      if (!space) throw new Error('That shared space was not found.');
++      space.members = space.members.filter((item) => item.profileId !== payload.profileId);
++    });
++  } catch (error) {
++    return spacesErrorAnswer(
++      error && error.message ? error.message : 'The shared space member could not be removed right now.',
++    );
++  }
++  return spacesSnapshot();
++}
++
+ async function engineRequest(path, options = {}) {
+   if (!engineBound) throw new Error('My Agent is not ready.');
+   return fetch(`${engineOrigin}${path}`, {
+@@ -7043,6 +7290,26 @@ else {
+         abortComputerUseCommand();
+         return computerUseStatus();
+       });
++      ipcMain.handle('myagent:spaces:snapshot', async (event) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return spacesSnapshot();
++      });
++      ipcMain.handle('myagent:spaces:assignPhone', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return assignSpacePhone(payload);
++      });
++      ipcMain.handle('myagent:spaces:create', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return createSharedSpace(payload);
++      });
++      ipcMain.handle('myagent:spaces:setMember', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return setSharedSpaceMember(payload);
++      });
++      ipcMain.handle('myagent:spaces:removeMember', async (event, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return removeSharedSpaceMember(payload);
++      });
+       ipcMain.handle('myagent:quickbar:status', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return quickBarStatus();
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 8c8ab36..e919243 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -202,6 +202,13 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     takeover: (payload) => invoke('myagent:computer:takeover', payload),
+     stopAll: () => invoke('myagent:computer:stopAll'),
+   },
++  spaces: {
++    snapshot: () => invoke('myagent:spaces:snapshot'),
++    assignPhone: (payload) => invoke('myagent:spaces:assignPhone', payload),
++    create: (payload) => invoke('myagent:spaces:create', payload),
++    setMember: (payload) => invoke('myagent:spaces:setMember', payload),
++    removeMember: (payload) => invoke('myagent:spaces:removeMember', payload),
++  },
+   calm: {
+     get: () => invoke('myagent:calm:get'),
+     update: (patch) => invoke('myagent:calm:update', patch),
+diff --git a/src/web/components/shared-spaces-panel.css b/src/web/components/shared-spaces-panel.css
+new file mode 100644
+index 0000000..1320ab2
+--- /dev/null
++++ b/src/web/components/shared-spaces-panel.css
+@@ -0,0 +1,44 @@
++.ss-panel {
++  display: flex;
++  flex-direction: column;
++  gap: 14px;
++  padding: 16px 18px;
++  margin: 16px 0;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++.ss-head { display: flex; flex-direction: column; gap: 4px; }
++.ss-head h2, .ss-section h3 { margin: 0; font-weight: 600; color: var(--color-text); }
++.ss-head h2 { font-size: 16px; }
++.ss-section h3 { font-size: 14px; }
++.ss-note, .ss-hint, .ss-space-desc { margin: 0; font-size: 13px; line-height: 1.5; color: var(--color-text-secondary); }
++.ss-section, .ss-spaces, .ss-space { display: flex; flex-direction: column; gap: 10px; }
++.ss-phone-list, .ss-members { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
++.ss-phone-row, .ss-member-row, .ss-invite, .ss-create { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
++.ss-create { align-items: flex-end; }
++.ss-phone-name, .ss-member-name { min-width: 120px; font-size: 14px; color: var(--color-text); }
++.ss-select, .ss-create input {
++  min-width: 0;
++  padding: 6px 10px;
++  border: 1px solid var(--color-border);
++  border-radius: 10px;
++  background: var(--input-background);
++  color: var(--color-text);
++  font-size: 13px;
++}
++.ss-space { padding: 14px; border: 1px solid var(--color-border-secondary); border-radius: 12px; background: var(--color-bg-subtle); }
++.ss-space-head h4 { margin: 0 0 2px; font-size: 14px; font-weight: 600; color: var(--color-text); }
++.ss-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--color-text-secondary); }
++.ss-panel button:focus-visible, .ss-panel select:focus-visible, .ss-panel input:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++@media (max-width: 640px) {
++  .ss-panel { padding: 14px; }
++  .ss-phone-row, .ss-member-row, .ss-invite, .ss-create { flex-direction: column; align-items: stretch; }
++  .ss-phone-name, .ss-member-name { min-width: 0; }
++}
++@media (prefers-reduced-motion: reduce) {
++  .ss-panel * { transition: none !important; animation: none !important; }
++}
+diff --git a/src/web/components/shared-spaces-panel.tsx b/src/web/components/shared-spaces-panel.tsx
+new file mode 100644
+index 0000000..3b0f1d3
+--- /dev/null
++++ b/src/web/components/shared-spaces-panel.tsx
+@@ -0,0 +1,350 @@
++import { useEffect, useState } from 'react';
++import { Button, Notice } from '../ui/ui';
++import {
++  myAgentSpacesAssignPhone,
++  myAgentSpacesCreate,
++  myAgentSpacesRemoveMember,
++  myAgentSpacesSetMember,
++  myAgentSpacesSnapshot,
++} from '../lib/myagent-spaces';
++import type {
++  MyAgentSpacesProfile,
++  MyAgentSpacesRole,
++  MyAgentSpacesSharedSpace,
++  MyAgentSpacesSnapshot,
++} from '../lib/myagent-desktop';
++import './shared-spaces-panel.css';
++
++const roleOptions: readonly { value: MyAgentSpacesRole; label: string }[] = [
++  { value: 'can_view', label: 'Can View' },
++  { value: 'can_use', label: 'Can Use' },
++  { value: 'can_edit_code', label: 'Can Edit Code' },
++];
++
++function profileName(profiles: readonly MyAgentSpacesProfile[], profileId: string) {
++  if (profileId === 'owner') return 'Owner';
++  const found = profiles.find((profile) => profile.profileId === profileId);
++  return found?.displayName || profileId;
++}
++
++function SpaceCard({
++  space,
++  profiles,
++  busy,
++  onSetMember,
++  onRemoveMember,
++}: {
++  space: MyAgentSpacesSharedSpace;
++  profiles: readonly MyAgentSpacesProfile[];
++  busy: boolean;
++  onSetMember(spaceId: string, profileId: string, role: MyAgentSpacesRole): void;
++  onRemoveMember(spaceId: string, profileId: string): void;
++}) {
++  const available = profiles.filter(
++    (profile) =>
++      profile.profileId !== 'owner' &&
++      !space.members.some((member) => member.profileId === profile.profileId),
++  );
++  const [inviteProfileId, setInviteProfileId] = useState('');
++  const [inviteRole, setInviteRole] = useState<MyAgentSpacesRole>('can_view');
++  const selected = available.some((profile) => profile.profileId === inviteProfileId)
++    ? inviteProfileId
++    : (available[0]?.profileId ?? '');
++
++  return (
++    <article className="ss-space">
++      <header className="ss-space-head">
++        <h4>{space.name}</h4>
++        {space.description && <p className="ss-space-desc">{space.description}</p>}
++      </header>
++      {space.members.length > 0 ? (
++        <ul className="ss-members">
++          {space.members.map((member) => (
++            <li key={member.profileId} className="ss-member-row">
++              <span className="ss-member-name">{profileName(profiles, member.profileId)}</span>
++              <select
++                className="ss-select"
++                aria-label={`Role for ${profileName(profiles, member.profileId)} in ${space.name}`}
++                value={member.role}
++                disabled={busy}
++                onChange={(event) =>
++                  onSetMember(space.id, member.profileId, event.target.value as MyAgentSpacesRole)
++                }
++              >
++                {roleOptions.map((option) => (
++                  <option key={option.value} value={option.value}>
++                    {option.label}
++                  </option>
++                ))}
++              </select>
++              <Button
++                type="button"
++                variant="ghost"
++                size="sm"
++                disabled={busy}
++                onClick={() => onRemoveMember(space.id, member.profileId)}
++              >
++                Remove
++              </Button>
++            </li>
++          ))}
++        </ul>
++      ) : (
++        <p className="ss-hint">No one is invited to this shared space yet.</p>
++      )}
++      {available.length > 0 ? (
++        <form
++          className="ss-invite"
++          onSubmit={(event) => {
++            event.preventDefault();
++            if (busy || !selected) return;
++            onSetMember(space.id, selected, inviteRole);
++          }}
++        >
++          <label className="ss-field">
++            <span>Invite profile</span>
++            <select
++              className="ss-select"
++              value={selected}
++              disabled={busy}
++              onChange={(event) => setInviteProfileId(event.target.value)}
++            >
++              {available.map((profile) => (
++                <option key={profile.profileId} value={profile.profileId}>
++                  {profile.displayName || profile.profileId}
++                </option>
++              ))}
++            </select>
++          </label>
++          <label className="ss-field">
++            <span>Role</span>
++            <select
++              className="ss-select"
++              value={inviteRole}
++              disabled={busy}
++              onChange={(event) => setInviteRole(event.target.value as MyAgentSpacesRole)}
++            >
++              {roleOptions.map((option) => (
++                <option key={option.value} value={option.value}>
++                  {option.label}
++                </option>
++              ))}
++            </select>
++          </label>
++          <Button type="submit" variant="secondary" size="sm" disabled={busy || !selected}>
++            Invite
++          </Button>
++        </form>
++      ) : (
++        <p className="ss-hint">
++          Member profiles come from My apps. Every available member is already in this space.
++        </p>
++      )}
++    </article>
++  );
++}
++
++export function SharedSpacesPanel() {
++  const [snapshot, setSnapshot] = useState<MyAgentSpacesSnapshot | null>(null);
++  const [loaded, setLoaded] = useState(false);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++  const [newName, setNewName] = useState('');
++  const [newDescription, setNewDescription] = useState('');
++
++  useEffect(() => {
++    let alive = true;
++    void myAgentSpacesSnapshot().then((answer) => {
++      if (!alive) return;
++      setSnapshot(answer);
++      if (!answer.ok) setError(answer.message || 'Shared spaces could not be read right now.');
++      setLoaded(true);
++    });
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  async function apply(
++    request: () => Promise<MyAgentSpacesSnapshot>,
++    fallback: string,
++  ): Promise<void> {
++    if (busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      const answer = await request();
++      if (answer.ok) {
++        setSnapshot(answer);
++      } else {
++        setError(answer.message || fallback);
++      }
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  async function createSpace(event: React.FormEvent) {
++    event.preventDefault();
++    if (busy || !newName.trim()) return;
++    setBusy(true);
++    setError('');
++    try {
++      const answer = await myAgentSpacesCreate({
++        name: newName.trim(),
++        description: newDescription.trim(),
++      });
++      if (answer.ok) {
++        setSnapshot(answer);
++        setNewName('');
++        setNewDescription('');
++      } else {
++        setError(answer.message || 'The shared space could not be created right now.');
++      }
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const profiles = snapshot?.profiles ?? [];
++  const phones = snapshot?.phones ?? [];
++  const spaces = snapshot?.shared ?? [];
++  const knownProfiles: { profileId: string; displayName: string }[] = [
++    { profileId: 'owner', displayName: 'Owner' },
++  ];
++  for (const profile of profiles) {
++    if (
++      profile.profileId !== 'owner' &&
++      !knownProfiles.some((item) => item.profileId === profile.profileId)
++    ) {
++      knownProfiles.push({
++        profileId: profile.profileId,
++        displayName: profile.displayName || profile.profileId,
++      });
++    }
++  }
++  for (const phone of phones) {
++    if (!knownProfiles.some((item) => item.profileId === phone.profileId)) {
++      knownProfiles.push({ profileId: phone.profileId, displayName: phone.profileId });
++    }
++  }
++
++  return (
++    <section className="ss-panel" aria-labelledby="ss-title">
++      <header className="ss-head">
++        <h2 id="ss-title">Shared spaces & per-phone profiles</h2>
++        <p className="ss-note" role="status" aria-live="polite">Each phone keeps its own private space. Shared spaces never share personal Gmail, Calendar or passwords.</p>
++      </header>
++
++      {!loaded && <p className="ss-hint">Reading shared spaces…</p>}
++
++      {snapshot && snapshot.offline && (
++        <Notice kind="info">
++          {snapshot.message ||
++            'Shared spaces are not available yet. Each phone still keeps its own private space.'}
++        </Notice>
++      )}
++
++      {snapshot && (
++        <>
++          <div className="ss-section">
++            <h3>Phone profiles</h3>
++            {phones.length === 0 ? (
++              <p className="ss-hint">Add a phone to choose its profile.</p>
++            ) : (
++              <ul className="ss-phone-list">
++                {phones.map((phone) => (
++                  <li key={phone.id} className="ss-phone-row">
++                    <span className="ss-phone-name">{phone.name}</span>
++                    <select
++                      className="ss-select"
++                      aria-label={`Profile for ${phone.name}`}
++                      value={phone.profileId}
++                      disabled={busy}
++                      onChange={(event) => {
++                        const profileId = event.target.value;
++                        void apply(
++                          () => myAgentSpacesAssignPhone({ phoneId: phone.id, profileId }),
++                          'The phone profile could not be changed right now.',
++                        );
++                      }}
++                    >
++                      {knownProfiles.map((profile) => (
++                        <option key={profile.profileId} value={profile.profileId}>
++                          {profile.displayName} ({profile.profileId})
++                        </option>
++                      ))}
++                    </select>
++                  </li>
++                ))}
++              </ul>
++            )}
++          </div>
++
++          <div className="ss-section">
++            <h3>Shared spaces</h3>
++            {spaces.length === 0 ? (
++              <p className="ss-hint">Make a shared space for the member profiles you choose.</p>
++            ) : (
++              <div className="ss-spaces">
++                {spaces.map((space) => (
++                  <SpaceCard
++                    key={space.id}
++                    space={space}
++                    profiles={profiles}
++                    busy={busy}
++                    onSetMember={(spaceId, profileId, role) => {
++                      void apply(
++                        () => myAgentSpacesSetMember({ spaceId, profileId, role }),
++                        'The shared space member could not be saved right now.',
++                      );
++                    }}
++                    onRemoveMember={(spaceId, profileId) => {
++                      void apply(
++                        () => myAgentSpacesRemoveMember({ spaceId, profileId }),
++                        'The shared space member could not be removed right now.',
++                      );
++                    }}
++                  />
++                ))}
++              </div>
++            )}
++            <form className="ss-create" onSubmit={(event) => void createSpace(event)}>
++              <label className="ss-field">
++                <span>Space name</span>
++                <input
++                  value={newName}
++                  maxLength={80}
++                  disabled={busy}
++                  placeholder="For example: Family plans"
++                  onChange={(event) => setNewName(event.target.value)}
++                />
++              </label>
++              <label className="ss-field">
++                <span>Description</span>
++                <input
++                  value={newDescription}
++                  maxLength={300}
++                  disabled={busy}
++                  placeholder="Optional"
++                  onChange={(event) => setNewDescription(event.target.value)}
++                />
++              </label>
++              <Button type="submit" size="sm" disabled={busy || !newName.trim()}>
++                Create shared space
++              </Button>
++            </form>
++          </div>
++        </>
++      )}
++
++      {error && (
++        <Notice kind="error" onDismiss={() => setError('')}>
++          {error}
++        </Notice>
++      )}
++    </section>
++  );
++}
++
++export default SharedSpacesPanel;
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index 9055044..cb7e43d 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -4,6 +4,7 @@
+ export type PhoneSummary = {
+   id: string;
+   name: string;
++  profileId?: string;
+   addedAt: string;
+   lastSeen: string | null;
+ };
+@@ -162,6 +163,20 @@ export type MyAgentDesktopBridge = {
+     takeover(payload: { takenOver: boolean }): Promise<MyAgentComputerStatus>;
+     stopAll(): Promise<MyAgentComputerStatus>;
+   };
++  spaces?: {
++    snapshot(): Promise<MyAgentSpacesSnapshot>;
++    assignPhone(payload: { phoneId: string; profileId: string }): Promise<MyAgentSpacesSnapshot>;
++    create(payload: { name: string; description?: string }): Promise<MyAgentSpacesSnapshot>;
++    setMember(payload: {
++      spaceId: string;
++      profileId: string;
++      role: MyAgentSpacesRole;
++    }): Promise<MyAgentSpacesSnapshot>;
++    removeMember(payload: {
++      spaceId: string;
++      profileId: string;
++    }): Promise<MyAgentSpacesSnapshot>;
++  };
+   calm?: {
+     get(): Promise<MyAgentCalmAnswer>;
+     update(patch: Record<string, unknown>): Promise<MyAgentCalmAnswer>;
+@@ -520,6 +535,42 @@ export type MyAgentComputerStatus = {
+   message?: string;
+ };
+ 
++export type MyAgentSpacesRole = 'can_view' | 'can_use' | 'can_edit_code';
++
++export type MyAgentSpacesProfile = {
++  profileId: string;
++  displayName: string;
++  role: 'owner' | 'member' | string;
++};
++
++export type MyAgentSpacesMember = {
++  profileId: string;
++  role: MyAgentSpacesRole;
++};
++
++export type MyAgentSpacesSharedSpace = {
++  id: string;
++  name: string;
++  description: string;
++  createdAt: string;
++  members: MyAgentSpacesMember[];
++};
++
++export type MyAgentSpacesPhone = {
++  id: string;
++  name: string;
++  profileId: string;
++};
++
++export type MyAgentSpacesSnapshot = {
++  ok: boolean;
++  profiles: MyAgentSpacesProfile[];
++  shared: MyAgentSpacesSharedSpace[];
++  phones: MyAgentSpacesPhone[];
++  offline?: boolean;
++  message?: string;
++};
++
+ 
+ export type MyAgentCalmTopic = 'calendar' | 'mail' | 'tasks' | 'apps' | 'finance' | 'suggestions';
+ 
+diff --git a/src/web/lib/myagent-spaces.ts b/src/web/lib/myagent-spaces.ts
+new file mode 100644
+index 0000000..6de927c
+--- /dev/null
++++ b/src/web/lib/myagent-spaces.ts
+@@ -0,0 +1,53 @@
++// Shared Spaces bridge helpers for the desktop window. They live in their own
++// module so the phones page loads them with its lazy Shared spaces panel.
++import type {
++  MyAgentDesktopBridge,
++  MyAgentSpacesRole,
++  MyAgentSpacesSnapshot,
++} from './myagent-desktop';
++
++type SpacesBridge = NonNullable<MyAgentDesktopBridge['spaces']>;
++
++const UNAVAILABLE = 'Shared spaces are not available in this window.';
++
++function spacesBridge(): SpacesBridge | null {
++  return (window as unknown as { myAgentDesktop?: { spaces?: SpacesBridge } }).myAgentDesktop?.spaces ?? null;
++}
++
++function spacesFailure(message: string): MyAgentSpacesSnapshot {
++  return { ok: false, profiles: [], shared: [], phones: [], message };
++}
++
++async function callSpaces(
++  run: (bridge: SpacesBridge) => Promise<MyAgentSpacesSnapshot>,
++  fallback: string,
++): Promise<MyAgentSpacesSnapshot> {
++  const bridge = spacesBridge();
++  if (typeof bridge?.snapshot !== 'function') return spacesFailure(UNAVAILABLE);
++  try {
++    const answer = await run(bridge);
++    return answer && typeof answer === 'object' ? answer : spacesFailure(fallback);
++  } catch (cause) {
++    return spacesFailure(cause instanceof Error && cause.message ? cause.message : fallback);
++  }
++}
++
++export async function myAgentSpacesSnapshot(): Promise<MyAgentSpacesSnapshot> {
++  return callSpaces((bridge) => bridge.snapshot(), 'The shared spaces could not be read right now.');
++}
++
++export async function myAgentSpacesAssignPhone(payload: { phoneId: string; profileId: string }): Promise<MyAgentSpacesSnapshot> {
++  return callSpaces((bridge) => bridge.assignPhone(payload), 'The phone profile could not be changed right now.');
++}
++
++export async function myAgentSpacesCreate(payload: { name: string; description?: string }): Promise<MyAgentSpacesSnapshot> {
++  return callSpaces((bridge) => bridge.create(payload), 'The shared space could not be created right now.');
++}
++
++export async function myAgentSpacesSetMember(payload: { spaceId: string; profileId: string; role: MyAgentSpacesRole }): Promise<MyAgentSpacesSnapshot> {
++  return callSpaces((bridge) => bridge.setMember(payload), 'The shared space member could not be saved right now.');
++}
++
++export async function myAgentSpacesRemoveMember(payload: { spaceId: string; profileId: string }): Promise<MyAgentSpacesSnapshot> {
++  return callSpaces((bridge) => bridge.removeMember(payload), 'The shared space member could not be removed right now.');
++}
+diff --git a/src/web/pages/phones.tsx b/src/web/pages/phones.tsx
+index 3373d70..bff4fa0 100644
+--- a/src/web/pages/phones.tsx
++++ b/src/web/pages/phones.tsx
+@@ -1,8 +1,10 @@
+-import { useCallback, useEffect, useRef, useState } from 'react';
++import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+ import { Button, Notice } from '../ui/ui';
+ import { myAgentDesktop, type PhoneAccessSnapshot, type PhoneSummary } from '../lib/myagent-desktop';
+ import './phones.css';
+ 
++const SharedSpacesPanel = lazy(() => import('../components/shared-spaces-panel'));
++
+ function formatWhen(value: string | null | undefined, fallback: string) {
+   if (!value) return fallback;
+   const date = new Date(value);
+@@ -865,6 +867,10 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+         </section>
+       )}
+ 
++      <Suspense fallback={null}>
++        <SharedSpacesPanel />
++      </Suspense>
++
+       {snapshot && !ready && !olderSetup && phones.length === 0 && view && (
+         <p className="ma-hint ma-bottom-hint">
+           Phone access starts when Tailscale is ready on this PC.
