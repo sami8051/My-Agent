@@ -9,6 +9,7 @@ import path from 'node:path';
 import { appRoot, nodDir } from './helpers.mjs';
 
 const patchFile = path.join(appRoot, 'rebrand', 'patches', '51-task-3e-topbar-fix.patch');
+const patch53File = path.join(appRoot, 'rebrand', 'patches', '53-task-3g-global-titlebar.patch');
 const read = (rel) => fs.readFileSync(path.join(nodDir(), rel), 'utf8');
 
 function ruleBlock(css, selector) {
@@ -79,8 +80,8 @@ test('desktop chat top is a non-overlapping 56px header bar clear of window cont
     /position:\s*relative;/,
     /inset:\s*auto;/,
     /flex:\s*none;/,
-    /height:\s*56px;/,
-    /padding:\s*6px calc\(16px \+ var\(--window-controls-width, 140px\)\) 6px 16px;/,
+    /height:\s*48px;/,
+    /padding:\s*6px 16px;/,
     /display:\s*flex;/,
     /align-items:\s*center;/,
     /justify-content:\s*center;/,
@@ -92,9 +93,19 @@ test('desktop chat top is a non-overlapping 56px header bar clear of window cont
     assert.match(header, declaration, `desktop .chat-top rule is missing ${declaration}`);
   }
   assert.equal(/position:\s*absolute/.test(header), false, 'desktop .chat-top must not float');
+  assert.equal(
+    /--window-controls-width/.test(header),
+    false,
+    'desktop .chat-top must not reserve window control space above the shell',
+  );
 
   const tools = ruleBlock(css, ":root[data-desktop='true'] .chat-top-tools");
-  assert.match(tools, /right:\s*calc\(16px \+ var\(--window-controls-width, 140px\)\);/);
+  assert.match(tools, /right:\s*16px;/);
+  assert.equal(
+    /--window-controls-width/.test(tools),
+    false,
+    'desktop .chat-top-tools must not reserve window control space above the shell',
+  );
   assert.match(tools, /top:\s*50%;/);
   assert.match(tools, /transform:\s*translateY\(-50%\);/);
 
@@ -121,7 +132,7 @@ test('desktop chat top is a non-overlapping 56px header bar clear of window cont
 
   // The sidebar clears the titlebar and the + button sits in flow below it.
   const sidebar = ruleBlock(css, ":root[data-desktop='true'] .sidebar");
-  assert.match(sidebar, /padding-top:\s*calc\(var\(--desktop-titlebar-height\) \+ 8px\);/);
+  assert.match(sidebar, /padding-top:\s*12px;/);
   const sidebarTop = ruleBlock(
     css,
     ":root[data-desktop='true'] .sidebar:not(.sidebar-rail) .bot-top",
@@ -136,11 +147,32 @@ test('patch 51 applies cleanly to the prepared bots.css in both directions', asy
   const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'task-3e-'));
   try {
     const target = path.join(tempDir, 'src', 'web', 'components', 'bots.css');
+    const styleTarget = path.join(tempDir, 'src', 'web', 'styles.css');
+    const pageTitleTarget = path.join(tempDir, 'src', 'web', 'components', 'page-title.css');
+    const phonesTarget = path.join(tempDir, 'src', 'web', 'pages', 'phones.css');
     const viteTarget = path.join(tempDir, 'vite.config.ts');
     await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    await fs.promises.mkdir(path.dirname(phonesTarget), { recursive: true });
     await fs.promises.copyFile(path.join(nodDir(), 'src', 'web', 'components', 'bots.css'), target);
+    await fs.promises.copyFile(path.join(nodDir(), 'src', 'web', 'styles.css'), styleTarget);
+    await fs.promises.copyFile(
+      path.join(nodDir(), 'src', 'web', 'components', 'page-title.css'),
+      pageTitleTarget,
+    );
+    await fs.promises.copyFile(path.join(nodDir(), 'src', 'web', 'pages', 'phones.css'), phonesTarget);
     await fs.promises.copyFile(path.join(nodDir(), 'vite.config.ts'), viteTarget);
     const env = { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(tempDir) };
+    assert.equal(fs.existsSync(patch53File), true, 'patch 53 must exist above patch 51');
+    const reverse53 = spawnSync(
+      'git',
+      ['-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', '--reverse', patch53File],
+      { cwd: tempDir, encoding: 'utf8', env },
+    );
+    assert.equal(
+      reverse53.status,
+      0,
+      `patch 53 must reverse-apply cleanly to the prepared bots.css: ${reverse53.stderr}`,
+    );
     const reverse = spawnSync(
       'git',
       ['-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', '--reverse', patchFile],
@@ -182,10 +214,44 @@ test('patch 51 applies cleanly to the prepared bots.css in both directions', asy
       { cwd: tempDir, encoding: 'utf8', env },
     );
     assert.equal(reapply.status, 0, `patch 51 must reapply cleanly: ${reapply.stderr}`);
+    const check53 = spawnSync(
+      'git',
+      ['-c', 'core.autocrlf=false', 'apply', '--check', '--whitespace=nowarn', patch53File],
+      { cwd: tempDir, encoding: 'utf8', env },
+    );
+    assert.equal(
+      check53.status,
+      0,
+      `patch 53 must apply cleanly above patch 51: ${check53.stderr}`,
+    );
+    const apply53 = spawnSync(
+      'git',
+      ['-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', patch53File],
+      { cwd: tempDir, encoding: 'utf8', env },
+    );
+    assert.equal(apply53.status, 0, `patch 53 must reapply cleanly: ${apply53.stderr}`);
     assert.equal(
       await fs.promises.readFile(target, 'utf8'),
       await fs.promises.readFile(path.join(nodDir(), 'src', 'web', 'components', 'bots.css'), 'utf8'),
-      'the prepared bots.css must match patch 51 applied to the base',
+      'the prepared bots.css must match patches 51 and 53 applied to the base',
+    );
+    assert.equal(
+      await fs.promises.readFile(styleTarget, 'utf8'),
+      await fs.promises.readFile(path.join(nodDir(), 'src', 'web', 'styles.css'), 'utf8'),
+      'the prepared styles.css must match patch 53 applied to the base',
+    );
+    assert.equal(
+      await fs.promises.readFile(pageTitleTarget, 'utf8'),
+      await fs.promises.readFile(
+        path.join(nodDir(), 'src', 'web', 'components', 'page-title.css'),
+        'utf8',
+      ),
+      'the prepared page-title.css must match patch 53 applied to the base',
+    );
+    assert.equal(
+      await fs.promises.readFile(phonesTarget, 'utf8'),
+      await fs.promises.readFile(path.join(nodDir(), 'src', 'web', 'pages', 'phones.css'), 'utf8'),
+      'the prepared phones.css must match patch 53 applied to the base',
     );
     assert.equal(
       await fs.promises.readFile(viteTarget, 'utf8'),

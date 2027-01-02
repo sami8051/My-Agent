@@ -1,0 +1,120 @@
+diff --git a/src/web/components/bots.css b/src/web/components/bots.css
+index 6243d6d..a5beaab 100644
+--- a/src/web/components/bots.css
++++ b/src/web/components/bots.css
+@@ -74,7 +74,7 @@
+ }
+ :root[data-desktop='true'] .sidebar {
+   z-index: 22;
+-  padding-top: calc(var(--desktop-titlebar-height) + 8px);
++  padding-top: 12px;
+ }
+ .bot-nav {
+   display: flex;
+@@ -371,8 +371,8 @@
+   position: relative;
+   inset: auto;
+   flex: none;
+-  height: 56px;
+-  padding: 6px calc(16px + var(--window-controls-width, 140px)) 6px 16px;
++  height: 48px;
++  padding: 6px 16px;
+   display: flex;
+   align-items: center;
+   justify-content: center;
+@@ -383,7 +383,7 @@
+ }
+ :root[data-desktop='true'] .chat-top-tools {
+   top: 50%;
+-  right: calc(16px + var(--window-controls-width, 140px));
++  right: 16px;
+   transform: translateY(-50%);
+ }
+ :root[data-desktop='true'] :is(.chat-pill, .chat-top-tools) {
+diff --git a/src/web/components/page-title.css b/src/web/components/page-title.css
+index c5228cb..3fe90f4 100644
+--- a/src/web/components/page-title.css
++++ b/src/web/components/page-title.css
+@@ -44,10 +44,7 @@
+   padding-top: 24px;
+ }
+ :root[data-desktop='true'] .page-header {
+-  position: sticky;
+-}
+-:root[data-desktop='true'] .main-workspace:has(> .page-header) {
+-  padding-top: 0;
++  z-index: 21;
+ }
+ .page-header.is-large {
+   padding-inline: max(
+@@ -72,19 +69,6 @@
+   flex: 0 1 320px;
+   min-width: 120px;
+ }
+-:root[data-desktop='true'] .main-workspace:has(.page-header.is-large) {
+-  padding-top: 0;
+-}
+-:root[data-desktop='true'] .page-header {
+-  z-index: 21;
+-  padding-right: calc(16px + var(--window-controls-width, 0px));
+-}
+-:root[data-desktop='true'] .page-header.is-large {
+-  padding-right: calc(
+-    max(var(--page-inline), calc((100% - var(--page-width)) / 2 + var(--page-inline))) +
+-      var(--window-controls-width, 0px)
+-  );
+-}
+ @media (max-width: 640px) {
+   .page-header.is-large {
+     flex-wrap: wrap;
+diff --git a/src/web/pages/phones.css b/src/web/pages/phones.css
+index c9665ac..70dff06 100644
+--- a/src/web/pages/phones.css
++++ b/src/web/pages/phones.css
+@@ -12,6 +12,9 @@
+   flex-direction: column;
+   gap: 20px;
+ }
++.content-page.secondary-page.ma-phones-page {
++  padding-top: 24px;
++}
+ .ma-phones-heading h1 {
+   margin: 0;
+ }
+diff --git a/src/web/styles.css b/src/web/styles.css
+index 932c970..75b2d84 100644
+--- a/src/web/styles.css
++++ b/src/web/styles.css
+@@ -20,6 +20,10 @@
+     100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)
+   );
+ }
++:root[data-desktop='true'],
++:root[data-desktop='true'] body {
++  overflow: hidden;
++}
+ :root[data-desktop='true'] body {
+   padding-top: var(--desktop-titlebar-height);
+ }
+@@ -31,14 +35,16 @@
+   -webkit-app-region: drag;
+   user-select: none;
+ }
++:root[data-desktop='true'] .desktop-titlebar {
++  background: var(--color-bg-page);
++  border-bottom: 1px solid var(--color-border-secondary);
++  z-index: 40;
++}
+ :root[data-desktop='true'] .app-shell {
+-  height: 100dvh;
+-  margin-top: calc(-1 * var(--desktop-titlebar-height));
++  height: calc(100dvh - var(--desktop-titlebar-height));
++  margin-top: 0;
+ }
+ :root[data-desktop='true'] .main-workspace {
+-  padding-top: var(--desktop-titlebar-height);
+-}
+-:root[data-desktop='true'] .main-workspace:has(> :is(.chat-route, .bot-chat-route):not([hidden])) {
+   padding-top: 0;
+ }
+ :root[data-desktop='true'] .day-divider span {
