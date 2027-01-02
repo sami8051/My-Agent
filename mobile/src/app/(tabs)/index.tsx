@@ -190,15 +190,23 @@ function AnswerArea({
   working,
   waitingForOwner,
   failed,
+  lastAssistantText,
 }: {
   working: boolean;
   waitingForOwner: boolean;
   failed: boolean;
+  lastAssistantText: string;
 }) {
   const { streamStore, activeBotId, online } = useApp();
   useSyncExternalStore(streamStore.subscribe, streamStore.getVersion);
   const streams = streamsForChat(streamStore.getCurrentActive(), activeBotId);
-  const entries = Object.entries(streams).filter(([, text]) => text.length > 0);
+  const seenTexts = new Set<string>(lastAssistantText ? [lastAssistantText] : []);
+  const entries = Object.entries(streams).filter(([, text]) => {
+    const trimmed = text.trim();
+    if (!trimmed || seenTexts.has(trimmed)) return false;
+    seenTexts.add(trimmed);
+    return true;
+  });
   const streamingText = entries.length > 0;
   const indicator = answerIndicator({
     streamingText,
@@ -1065,6 +1073,11 @@ function ChatContent() {
                     working={workingHere}
                     waitingForOwner={pendingDecision}
                     failed={lastTurnFailed && !workingHere}
+                    lastAssistantText={(() => {
+                      const last = messages[messages.length - 1];
+                      if (!last || last.role !== 'assistant') return '';
+                      return (last.displayText || last.text || '').trim();
+                    })()}
                   />
                 </View>
               }
