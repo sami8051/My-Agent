@@ -566,12 +566,12 @@ test('Home Wi-Fi IPC, preload, bridge, UI and patch 45 are wired with the owner 
   );
   assert.match(
     main,
-    /ipcMain\.handle\('myagent:phones:add', async \(event, name, mode\) => \{\n\s+if \(!isEngine\(event\)\) throw new Error\('This action is unavailable\.'\);\n\s+if \(!phoneAccess\) throw new Error\('Phone access is not ready\. Try again\.'\);\n\s+return phoneAccess\.addPhone\(name, mode \? \{ mode \} : \{\}\);/,
+    /ipcMain\.handle\('myagent:phones:add', async \(event, name, mode, audience\) => \{\n\s+if \(!isEngine\(event\)\) throw new Error\('This action is unavailable\.'\);\n\s+if \(!phoneAccess\) throw new Error\('Phone access is not ready\. Try again\.'\);\n\s+return phoneAccess\.addPhone\(name, \{\n\s+\.\.\.\(mode \? \{ mode \} : \{\}\),\n\s+\.\.\.\(audience \? \{ audience \} : \{\}\),\n\s+\}\);/,
   );
 
   const preload = read('desktop/preload/engine.cjs');
   for (const needed of [
-    "add: (name, mode) => invoke('myagent:phones:add', name, mode),",
+    "add: (name, mode, audience) => invoke('myagent:phones:add', name, mode, audience),",
     "setHomeWifi: (enabled) => invoke('myagent:phones:set-home-wifi', enabled),",
   ]) {
     assert.ok(preload.includes(needed), `preload is missing: ${needed}`);
@@ -582,7 +582,7 @@ test('Home Wi-Fi IPC, preload, bridge, UI and patch 45 are wired with the owner 
     'homeWifiEnabled: boolean;',
     'homeWifiAddress: string | null;',
     'homeWifiQrSvg: string | null;',
-    "add(name: string, mode?: 'tailscale' | 'home-wifi'): Promise<PhoneAccessSnapshot>;",
+    "add(\n      name: string,\n      mode?: 'tailscale' | 'home-wifi',\n      audience?: 'owner' | 'member',\n    ): Promise<PhoneAccessSnapshot>;",
     'setHomeWifi(enabled: boolean): Promise<PhoneAccessSnapshot>;',
   ]) {
     assert.ok(bridge.includes(needed), `myagent-desktop.ts is missing: ${needed}`);
@@ -602,7 +602,7 @@ test('Home Wi-Fi IPC, preload, bridge, UI and patch 45 are wired with the owner 
     'bridge.phones.setHomeWifi(enabled)',
     'snapshot.homeWifiAddress',
     'snapshot.homeWifiQrSvg',
-    "bridge.phones.add(name.trim(), chosen)",
+    "bridge.phones.add(name.trim(), chosen, audience)",
     'Home Wi-Fi (at home, no Tailscale)',
   ]) {
     assert.ok(page.includes(needed), `phones.tsx is missing: ${needed}`);

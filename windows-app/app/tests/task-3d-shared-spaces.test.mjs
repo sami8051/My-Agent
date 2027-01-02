@@ -140,9 +140,11 @@ test('profile and role validation are strict; the forwarded header is always saf
     { profileId: 'owner\r\nx-injected: 1' },
     { profileId: 7 },
   ]) {
-    const header = buildForwardedProfileHeader(phone);
-    assert.deepEqual(Object.keys(header), ['x-myagent-profile']);
-    assert.equal(header['x-myagent-profile'], 'owner');
+    assert.equal(
+      buildForwardedProfileHeader(phone),
+      null,
+      `a missing or invalid profile must fail closed for ${JSON.stringify(phone)}`,
+    );
   }
 });
 
@@ -638,7 +640,9 @@ test('patch 50, owner-only IPC guards, preload/bridge helpers and the phones pag
   const preparedGateway = read('desktop/main/myagent/gateway.mjs');
   assert.ok(preparedGateway.includes('buildForwardedProfileHeader'));
   assert.ok(preparedGateway.includes("if (name === 'x-myagent-profile') continue;"));
-  assert.ok(preparedGateway.includes('Object.assign(headers, buildForwardedProfileHeader(auth.phone))'));
+  assert.ok(preparedGateway.includes('const profileHeader = buildForwardedProfileHeader(auth.phone);'));
+  assert.ok(preparedGateway.includes('if (!profileHeader)'));
+  assert.ok(preparedGateway.includes('Object.assign(headers, profileHeader);'));
 
   for (const file of ['app/gateway.mjs', 'app/phones.mjs', 'app/phone-access.mjs']) {
     const text = fs.readFileSync(path.join(appRoot, file), 'utf8');

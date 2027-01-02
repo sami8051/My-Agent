@@ -1,16 +1,68 @@
 // Phones: the list of phones, pending connection codes, keys as SHA-256 only,
 // and the pause after wrong keys. One phone key opens the phone gateway.
 import { EventEmitter } from 'node:events';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_PROFILE_ID, validateProfileId } from './shared-spaces-bridge.mjs';
+import {
+  DEFAULT_PROFILE_ID,
+  isAllowedPhoneProfileId,
+  isMemberProfileId,
+  validateProfileId,
+} from './shared-spaces-bridge.mjs';
 
 const FILE_VERSION = 1;
 const MAX_TOKEN_CHARS = 512;
 const MAX_SENDER_CHARS = 80;
 const MAX_NOTICES = 50;
+const MAX_BOT_ID_CHARS = 256;
+const DEFAULT_MAX_MEMBER_BOTS = 25;
+const DEFAULT_MEMBER_PERSIST_DELAY_MS = 25;
+
+/**
+ * Allocate an opaque member profile id that is not derived from any display
+ * name. The caller checks uniqueness across phones, pending codes and bots.
+ * @returns {string}
+ */
+function makeMemberProfileId() {
+  return `member-${randomBytes(8).toString('hex')}`;
+}
+
+/**
+ * A paired phone may be the owner or an isolated member profile.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function cleanAddProfileId(value) {
+  if (value === undefined || value === null) return DEFAULT_PROFILE_ID;
+  if (!isAllowedPhoneProfileId(value)) {
+    throw new Error('Choose a valid profile.');
+  }
+  return value;
+}
+
+/**
+ * Resolve a stored profile: only an explicit owner or a valid member id is
+ * accepted. Everything else fails closed to an empty id (no access), never
+ * to the owner profile.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function storedProfileId(value) {
+  return isAllowedPhoneProfileId(value) ? /** @type {string} */ (value) : '';
+}
+
+/** @param {unknown} value */
+function cleanMemberBotId(value) {
+  if (typeof value !== 'string') throw new Error('The bot id must be text.');
+  const botId = value.trim();
+  if (botId.length === 0 || botId.length > MAX_BOT_ID_CHARS) {
+    throw new Error('The bot id is not valid.');
+  }
+  if (/[\u0000-\u001f\u007f]/.test(botId)) throw new Error('The bot id is not valid.');
+  return botId;
+}
 
 /** @param {string} token */
 export function hashToken(token) {
@@ -62,6 +114,41 @@ export function protectFileForCurrentUser(file) {
     return false;
   }
   return ok;
+}
+
+/**
+ * Limit a file to this Windows user without blocking the event loop.
+ * @param {string} file
+ * @returns {Promise<boolean>}
+ */
+export function protectFileForCurrentUserAsync(file) {
+  let ok = true;
+  return fs.promises
+    .chmod(file, 0o600)
+    .catch(() => {
+      ok = false;
+    })
+    .then(
+      () =>
+        new Promise((resolve) => {
+          if (process.platform !== 'win32') {
+            resolve(ok);
+            return;
+          }
+          const sid = currentUserSid();
+          if (!sid) {
+            resolve(false);
+            return;
+          }
+          const root = process.env.SystemRoot || 'C:\\Windows';
+          execFile(
+            path.join(root, 'System32', 'icacls.exe'),
+            [file, '/inheritance:r', '/grant:r', `*${sid}:F`],
+            { windowsHide: true, timeout: 5000 },
+            (err) => resolve(err ? false : ok),
+          );
+        }),
+    );
 }
 
 /**
@@ -155,6 +242,9 @@ export class Phones extends EventEmitter {
    *   loopbackWrongLimit?: number,
    *   loopbackWindowMs?: number,
    *   protectFile?: (file: string) => boolean,
+   *   protectFileAsync?: (file: string) => Promise<boolean>,
+   *   maxMemberBotsPerProfile?: number,
+   *   memberPersistDelayMs?: number,
    * }} options
    */
   constructor({
@@ -170,6 +260,9 @@ export class Phones extends EventEmitter {
     loopbackWrongLimit = 60,
     loopbackWindowMs = 60 * 1000,
     protectFile = protectFileForCurrentUser,
+    protectFileAsync,
+    maxMemberBotsPerProfile = DEFAULT_MAX_MEMBER_BOTS,
+    memberPersistDelayMs = DEFAULT_MEMBER_PERSIST_DELAY_MS,
   }) {
     super();
     if (typeof file !== 'string' || file.length === 0) throw new Error('A phones file path is required.');
@@ -185,13 +278,31 @@ export class Phones extends EventEmitter {
     this.loopbackWrongLimit = loopbackWrongLimit;
     this.loopbackWindowMs = loopbackWindowMs;
     this.protectFile = protectFile;
+    this.protectFileAsync =
+      typeof protectFileAsync === 'function'
+        ? protectFileAsync
+        : protectFile !== protectFileForCurrentUser
+          ? async (target) => Boolean(protectFile(target))
+          : protectFileForCurrentUserAsync;
+    if (!Number.isInteger(maxMemberBotsPerProfile) || maxMemberBotsPerProfile < 1) {
+      throw new Error('The member bot limit must be a positive whole number.');
+    }
+    this.maxMemberBotsPerProfile = maxMemberBotsPerProfile;
+    this.memberPersistDelayMs = Number.isFinite(memberPersistDelayMs) && memberPersistDelayMs >= 0
+      ? memberPersistDelayMs
+      : DEFAULT_MEMBER_PERSIST_DELAY_MS;
+    this.memberPersistDirty = false;
+    this.memberPersistTimer = null;
+    this.memberPersistPromise = null;
     this.wrongTimestamps = [];
     this.writeBlocked = false;
 
-    /** @type {Map<string, { id: string, name: string, hash: Buffer, addedAt: string, lastSeen: string | null }>} */
+    /** @type {Map<string, { id: string, name: string, hash: Buffer, addedAt: string, lastSeen: string | null, profileId: string }>} */
     this.phones = new Map();
-    /** @type {Map<string, { id: string, name: string, hash: Buffer, createdAt: string, expiresAt: string, expiresAtMs: number, timer: NodeJS.Timeout | null }>} */
+    /** @type {Map<string, { id: string, name: string, hash: Buffer, createdAt: string, expiresAt: string, expiresAtMs: number, timer: NodeJS.Timeout | null, profileId: string }>} */
     this.pending = new Map();
+    /** @type {Map<string, Set<string>>} */
+    this.memberBots = new Map();
     /** @type {Map<string, { failures: number, pausedUntil: number, lastAt: number, alerted: boolean }>} */
     this.senders = new Map();
     /** @type {{ at: string, sender: string, count: number }[]} */
@@ -208,15 +319,47 @@ export class Phones extends EventEmitter {
     this.load();
   }
 
-  /** @returns {string} */
+  /** @returns {{ id: string, name: string, addedAt: string, lastSeen: string | null, profileId: string }} */
   publicPhone(phone) {
     return {
       id: phone.id,
       name: phone.name,
       addedAt: phone.addedAt,
       lastSeen: phone.lastSeen,
-      profileId: validateProfileId(phone.profileId) ? phone.profileId : DEFAULT_PROFILE_ID,
+      profileId: storedProfileId(phone.profileId),
     };
+  }
+
+  /**
+   * True when a member profile is already bound to a phone, a pending code or
+   * a bot list. Owner is shared and never conflicts.
+   * @param {unknown} profileId
+   * @param {{ excludePhoneId?: string | null, excludePendingId?: string | null }} [options]
+   * @returns {boolean}
+   */
+  isProfileInUse(profileId, { excludePhoneId = null, excludePendingId = null } = {}) {
+    if (!isMemberProfileId(profileId)) return false;
+    for (const phone of this.phones.values()) {
+      if (phone.id === excludePhoneId) continue;
+      if (phone.profileId === profileId) return true;
+    }
+    for (const pending of this.pending.values()) {
+      if (pending.id === excludePendingId) continue;
+      if (pending.profileId === profileId) return true;
+    }
+    return this.memberBots.has(profileId);
+  }
+
+  /**
+   * Allocate an opaque, unique member profile id in the main process.
+   * @returns {string}
+   */
+  allocateMemberProfileId() {
+    for (let i = 0; i < 32; i += 1) {
+      const candidate = makeMemberProfileId();
+      if (isMemberProfileId(candidate) && !this.isProfileInUse(candidate)) return candidate;
+    }
+    throw new Error('A new profile could not be made. Try again.');
   }
 
   load() {
@@ -236,19 +379,32 @@ export class Phones extends EventEmitter {
       return;
     }
     const now = this.now();
+    let migrated = false;
     for (const item of parsed.phones) {
+      let profileId = item.profileId;
+      if (profileId === undefined) {
+        // Controlled upgrade of an older owner-only file: the record gets an
+        // explicit owner profile and is written back below.
+        profileId = DEFAULT_PROFILE_ID;
+        migrated = true;
+      }
       this.phones.set(item.id, {
         id: item.id,
         name: item.name,
         hash: Buffer.from(item.hash, 'hex'),
         addedAt: item.addedAt,
         lastSeen: item.lastSeen ?? null,
-        profileId: validateProfileId(item.profileId) ? item.profileId : DEFAULT_PROFILE_ID,
+        profileId: storedProfileId(profileId),
       });
     }
     for (const item of parsed.pending ?? []) {
       const expiresAtMs = Date.parse(item.expiresAt);
       if (!(expiresAtMs > now)) continue;
+      let profileId = item.profileId;
+      if (profileId === undefined) {
+        profileId = DEFAULT_PROFILE_ID;
+        migrated = true;
+      }
       const entry = {
         id: item.id,
         name: item.name,
@@ -257,10 +413,87 @@ export class Phones extends EventEmitter {
         expiresAt: item.expiresAt,
         expiresAtMs,
         timer: null,
+        profileId: storedProfileId(profileId),
       };
       this.pending.set(entry.id, entry);
       this.scheduleExpiry(entry);
     }
+    if (parsed.memberBots && typeof parsed.memberBots === 'object' && !Array.isArray(parsed.memberBots)) {
+      for (const [profileId, list] of Object.entries(parsed.memberBots)) {
+        if (!isMemberProfileId(profileId) || !Array.isArray(list)) continue;
+        const set = new Set();
+        for (const botId of list) {
+          if (typeof botId === 'string' && botId.length > 0 && botId.length <= MAX_BOT_ID_CHARS) set.add(botId);
+        }
+        if (set.size > 0) this.memberBots.set(profileId, set);
+      }
+    }
+    if (migrated) {
+      try {
+        this.persist();
+      } catch {
+        this.log('The phones file could not be saved.');
+      }
+    }
+  }
+
+  /**
+   * The bot ids one member profile is allowed to reach. Unknown profiles and
+   * the owner key get an empty set.
+   * @param {unknown} profileId
+   * @returns {Set<string>}
+   */
+  getMemberBotIds(profileId) {
+    if (!isMemberProfileId(profileId)) return new Set();
+    const set = this.memberBots.get(/** @type {string} */ (profileId));
+    return set ? new Set(set) : new Set();
+  }
+
+  /**
+   * Allow one member profile to reach a bot it created. The save is debounced
+   * and runs off the main thread so a hot create loop never blocks it.
+   * @param {string} profileId
+   * @param {string} botId
+   * @returns {Set<string>}
+   */
+  addMemberBot(profileId, botId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanBotId = cleanMemberBotId(botId);
+    const existing = this.memberBots.get(profileId);
+    if (existing && existing.has(cleanBotId)) return this.getMemberBotIds(profileId);
+    if (existing && existing.size >= this.maxMemberBotsPerProfile) {
+      throw new Error('This profile already has the maximum number of chats.');
+    }
+    let set = existing;
+    if (!set) {
+      set = new Set();
+      this.memberBots.set(profileId, set);
+    }
+    set.add(cleanBotId);
+    this.scheduleMemberPersist();
+    return this.getMemberBotIds(profileId);
+  }
+
+  /**
+   * Remove one bot from a member profile's allowed list. The save is debounced
+   * and runs off the main thread.
+   * @param {string} profileId
+   * @param {string} botId
+   * @returns {boolean}
+   */
+  removeMemberBot(profileId, botId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanBotId = cleanMemberBotId(botId);
+    const set = this.memberBots.get(profileId);
+    if (!set || !set.has(cleanBotId)) return false;
+    set.delete(cleanBotId);
+    if (set.size === 0) this.memberBots.delete(profileId);
+    this.scheduleMemberPersist();
+    return true;
   }
 
   /** @param {any} parsed */
@@ -277,7 +510,7 @@ export class Phones extends EventEmitter {
       if (!isHexHash(item.hash)) throw new Error('bad phone key hash');
       if (!isIsoDate(item.addedAt)) throw new Error('bad added time');
       if (item.lastSeen !== null && item.lastSeen !== undefined && !isIsoDate(item.lastSeen)) throw new Error('bad last seen time');
-      if (item.profileId !== undefined && !validateProfileId(item.profileId)) throw new Error('bad phone profile');
+      if (item.profileId !== undefined && !isAllowedPhoneProfileId(item.profileId)) throw new Error('bad phone profile');
       seen.add(item.id);
     }
     for (const item of parsed.pending ?? []) {
@@ -286,7 +519,27 @@ export class Phones extends EventEmitter {
       if (typeof item.name !== 'string' || item.name.trim() === '') throw new Error('bad pending name');
       if (!isHexHash(item.hash)) throw new Error('bad pending key hash');
       if (!isIsoDate(item.createdAt) || !isIsoDate(item.expiresAt)) throw new Error('bad pending time');
+      if (item.profileId !== undefined && !isAllowedPhoneProfileId(item.profileId)) throw new Error('bad pending profile');
       seen.add(item.id);
+    }
+    if (parsed.memberBots !== undefined) {
+      if (!parsed.memberBots || typeof parsed.memberBots !== 'object' || Array.isArray(parsed.memberBots)) {
+        throw new Error('bad member bots');
+      }
+      for (const [profileId, list] of Object.entries(parsed.memberBots)) {
+        if (!isMemberProfileId(profileId)) throw new Error('bad member bot profile');
+        if (!Array.isArray(list)) throw new Error('bad member bot list');
+        for (const botId of list) {
+          if (
+            typeof botId !== 'string' ||
+            botId.length === 0 ||
+            botId.length > MAX_BOT_ID_CHARS ||
+            /[\u0000-\u001f\u007f]/.test(botId)
+          ) {
+            throw new Error('bad member bot id');
+          }
+        }
+      }
     }
   }
 
@@ -322,6 +575,40 @@ export class Phones extends EventEmitter {
   }
 
   /**
+   * Build the saved file text. Invalid internal profiles are refused.
+   * @param {{ excludePhoneId?: string | null, excludePendingId?: string | null }} [options]
+   */
+  serialize({ excludePhoneId = null, excludePendingId = null } = {}) {
+    const profileForFile = (profileId) => {
+      if (!isAllowedPhoneProfileId(profileId)) throw new Error('A phone profile is not valid.');
+      return /** @type {string} */ (profileId);
+    };
+    const data = {
+      version: FILE_VERSION,
+      phones: [...this.phones.values()]
+        .filter((p) => p.id !== excludePhoneId)
+        .map((p) => ({
+          id: p.id, name: p.name, hash: p.hash.toString('hex'), addedAt: p.addedAt, lastSeen: p.lastSeen,
+          profileId: profileForFile(p.profileId),
+        })),
+      pending: [...this.pending.values()]
+        .filter((p) => p.id !== excludePendingId)
+        .map((p) => ({
+          id: p.id, name: p.name, hash: p.hash.toString('hex'), createdAt: p.createdAt, expiresAt: p.expiresAt,
+          profileId: profileForFile(p.profileId),
+        })),
+      memberBots: Object.fromEntries(
+        [...this.memberBots.keys()]
+          .filter((profileId) => isMemberProfileId(profileId))
+          .sort()
+          .map((profileId) => [profileId, [...this.memberBots.get(profileId)].sort()])
+          .filter(([, list]) => list.length > 0),
+      ),
+    };
+    return `${JSON.stringify(data, null, 2)}\n`;
+  }
+
+  /**
    * Write the file atomically, optionally without one phone or one pending code.
    * @param {{ excludePhoneId?: string | null, excludePendingId?: string | null }} [options]
    */
@@ -329,21 +616,7 @@ export class Phones extends EventEmitter {
     if (this.writeBlocked) {
       throw new Error('The damaged phones file was not kept aside, so the list cannot be saved.');
     }
-    const data = {
-      version: FILE_VERSION,
-      phones: [...this.phones.values()]
-        .filter((p) => p.id !== excludePhoneId)
-        .map((p) => ({
-          id: p.id, name: p.name, hash: p.hash.toString('hex'), addedAt: p.addedAt, lastSeen: p.lastSeen,
-          profileId: validateProfileId(p.profileId) ? p.profileId : DEFAULT_PROFILE_ID,
-        })),
-      pending: [...this.pending.values()]
-        .filter((p) => p.id !== excludePendingId)
-        .map((p) => ({
-          id: p.id, name: p.name, hash: p.hash.toString('hex'), createdAt: p.createdAt, expiresAt: p.expiresAt,
-        })),
-    };
-    const text = `${JSON.stringify(data, null, 2)}\n`;
+    const text = this.serialize({ excludePhoneId, excludePendingId });
     const tmp = `${this.file}.tmp-${randomUUID()}`;
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     let protectedOk = false;
@@ -369,6 +642,89 @@ export class Phones extends EventEmitter {
       this.lastSeenDirty = false;
       this.lastFlushAt = this.now();
     }
+  }
+
+  /**
+   * Write the file without blocking the main thread. Used for member bot
+   * changes, which can arrive in a loop from a phone.
+   * @param {{ excludePhoneId?: string | null, excludePendingId?: string | null }} [options]
+   */
+  async persistAsync({ excludePhoneId = null, excludePendingId = null } = {}) {
+    if (this.writeBlocked) {
+      throw new Error('The damaged phones file was not kept aside, so the list cannot be saved.');
+    }
+    const text = this.serialize({ excludePhoneId, excludePendingId });
+    const tmp = `${this.file}.tmp-${randomUUID()}`;
+    await fs.promises.mkdir(path.dirname(this.file), { recursive: true });
+    let protectedOk = false;
+    try {
+      await fs.promises.writeFile(tmp, '', { encoding: 'utf8', mode: 0o600 });
+      try {
+        protectedOk = Boolean(await this.protectFileAsync(tmp));
+      } catch {
+        protectedOk = false;
+      }
+      await fs.promises.writeFile(tmp, text, { encoding: 'utf8' });
+      await fs.promises.rename(tmp, this.file);
+    } catch (err) {
+      await fs.promises.unlink(tmp).catch(() => {});
+      throw err;
+    }
+    if (!protectedOk && !this.protectWarned) {
+      this.protectWarned = true;
+      this.log('The phones file could not be limited to this Windows user.');
+    }
+    this.writeCount += 1;
+    if (this.lastSeenDirty) {
+      this.lastSeenDirty = false;
+      this.lastFlushAt = this.now();
+    }
+  }
+
+  /** Debounce a member bot save so many changes become one async write. */
+  scheduleMemberPersist() {
+    if (this.writeBlocked) {
+      this.log('The phones file could not be saved.');
+      return;
+    }
+    this.memberPersistDirty = true;
+    if (this.memberPersistTimer || this.memberPersistPromise) return;
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (this.memberPersistTimer === timer) this.memberPersistTimer = null;
+      void this.runMemberPersist();
+    }, this.memberPersistDelayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.memberPersistTimer = timer;
+    this.timers.add(timer);
+  }
+
+  async runMemberPersist() {
+    if (this.memberPersistPromise) return this.memberPersistPromise;
+    if (!this.memberPersistDirty) return undefined;
+    this.memberPersistDirty = false;
+    const task = this.persistAsync()
+      .catch(() => {
+        this.memberPersistDirty = true;
+        this.log('The phones file could not be saved.');
+      })
+      .finally(() => {
+        if (this.memberPersistPromise === task) this.memberPersistPromise = null;
+        if (this.memberPersistDirty && !this.writeBlocked) this.scheduleMemberPersist();
+      });
+    this.memberPersistPromise = task;
+    return task;
+  }
+
+  /** Wait for any pending off-thread phone save. */
+  flush() {
+    if (this.memberPersistTimer) {
+      clearTimeout(this.memberPersistTimer);
+      this.timers.delete(this.memberPersistTimer);
+      this.memberPersistTimer = null;
+      void this.runMemberPersist();
+    }
+    return this.memberPersistPromise ?? Promise.resolve();
   }
 
   /** @param {any} entry */
@@ -403,9 +759,39 @@ export class Phones extends EventEmitter {
   /**
    * Add a pending phone. The code ends after 10 minutes or when cancelled.
    * @param {string} name
+   * @param {{ profileId?: string }} [options]
    */
-  add(name) {
+  add(name, options = {}) {
     const clean = cleanName(name);
+    const optionObject = options && typeof options === 'object' ? /** @type {any} */ (options) : {};
+    const audience =
+      optionObject.audience === undefined || optionObject.audience === null
+        ? null
+        : optionObject.audience;
+    if (audience !== null && audience !== 'owner' && audience !== 'member') {
+      throw new Error('Choose a valid profile.');
+    }
+    let profileId;
+    if (audience === 'member') {
+      if (optionObject.profileId !== undefined && optionObject.profileId !== null) {
+        throw new Error('Choose a valid profile.');
+      }
+      profileId = this.allocateMemberProfileId();
+    } else if (audience === 'owner') {
+      if (
+        optionObject.profileId !== undefined &&
+        optionObject.profileId !== null &&
+        optionObject.profileId !== DEFAULT_PROFILE_ID
+      ) {
+        throw new Error('Choose a valid profile.');
+      }
+      profileId = DEFAULT_PROFILE_ID;
+    } else {
+      profileId = cleanAddProfileId(optionObject.profileId);
+      if (profileId !== DEFAULT_PROFILE_ID && this.isProfileInUse(profileId)) {
+        throw new Error('This profile is already used by another phone.');
+      }
+    }
     const token = generateToken();
     const id = randomUUID();
     const createdAtMs = this.now();
@@ -418,6 +804,7 @@ export class Phones extends EventEmitter {
       expiresAt: iso(expiresAtMs),
       expiresAtMs,
       timer: null,
+      profileId,
     };
     this.pending.set(id, entry);
     this.scheduleExpiry(entry);
@@ -428,6 +815,7 @@ export class Phones extends EventEmitter {
       token,
       createdAt: entry.createdAt,
       expiresAt: entry.expiresAt,
+      profileId,
       cancel: () => this.cancelPending(id),
     };
   }
@@ -500,7 +888,7 @@ export class Phones extends EventEmitter {
       hash: pending.hash,
       addedAt: iso(nowMs),
       lastSeen: iso(nowMs),
-      profileId: DEFAULT_PROFILE_ID,
+      profileId: storedProfileId(pending.profileId),
     };
     this.phones.set(entry.id, entry);
     this.persist();
@@ -677,21 +1065,41 @@ export class Phones extends EventEmitter {
    * @param {string} profileId
    */
   setProfile(id, profileId) {
-    if (!validateProfileId(profileId)) throw new Error('Choose a valid profile.');
+    if (!isAllowedPhoneProfileId(profileId)) throw new Error('Choose a valid profile.');
     const phone = this.phones.get(id);
     if (!phone) {
       const err = new Error('Phone not found.');
       err.code = 'PHONE_NOT_FOUND';
       throw err;
     }
-    const previous = validateProfileId(phone.profileId) ? phone.profileId : DEFAULT_PROFILE_ID;
+    const previous = storedProfileId(phone.profileId);
     if (previous === profileId) return this.publicPhone(phone);
-    phone.profileId = profileId;
+    if (profileId === DEFAULT_PROFILE_ID) {
+      throw new Error('The owner profile cannot be assigned here.');
+    }
+    if (this.isProfileInUse(profileId, { excludePhoneId: id })) {
+      throw new Error('This profile is already used by another phone.');
+    }
+    phone.profileId = /** @type {string} */ (profileId);
     try {
       this.persist();
     } catch (error) {
       phone.profileId = previous;
       throw error;
+    }
+    if (isMemberProfileId(previous) !== isMemberProfileId(profileId) || previous !== profileId) {
+      const notice = {
+        at: iso(this.now()),
+        sender: 'phone-profile',
+        count: 1,
+        phoneId: id,
+        from: previous,
+        to: profileId,
+      };
+      this.noticeList.push(notice);
+      if (this.noticeList.length > MAX_NOTICES) this.noticeList.shift();
+      this.log(`Phone profile changed from ${previous || 'none'} to ${profileId}.`);
+      this.emit('notice', notice);
     }
     this.emit('profile', id);
     return this.publicPhone(phone);
@@ -734,6 +1142,18 @@ export class Phones extends EventEmitter {
   close() {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    if (this.memberPersistTimer) {
+      clearTimeout(this.memberPersistTimer);
+      this.memberPersistTimer = null;
+    }
+    if (this.memberPersistDirty && !this.writeBlocked) {
+      try {
+        this.persist();
+        this.memberPersistDirty = false;
+      } catch {
+        this.log('The phones file could not be saved.');
+      }
+    }
     for (const entry of this.pending.values()) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = null;

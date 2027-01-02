@@ -8,6 +8,7 @@ export const PROFILE_HEADER = 'x-myagent-profile';
 export const SPACES_SNAPSHOT_TIMEOUT_MS = 2500;
 
 const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const MEMBER_PROFILE_PATTERN = /^member-[a-z0-9][a-z0-9_-]{0,40}$/;
 
 /**
  * Strict profile id slug: 1 to 48 lowercase letters, digits, "_" or "-".
@@ -16,6 +17,26 @@ const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
  */
 export function validateProfileId(id) {
   return typeof id === 'string' && PROFILE_ID_PATTERN.test(id);
+}
+
+/**
+ * True only for an isolated member profile id ("member-" plus 1 to 41
+ * lowercase letters, digits, "_" or "-").
+ * @param {unknown} id
+ * @returns {boolean}
+ */
+export function isMemberProfileId(id) {
+  return typeof id === 'string' && MEMBER_PROFILE_PATTERN.test(id);
+}
+
+/**
+ * The one rule for a phone profile: the exact string "owner" or a member
+ * profile id. All phone, gateway and access code uses this helper.
+ * @param {unknown} id
+ * @returns {boolean}
+ */
+export function isAllowedPhoneProfileId(id) {
+  return id === DEFAULT_PROFILE_ID || isMemberProfileId(id);
 }
 
 /**
@@ -29,14 +50,14 @@ export function validateSharedSpaceRole(role) {
 
 /**
  * The only profile header the gateway may send upstream. A missing or
- * malformed profile on the phone falls back to the owner profile, so a
- * client value can never be injected.
+ * malformed profile fails closed (null): it never becomes the owner profile.
  * @param {{ profileId?: unknown } | null | undefined} phone
- * @returns {{ 'x-myagent-profile': string }}
+ * @returns {{ 'x-myagent-profile': string } | null}
  */
 export function buildForwardedProfileHeader(phone) {
   const candidate = phone && typeof phone === 'object' ? phone.profileId : undefined;
-  return { [PROFILE_HEADER]: validateProfileId(candidate) ? candidate : DEFAULT_PROFILE_ID };
+  if (!isAllowedPhoneProfileId(candidate)) return null;
+  return { [PROFILE_HEADER]: candidate };
 }
 
 const EMPTY_SNAPSHOT = Object.freeze({

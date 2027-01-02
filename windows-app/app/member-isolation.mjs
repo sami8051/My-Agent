@@ -1,0 +1,319 @@
+// TASK-3F: Pure fail-closed isolation helpers for isolated member phones.
+// No Electron imports and no secrets here. Anything that is not explicitly
+// allowed for a member phone is refused with 403.
+export const OWNER_ONLY_MESSAGE = 'This section is available only to the owner.';
+export const MEMBER_SSE_PING = Object.freeze({ type: 'ping' });
+
+const UUID_SOURCE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const BOT_ROUTE = /^\/api\/bots\/([^/]+)$/;
+const BOT_MESSAGES_ROUTE = /^\/api\/bots\/([^/]+)\/messages$/;
+
+// Exact My apps routes a member phone may call. Each one is profile-scoped:
+// the gateway strips any client profile header and adds the authenticated
+// phone's own x-myagent-profile header. Everything else under /my-apps is 403.
+const MEMBER_MY_APPS_ROUTES = Object.freeze([
+  ['GET', /^\/my-apps\/api\/apps$/],
+  ['GET', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}$`, 'i')],
+  ['GET', /^\/my-apps\/api\/spaces\/profiles$/],
+  ['GET', /^\/my-apps\/api\/spaces\/shared$/],
+  ['POST', /^\/my-apps\/api\/spaces\/shared$/],
+  ['GET', /^\/my-apps\/api\/spaces\/items$/],
+  ['POST', /^\/my-apps\/api\/spaces\/items$/],
+  ['GET', new RegExp(`^/my-apps/api/spaces/items/${UUID_SOURCE}$`, 'i')],
+  ['PATCH', new RegExp(`^/my-apps/api/spaces/items/${UUID_SOURCE}$`, 'i')],
+  ['DELETE', new RegExp(`^/my-apps/api/spaces/items/${UUID_SOURCE}$`, 'i')],
+  ['GET', /^\/my-apps\/api\/media\/jobs$/],
+  ['POST', /^\/my-apps\/api\/media\/jobs$/],
+  ['GET', new RegExp(`^/my-apps/api/media/jobs/${UUID_SOURCE}$`, 'i')],
+  ['POST', new RegExp(`^/my-apps/api/media/jobs/${UUID_SOURCE}/(?:confirm|stop|retry)$`, 'i')],
+  ['GET', /^\/my-apps\/api\/media\/file\/[^/]+$/],
+  ['DELETE', new RegExp(`^/my-apps/api/media/${UUID_SOURCE}$`, 'i')],
+]);
+
+const BOT_FIELDS = Object.freeze(['id', 'name', 'avatar', 'status']);
+const ACTIVITY_FIELDS = Object.freeze([
+  'botId',
+  'title',
+  'step',
+  'site',
+  'since',
+  'doing',
+  'quietSince',
+  'tool',
+  'model',
+  'background',
+  'received',
+]);
+const TURN_FIELDS = Object.freeze(['id', 'botId', 'status', 'createdAt', 'finishedAt']);
+const MESSAGE_FIELDS = Object.freeze([
+  'id',
+  'role',
+  'text',
+  'createdAt',
+  'botId',
+  'streamId',
+  'reaction',
+  'assistantReaction',
+]);
+
+/**
+ * True only for the owner profile. Anything else is a member.
+ * @param {unknown} profileId
+ * @returns {boolean}
+ */
+export function isOwnerProfile(profileId) {
+  return profileId === 'owner';
+}
+
+/**
+ * @param {unknown} memberBotIds
+ * @returns {Set<string>}
+ */
+function botIdSet(memberBotIds) {
+  if (memberBotIds instanceof Set) {
+    const set = new Set();
+    for (const value of memberBotIds) {
+      if (typeof value === 'string' && value.length > 0) set.add(value);
+    }
+    return set;
+  }
+  if (Array.isArray(memberBotIds)) {
+    const set = new Set();
+    for (const value of memberBotIds) {
+      if (typeof value === 'string' && value.length > 0) set.add(value);
+    }
+    return set;
+  }
+  return new Set();
+}
+
+/**
+ * Copy only the listed fields that hold a string, number, boolean or null.
+ * @param {Record<string, unknown>} source
+ * @param {readonly string[]} fields
+ * @returns {Record<string, unknown>}
+ */
+function pickFields(source, fields) {
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const field of fields) {
+    const value = source[field];
+    if (value === undefined) continue;
+    if (
+      typeof value === 'string' ||
+      typeof value === 'number' ||
+      typeof value === 'boolean' ||
+      value === null
+    ) {
+      out[field] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Project one bot object to the fields a member phone may see. Owner text
+ * such as lastMessage, question, instructions, job and model is dropped.
+ * @param {unknown} bot
+ * @returns {Record<string, unknown> | null}
+ */
+export function scrubBotForMember(bot) {
+  if (!bot || typeof bot !== 'object' || Array.isArray(bot)) return null;
+  const source = /** @type {Record<string, unknown>} */ (bot);
+  if (typeof source.id !== 'string' || source.id.length === 0) return null;
+  return pickFields(source, BOT_FIELDS);
+}
+
+/**
+ * Project one bot chat message to safe text fields: no attachments, tool
+ * output, presentation, answer choices or owner identifiers.
+ * @param {unknown} message
+ * @returns {Record<string, unknown> | null}
+ */
+export function scrubMessageForMember(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return null;
+  const source = /** @type {Record<string, unknown>} */ (message);
+  const picked = pickFields(source, MESSAGE_FIELDS);
+  if (typeof picked.id !== 'string' && typeof picked.text !== 'string') return null;
+  return picked;
+}
+
+/**
+ * Project one activity item to safe fields.
+ * @param {unknown} item
+ * @returns {Record<string, unknown> | null}
+ */
+export function scrubActivityForMember(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const source = /** @type {Record<string, unknown>} */ (item);
+  if (typeof source.botId !== 'string' || source.botId.length === 0) return null;
+  return pickFields(source, ACTIVITY_FIELDS);
+}
+
+/**
+ * Strict fail-closed route allowlist for a member phone. Only explicitly
+ * allowed exact method and path pairs pass; every other route is 403.
+ * @param {unknown} method
+ * @param {unknown} pathname
+ * @param {Set<string> | string[] | Iterable<string> | null | undefined} memberBotIds
+ * @returns {{ allow: true, mode: string, botId?: string } | { allow: false, status: 403, error: string }}
+ */
+export function classifyMemberRoute(method, pathname, memberBotIds) {
+  const verb = typeof method === 'string' ? method.toUpperCase() : '';
+  const path = typeof pathname === 'string' ? pathname : '';
+  const denied = { allow: false, status: 403, error: OWNER_ONLY_MESSAGE };
+  if (!path.startsWith('/')) return denied;
+
+  if (verb === 'GET' && path === '/api/session') return { allow: true, mode: 'member_session' };
+  if (verb === 'GET' && path === '/api/state') return { allow: true, mode: 'member_state' };
+  if (verb === 'GET' && path === '/api/events') return { allow: true, mode: 'member_sse' };
+  if (verb === 'GET' && path === '/api/messages') return { allow: true, mode: 'member_empty_main' };
+  if (verb === 'POST' && path === '/api/bots') return { allow: true, mode: 'member_create_bot' };
+
+  const botMatch = BOT_ROUTE.exec(path);
+  if (botMatch) {
+    if (verb !== 'GET' && verb !== 'PATCH' && verb !== 'DELETE') return denied;
+    const botId = botMatch[1];
+    if (botId.length > 0 && botIdSet(memberBotIds).has(botId)) {
+      return { allow: true, mode: 'member_bot', botId };
+    }
+    return denied;
+  }
+
+  const messagesMatch = BOT_MESSAGES_ROUTE.exec(path);
+  if (messagesMatch) {
+    if (verb !== 'GET' && verb !== 'POST') return denied;
+    const botId = messagesMatch[1];
+    if (botId.length > 0 && botIdSet(memberBotIds).has(botId)) {
+      return { allow: true, mode: 'member_bot_messages', botId };
+    }
+    return denied;
+  }
+
+  for (const [allowedMethod, pattern] of MEMBER_MY_APPS_ROUTES) {
+    if (verb === allowedMethod && pattern.test(path)) {
+      return { allow: true, mode: 'member_my_apps' };
+    }
+  }
+
+  return denied;
+}
+
+/**
+ * Rebuild a session reply for a member phone from an explicit allowlist: only
+ * the member display name and chat capability. Owner email, account id,
+ * analytics, settings, initialState, tokens and unknown keys are dropped.
+ * @param {unknown} session
+ * @param {unknown} memberLabel
+ * @returns {{ user: { name: string }, capabilities: { chat: true } }}
+ */
+export function scrubSessionForMember(session, memberLabel) {
+  void session;
+  const name =
+    typeof memberLabel === 'string' && memberLabel.trim() !== ''
+      ? memberLabel.trim()
+      : 'Member';
+  return {
+    user: { name },
+    capabilities: { chat: true },
+  };
+}
+
+/**
+ * Scrub a state reply for a member phone: no owner main chat, only the
+ * member's own bots/turns/activity projected to field allowlists, and no
+ * owner tasks or schedules. Unknown top-level keys are dropped (fail-closed).
+ * @param {unknown} state
+ * @param {Set<string> | string[] | Iterable<string> | null | undefined} memberBotIds
+ * @returns {{ messages: unknown[], bots: unknown[], turns: unknown[], activity: unknown[], tasks: unknown[], schedules: unknown[] }}
+ */
+export function scrubStateForMember(state, memberBotIds) {
+  const source =
+    state && typeof state === 'object' && !Array.isArray(state)
+      ? /** @type {Record<string, unknown>} */ (state)
+      : {};
+  const ids = botIdSet(memberBotIds);
+  const ownBots = Array.isArray(source.bots)
+    ? source.bots
+        .filter(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            typeof /** @type {any} */ (item).id === 'string' &&
+            ids.has(/** @type {any} */ (item).id),
+        )
+        .map(scrubBotForMember)
+        .filter(Boolean)
+    : [];
+  const ownByBotId = (value, fields) =>
+    Array.isArray(value)
+      ? value
+          .filter(
+            (item) =>
+              item &&
+              typeof item === 'object' &&
+              typeof /** @type {any} */ (item).botId === 'string' &&
+              ids.has(/** @type {any} */ (item).botId),
+          )
+          .map((item) =>
+            fields === ACTIVITY_FIELDS
+              ? scrubActivityForMember(item)
+              : pickFields(/** @type {Record<string, unknown>} */ (item), fields),
+          )
+          .filter(Boolean)
+      : [];
+  return {
+    messages: [],
+    bots: ownBots,
+    turns: ownByBotId(source.turns, TURN_FIELDS),
+    activity: ownByBotId(source.activity, ACTIVITY_FIELDS),
+    tasks: [],
+    schedules: [],
+  };
+}
+
+/**
+ * Scrub one SSE event for a member phone. The real engine sends only
+ * `data: {"type": ...}` frames; the type comes from data.type when present,
+ * otherwise from an explicit event line. Only allowlisted types and exact
+ * field names pass. Owner main-chat and other-bot events are dropped (null).
+ * Heartbeat and ping payloads always become the fixed constant object.
+ * @param {unknown} eventName
+ * @param {unknown} data
+ * @param {Set<string> | string[] | Iterable<string> | null | undefined} memberBotIds
+ * @returns {unknown}
+ */
+export function scrubSseEventForMember(eventName, data, memberBotIds) {
+  const name = typeof eventName === 'string' ? eventName.toLowerCase() : '';
+  const ids = botIdSet(memberBotIds);
+  if (name === 'heartbeat' || name === 'ping') return { ...MEMBER_SSE_PING };
+  if (name === 'state') return scrubStateForMember(data, ids);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const source = /** @type {Record<string, unknown>} */ (data);
+  const declared = typeof source.type === 'string' ? source.type.toLowerCase() : '';
+  const type = declared || (name === 'message' || name === '' ? '' : name);
+
+  if (type === 'state') return scrubStateForMember(data, ids);
+  if (type === 'refresh') return { type: 'refresh' };
+  if (type === 'chrome') return { type: 'chrome' };
+  if (type === 'trace') return { type: 'trace' };
+  if (type === 'delta') {
+    const botId = source.botId;
+    if (typeof botId !== 'string' || !ids.has(botId)) return null;
+    /** @type {Record<string, unknown>} */
+    const out = { type: 'delta', botId };
+    if (typeof source.text === 'string') out.text = source.text;
+    if (typeof source.streamId === 'string') out.streamId = source.streamId;
+    if (typeof source.done === 'boolean') out.done = source.done;
+    return out;
+  }
+  if (type === 'activity') {
+    const items = Array.isArray(source.items)
+      ? source.items
+          .map(scrubActivityForMember)
+          .filter((item) => item && typeof item.botId === 'string' && ids.has(item.botId))
+      : [];
+    return { type: 'activity', items };
+  }
+  return null;
+}

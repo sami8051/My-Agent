@@ -1,0 +1,148 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 2d7ee07..79fb91c 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -6535,10 +6535,13 @@ else {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         return phoneAccess ? phoneAccess.state() : null;
+       });
+-      ipcMain.handle('myagent:phones:add', async (event, name, mode) => {
++      ipcMain.handle('myagent:phones:add', async (event, name, mode, audience) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         if (!phoneAccess) throw new Error('Phone access is not ready. Try again.');
+-        return phoneAccess.addPhone(name, mode ? { mode } : {});
++        return phoneAccess.addPhone(name, {
++          ...(mode ? { mode } : {}),
++          ...(audience ? { audience } : {}),
++        });
+       });
+       ipcMain.handle('myagent:phones:cancel', (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index e919243..44c162f 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -124,7 +124,7 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+   },
+   phones: {
+     state: () => invoke('myagent:phones:state'),
+-    add: (name, mode) => invoke('myagent:phones:add', name, mode),
++    add: (name, mode, audience) => invoke('myagent:phones:add', name, mode, audience),
+     cancel: () => invoke('myagent:phones:cancel'),
+     rename: (id, name) => invoke('myagent:phones:rename', id, name),
+     remove: (id) => invoke('myagent:phones:remove', id),
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index cb7e43d..c4abccd 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -67,7 +67,11 @@ export type MyAgentDesktopBridge = {
+   onPage(listener: (page: string) => void): () => void;
+   phones: {
+     state(): Promise<PhoneAccessSnapshot | null>;
+-    add(name: string, mode?: 'tailscale' | 'home-wifi'): Promise<PhoneAccessSnapshot>;
++    add(
++      name: string,
++      mode?: 'tailscale' | 'home-wifi',
++      audience?: 'owner' | 'member',
++    ): Promise<PhoneAccessSnapshot>;
+     cancel(): Promise<PhoneAccessSnapshot | null>;
+     rename(id: string, name: string): Promise<PhoneAccessSnapshot>;
+     remove(id: string): Promise<PhoneAccessSnapshot>;
+diff --git a/src/web/pages/phones.css b/src/web/pages/phones.css
+index afce306..c9665ac 100644
+--- a/src/web/pages/phones.css
++++ b/src/web/pages/phones.css
+@@ -126,6 +126,25 @@
+   font-weight: 600;
+   overflow-wrap: anywhere;
+ }
++.ma-phone-badge {
++  align-self: flex-start;
++  padding: 2px 8px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 999px;
++  font-size: 12px;
++  font-weight: 600;
++  line-height: 1.5;
++  color: var(--color-text-secondary);
++  background: var(--color-bg-page);
++}
++.ma-badge-owner {
++  border-color: var(--accent-border);
++  color: var(--color-text-primary);
++}
++.ma-badge-member {
++  border-color: var(--warning);
++  color: var(--warning);
++}
+ .ma-phone-meta {
+   color: var(--color-text-secondary);
+   font-size: 13px;
+diff --git a/src/web/pages/phones.tsx b/src/web/pages/phones.tsx
+index bff4fa0..f7a1fdb 100644
+--- a/src/web/pages/phones.tsx
++++ b/src/web/pages/phones.tsx
+@@ -248,6 +248,7 @@ function AddPhoneDialog({
+   const [mode, setMode] = useState<'tailscale' | 'home-wifi'>(() =>
+     !tailscaleReady && homeReady ? 'home-wifi' : 'tailscale',
+   );
++  const [audience, setAudience] = useState<'owner' | 'member'>('owner');
+   const pending = snapshot.pending;
+   const connected = snapshot.connected;
+ 
+@@ -279,7 +280,10 @@ function AddPhoneDialog({
+     event.preventDefault();
+     if (!bridge || busy || !name.trim()) return;
+     const chosen = mode === 'home-wifi' && homeReady ? 'home-wifi' : 'tailscale';
+-    await run(() => bridge.phones.add(name.trim(), chosen), 'The code could not be made. Try again.');
++    await run(
++      () => bridge.phones.add(name.trim(), chosen, audience),
++      'The code could not be made. Try again.',
++    );
+   }
+ 
+   async function cancelCode() {
+@@ -436,6 +440,29 @@ function AddPhoneDialog({
+                 </label>
+               </fieldset>
+             )}
++            <fieldset className="ma-mode-picker ma-profile-picker">
++              <legend>Who is this phone for?</legend>
++              <label>
++                <input
++                  type="radio"
++                  name="ma-phone-profile"
++                  checked={audience === 'owner'}
++                  onChange={() => setAudience('owner')}
++                  disabled={busy}
++                />
++                <span>My own phone (Owner — all chats)</span>
++              </label>
++              <label>
++                <input
++                  type="radio"
++                  name="ma-phone-profile"
++                  checked={audience === 'member'}
++                  onChange={() => setAudience('member')}
++                  disabled={busy}
++                />
++                <span>Separate member (Isolated — own chats & Shared Spaces only)</span>
++              </label>
++            </fieldset>
+             <label htmlFor="ma-phone-name">Phone name</label>
+             <input
+               id="ma-phone-name"
+@@ -830,6 +857,13 @@ export function Phones({ embedded = false }: { embedded?: boolean } = {}) {
+                     ) : (
+                       <>
+                         <strong className="ma-phone-name">{phone.name}</strong>
++                        <span
++                          className={`ma-phone-badge ${
++                            phone.profileId === 'owner' ? 'ma-badge-owner' : 'ma-badge-member'
++                          }`}
++                        >
++                          {phone.profileId === 'owner' ? 'Owner' : 'Isolated member'}
++                        </span>
+                         <span className="ma-phone-meta">
+                           Added {formatWhen(phone.addedAt, 'recently')} · Last seen{' '}
+                           {formatWhen(phone.lastSeen, 'not yet')}

@@ -12,7 +12,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createPhones } from './phones.mjs';
-import { DEFAULT_PROFILE_ID, validateProfileId } from './shared-spaces-bridge.mjs';
+import {
+  DEFAULT_PROFILE_ID,
+  isAllowedPhoneProfileId,
+  isMemberProfileId,
+  validateProfileId,
+} from './shared-spaces-bridge.mjs';
 import { startMyAppsService } from './my-apps-service.mjs';
 import { startGateway } from './gateway.mjs';
 import { createTailscale } from './tailscale.mjs';
@@ -620,7 +625,14 @@ export function createPhoneAccess({
       appsPort: currentAppsPort,
       phones: phones ? phones.list() : [],
       notices: phones ? phones.notices() : [],
-      pending: pendingCode ? { id: pendingCode.id, name: pendingCode.name, expiresAt: pendingCode.expiresAt } : null,
+      pending: pendingCode
+        ? {
+            id: pendingCode.id,
+            name: pendingCode.name,
+            expiresAt: pendingCode.expiresAt,
+            profileId: pendingCode.profileId ?? DEFAULT_PROFILE_ID,
+          }
+        : null,
       connected: recentConnected,
       damaged: phones?.damaged ?? null,
       portProblem: portProblem ? { ...portProblem } : null,
@@ -1254,6 +1266,43 @@ export function createPhoneAccess({
     if (olderSetup) throw new Error(OLDER_SETUP_MESSAGE);
     if (!phones) throw new Error('The phone list is not ready. Try again.');
     if (portProblem) throw new Error(portProblem.message);
+    const optionObject = options && typeof options === 'object' ? options : {};
+    const requestedAudience = optionObject.audience;
+    const requestedProfile = optionObject.profileId;
+    const audience =
+      requestedAudience === undefined || requestedAudience === null ? null : requestedAudience;
+    if (audience !== null && audience !== 'owner' && audience !== 'member') {
+      throw new Error('Choose a valid profile.');
+    }
+    let profileId;
+    if (audience === 'member') {
+      if (requestedProfile !== undefined && requestedProfile !== null) {
+        throw new Error('Choose a valid profile.');
+      }
+      // The main process allocates an opaque, unique member profile id. It is
+      // never derived from the display name.
+      profileId = phones.allocateMemberProfileId();
+      if (!isMemberProfileId(profileId)) throw new Error('Choose a valid profile.');
+    } else if (audience === 'owner') {
+      if (
+        requestedProfile !== undefined &&
+        requestedProfile !== null &&
+        requestedProfile !== DEFAULT_PROFILE_ID
+      ) {
+        throw new Error('Choose a valid profile.');
+      }
+      profileId = DEFAULT_PROFILE_ID;
+    } else if (requestedProfile !== undefined && requestedProfile !== null) {
+      if (!isAllowedPhoneProfileId(requestedProfile)) {
+        throw new Error('Choose a valid profile.');
+      }
+      if (requestedProfile !== DEFAULT_PROFILE_ID && phones.isProfileInUse(requestedProfile)) {
+        throw new Error('This profile is already used by another phone.');
+      }
+      profileId = requestedProfile;
+    } else {
+      profileId = DEFAULT_PROFILE_ID;
+    }
     const mode = options && options.mode === 'home-wifi' ? 'home-wifi' : 'tailscale';
     if (mode === 'home-wifi') {
       if (!homeWifiEnabled) throw new Error('Turn on Home Wi-Fi first.');
@@ -1297,7 +1346,7 @@ export function createPhoneAccess({
     }
     if (pendingCode) cancelPendingInternal(true);
     recentConnected = null;
-    const added = phones.add(name);
+    const added = phones.add(name, { profileId });
     let code;
     const codeAddress = mode === 'home-wifi' ? homeWifiAddress() : tailscaleInfo.address;
     try {
@@ -1317,6 +1366,7 @@ export function createPhoneAccess({
       expiresAt: added.expiresAt,
       token: added.token,
       mode,
+      profileId: added.profileId ?? profileId,
     };
     try {
       codeWindow?.show({
@@ -1416,7 +1466,7 @@ export function createPhoneAccess({
       return phones.list().map((phone) => ({
         id: phone.id,
         name: phone.name,
-        profileId: validateProfileId(phone.profileId) ? phone.profileId : DEFAULT_PROFILE_ID,
+        profileId: isAllowedPhoneProfileId(phone.profileId) ? phone.profileId : '',
       }));
     } catch {
       return [];
@@ -1433,7 +1483,7 @@ export function createPhoneAccess({
 
   function setPhoneProfile(idInput, profileInput) {
     if (typeof idInput !== 'string' || !isUuid(idInput)) throw new Error('Phone not found.');
-    if (!validateProfileId(profileInput)) throw new Error('Choose a valid profile.');
+    if (!isAllowedPhoneProfileId(profileInput)) throw new Error('Choose a valid profile.');
     if (!phones) throw new Error('The phone list is not ready.');
     const phone = phones.setProfile(idInput, profileInput);
     emitChanged();

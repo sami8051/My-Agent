@@ -3,8 +3,21 @@
 import http from 'node:http';
 import https from 'node:https';
 import { senderOfRequest } from './phones.mjs';
-import { buildForwardedProfileHeader } from './shared-spaces-bridge.mjs';
+import {
+  buildForwardedProfileHeader,
+  isAllowedPhoneProfileId,
+  isMemberProfileId,
+} from './shared-spaces-bridge.mjs';
 import { isPrivateLanHost } from './connect-code.mjs';
+import {
+  classifyMemberRoute,
+  isOwnerProfile,
+  scrubBotForMember,
+  scrubMessageForMember,
+  scrubSessionForMember,
+  scrubSseEventForMember,
+  scrubStateForMember,
+} from './member-isolation.mjs';
 
 const DEFAULT_HEADER_LIMIT_BYTES = 16 * 1024;
 const DEFAULT_IDLE_MS = 30_000;
@@ -16,6 +29,17 @@ const DEFAULT_HEADERS_TIMEOUT_MS = 120_000;
 const DEFAULT_UPLOAD_IDLE_MS = 30_000;
 const DEFAULT_MAX_CONNECTIONS = 256;
 const DEFAULT_MAX_UNAUTHENTICATED_CONNECTIONS = 32;
+const DEFAULT_MEMBER_MAX_BUFFERED_RESPONSE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MEMBER_MAX_STREAM_RESPONSE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MEMBER_MAX_SSE_FRAME_BYTES = 1024 * 1024;
+const DEFAULT_MEMBER_MAX_REQUEST_BODY_BYTES = 256 * 1024;
+const DEFAULT_MEMBER_RESPONSE_IDLE_MS = 30_000;
+const DEFAULT_MEMBER_MAX_BOTS_PER_PROFILE = 25;
+const DEFAULT_MEMBER_BOT_CREATE_LIMIT = 10;
+const DEFAULT_MEMBER_BOT_CREATE_WINDOW_MS = 60_000;
+const DEFAULT_MEMBER_MAX_REQUESTS_PER_PROFILE = 8;
+const MEMBER_REQUEST_HEADERS = new Set(['accept', 'content-type', 'content-length']);
+const BOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -173,15 +197,17 @@ function isBrowserAppPath(parsed) {
  * @param {import('node:http').IncomingMessage} req
  * @param {{ hostHeader: string, key: string, authHeader: string, authPrefix: string }} target
  * @param {boolean} [addKey]
+ * @param {boolean} [memberOnly]
  * @returns {Record<string, string | string[]>}
  */
-function upstreamRequestHeaders(req, target, addKey = true) {
+function upstreamRequestHeaders(req, target, addKey = true, memberOnly = false) {
   const namedByConnection = connectionTokens(req.headers);
   /** @type {Record<string, string | string[]>} */
   const headers = {};
   for (const [rawName, value] of Object.entries(req.headers)) {
     const name = rawName.toLowerCase();
     if (value === undefined) continue;
+    if (memberOnly && !MEMBER_REQUEST_HEADERS.has(name)) continue;
     if (STRIPPED_REQUEST_HEADERS.has(name)) continue;
     if (HOP_BY_HOP.has(name) || namedByConnection.has(name)) continue;
     if (name.startsWith('x-forwarded-') || name.startsWith('x-nod-')) continue;
@@ -246,6 +272,33 @@ function sendText(res, status, text, extraHeaders = {}, close = true) {
 }
 
 /**
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} status
+ * @param {unknown} value
+ * @param {boolean} [close]
+ * @param {Record<string, string | number>} [extraHeaders]
+ */
+function sendJson(res, status, value, close = true, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = Buffer.from(JSON.stringify(value), 'utf8');
+  /** @type {Record<string, string | number>} */
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': body.length,
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  };
+  if (close) headers.connection = 'close';
+  try {
+    res.writeHead(status, headers);
+  } catch {
+    res.destroy();
+    return;
+  }
+  res.end(body);
+}
+
+/**
  * True for loopback and home LAN source addresses only: 127.0.0.1, 10.x,
  * 172.16-31.x, 192.168.x, ::1 and IPv4-mapped IPv6 forms of those.
  * @param {unknown} remoteAddress
@@ -282,6 +335,15 @@ export function isLocalOrPrivateIp(remoteAddress) {
  *   connectTimeoutMs?: number,
  *   headersTimeoutMs?: number,
  *   uploadIdleMs?: number,
+ *   memberResponseIdleMs?: number,
+ *   memberMaxBufferedResponseBytes?: number,
+ *   memberMaxStreamResponseBytes?: number,
+ *   memberMaxSseFrameBytes?: number,
+ *   memberMaxRequestBodyBytes?: number,
+ *   memberMaxBotsPerProfile?: number,
+ *   memberBotCreateLimit?: number,
+ *   memberBotCreateWindowMs?: number,
+ *   memberMaxRequestsPerProfile?: number,
  *   host?: '127.0.0.1' | '0.0.0.0',
  * }} options
  */
@@ -304,6 +366,15 @@ export async function startGateway({
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
   headersTimeoutMs = DEFAULT_HEADERS_TIMEOUT_MS,
   uploadIdleMs = DEFAULT_UPLOAD_IDLE_MS,
+  memberResponseIdleMs = DEFAULT_MEMBER_RESPONSE_IDLE_MS,
+  memberMaxBufferedResponseBytes = DEFAULT_MEMBER_MAX_BUFFERED_RESPONSE_BYTES,
+  memberMaxStreamResponseBytes = DEFAULT_MEMBER_MAX_STREAM_RESPONSE_BYTES,
+  memberMaxSseFrameBytes = DEFAULT_MEMBER_MAX_SSE_FRAME_BYTES,
+  memberMaxRequestBodyBytes = DEFAULT_MEMBER_MAX_REQUEST_BODY_BYTES,
+  memberMaxBotsPerProfile = DEFAULT_MEMBER_MAX_BOTS_PER_PROFILE,
+  memberBotCreateLimit = DEFAULT_MEMBER_BOT_CREATE_LIMIT,
+  memberBotCreateWindowMs = DEFAULT_MEMBER_BOT_CREATE_WINDOW_MS,
+  memberMaxRequestsPerProfile = DEFAULT_MEMBER_MAX_REQUESTS_PER_PROFILE,
 }) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('The gateway port must be a whole number from 0 to 65535.');
   if (host !== '127.0.0.1' && host !== '0.0.0.0') {
@@ -336,7 +407,36 @@ export async function startGateway({
   const allSockets = new Set();
   /** @type {Set<import('node:net').Socket>} */
   const unauthSockets = new Set();
+  /** @type {Map<string, number[]>} */
+  const memberBotCreations = new Map();
+  /** @type {Map<string, number>} */
+  const memberActiveRequests = new Map();
   let actualPort = port;
+
+  /**
+   * Sliding-window rate limit for member bot creation per profile.
+   * @param {string} profileId
+   * @returns {number} wait in ms, or 0 when allowed (the attempt is recorded)
+   */
+  function memberBotCreateWaitMs(profileId) {
+    if (memberBotCreateLimit <= 0) return 0;
+    const now = Date.now();
+    const windowStart = now - memberBotCreateWindowMs;
+    const list = (memberBotCreations.get(profileId) ?? []).filter((at) => at > windowStart);
+    if (list.length >= memberBotCreateLimit) {
+      const wait = Math.max(1, list[0] + memberBotCreateWindowMs - now);
+      memberBotCreations.set(profileId, list);
+      return wait;
+    }
+    list.push(now);
+    memberBotCreations.set(profileId, list);
+    if (memberBotCreations.size > 1024) {
+      for (const [key, stamps] of memberBotCreations) {
+        if (stamps.length === 0 || stamps[stamps.length - 1] <= windowStart) memberBotCreations.delete(key);
+      }
+    }
+    return 0;
+  }
 
   function closeSocketQuietly(socket) {
     try { socket.destroy(); } catch { /* already gone */ }
@@ -554,6 +654,75 @@ export async function startGateway({
       return;
     }
 
+    // TASK-3F: owner phones keep the unchanged behavior. Every other phone is
+    // an isolated member and must pass the strict fail-closed allowlist.
+    let memberMode = null;
+    let memberBotIds = new Set();
+    let memberProfileId = null;
+    let memberBotId = null;
+    if (!browserPath && auth && auth.phone && !isOwnerProfile(auth.phone.profileId)) {
+      memberProfileId = auth.phone.profileId;
+      // Missing or invalid profile ids fail closed to 403 (never owner).
+      if (
+        typeof memberProfileId !== 'string' ||
+        !isAllowedPhoneProfileId(memberProfileId) ||
+        !isMemberProfileId(memberProfileId)
+      ) {
+        req.resume();
+        sendJson(res, 403, { error: 'This section is available only to the owner.' });
+        return;
+      }
+      try {
+        const ids =
+          typeof phones.getMemberBotIds === 'function'
+            ? phones.getMemberBotIds(memberProfileId)
+            : new Set();
+        memberBotIds = ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []);
+      } catch {
+        memberBotIds = new Set();
+      }
+      if (
+        (url.decodedPath === '/my-apps' || url.decodedPath.startsWith('/my-apps/')) &&
+        url.rawPath !== url.decodedPath
+      ) {
+        req.resume();
+        sendJson(res, 403, { error: 'This section is available only to the owner.' });
+        return;
+      }
+      const route = classifyMemberRoute(req.method || 'GET', url.decodedPath, memberBotIds);
+      if (!route.allow) {
+        req.resume();
+        sendJson(res, route.status || 403, { error: route.error });
+        return;
+      }
+      if (route.mode === 'member_empty_main') {
+        req.resume();
+        sendJson(res, 200, { messages: [], hasMore: false });
+        return;
+      }
+      if (route.mode === 'member_create_bot') {
+        if (memberBotIds.size >= memberMaxBotsPerProfile) {
+          req.resume();
+          sendJson(res, 403, { error: 'This profile already has the maximum number of chats.' });
+          return;
+        }
+        const waitMs = memberBotCreateWaitMs(memberProfileId);
+        if (waitMs > 0) {
+          req.resume();
+          sendJson(
+            res,
+            429,
+            { error: 'Too many new chats. Wait a moment and try again.' },
+            true,
+            { 'retry-after': String(Math.max(1, Math.ceil(waitMs / 1000))) },
+          );
+          return;
+        }
+      }
+      if (route.botId) memberBotId = route.botId;
+      memberMode = route.mode;
+    }
+
     // TASK-2P C6: the PC's own About routes stay on this PC. The phone key was
     // already checked above; nothing from the phone is sent to the engine.
     if (typeof localRequest === 'function' && url.decodedPath.startsWith('/api/myagent/')) {
@@ -580,6 +749,7 @@ export async function startGateway({
 
     let destination;
     if (browserPath) destination = 'myApps';
+    else if (memberMode !== null) destination = memberMode === 'member_my_apps' ? 'myApps' : 'engine';
     else if (url.decodedPath.startsWith('/api/')) destination = 'engine';
     else if (url.decodedPath.startsWith('/my-apps/')) destination = 'myApps';
     else {
@@ -627,10 +797,32 @@ export async function startGateway({
       return;
     }
 
-    const headers = upstreamRequestHeaders(req, target, !browserPath);
+    const headers = upstreamRequestHeaders(req, target, !browserPath, memberProfileId !== null);
     if (!browserPath && destination === 'myApps' && auth && auth.phone) {
-      Object.assign(headers, buildForwardedProfileHeader(auth.phone));
+      const profileHeader = buildForwardedProfileHeader(auth.phone);
+      if (!profileHeader) {
+        req.resume();
+        sendJson(res, 403, { error: 'This section is available only to the owner.' });
+        return;
+      }
+      Object.assign(headers, profileHeader);
     }
+    if (memberProfileId !== null) {
+      const activeCount = memberActiveRequests.get(memberProfileId) ?? 0;
+      if (activeCount >= memberMaxRequestsPerProfile) {
+        req.resume();
+        sendJson(
+          res,
+          429,
+          { error: 'Too many open requests for this profile. Try again.' },
+          true,
+          { 'retry-after': '1' },
+        );
+        return;
+      }
+      memberActiveRequests.set(memberProfileId, activeCount + 1);
+    }
+
     const transport = target.protocol === 'https:' ? https : http;
     const upstreamPath = `${target.basePath}${url.rawUrl}`;
     const proxyReq = transport.request({
@@ -647,6 +839,7 @@ export async function startGateway({
     let connectTimer = null;
     let headersTimer = null;
     let uploadTimer = null;
+    let responseTimer = null;
     let clearUpstreamTimers = () => {};
     /** @type {any} */
     const entry = {
@@ -656,6 +849,14 @@ export async function startGateway({
       proxyReq,
       proxyRes: null,
       destroyed: false,
+      aborted: false,
+      releaseMember() {
+        if (memberProfileId === null) return;
+        const current = memberActiveRequests.get(memberProfileId);
+        if (current === undefined) return;
+        if (current <= 1) memberActiveRequests.delete(memberProfileId);
+        else memberActiveRequests.set(memberProfileId, current - 1);
+      },
       destroy() {
         if (entry.destroyed) return;
         entry.destroyed = true;
@@ -676,10 +877,23 @@ export async function startGateway({
       if (!entry.destroyed && !entry.proxyRes) proxyReq.destroy(new Error('headers timeout'));
     }, headersTimeoutMs);
     if (typeof headersTimer.unref === 'function') headersTimer.unref();
+    const armResponseIdle = () => {
+      if (responseTimer) {
+        clearTimeout(responseTimer);
+        responseTimer = null;
+      }
+      if (memberProfileId === null || memberResponseIdleMs <= 0 || entry.destroyed) return;
+      responseTimer = setTimeout(() => {
+        responseTimer = null;
+        if (!entry.destroyed) entry.destroy();
+      }, memberResponseIdleMs);
+      if (typeof responseTimer.unref === 'function') responseTimer.unref();
+    };
     clearUpstreamTimers = () => {
       if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       if (headersTimer) { clearTimeout(headersTimer); headersTimer = null; }
       if (uploadTimer) { clearTimeout(uploadTimer); uploadTimer = null; }
+      if (responseTimer) { clearTimeout(responseTimer); responseTimer = null; }
     };
 
     const clearUploadTimer = () => {
@@ -701,6 +915,11 @@ export async function startGateway({
     };
 
     proxyReq.on('socket', (upstreamSocket) => {
+      // Late socket errors after a finished response must never become an
+      // uncaught error in the main process.
+      upstreamSocket.on('error', () => {
+        if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+      });
       if (!upstreamSocket.connecting) {
         if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
         return;
@@ -708,16 +927,379 @@ export async function startGateway({
       upstreamSocket.once('connect', () => {
         if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       });
-      upstreamSocket.once('error', () => {
-        if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
-      });
     });
+
+    function handleMemberBuffered(proxyRes) {
+      const chunks = [];
+      let totalBytes = 0;
+      let done = false;
+      const finish = (status, payload) => {
+        if (done || res.writableEnded || res.destroyed) return;
+        done = true;
+        sendJson(res, status, payload);
+      };
+      const tooLarge = () => {
+        if (done) return;
+        done = true;
+        try { proxyRes.destroy(); } catch { /* already gone */ }
+        if (!res.headersSent && !res.destroyed) sendJson(res, 502, { error: 'My Agent sent too much data.' });
+        else if (!res.writableEnded) res.destroy();
+      };
+      proxyRes.on('data', (chunk) => {
+        if (done) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > memberMaxBufferedResponseBytes) {
+          tooLarge();
+          return;
+        }
+        chunks.push(buf);
+      });
+      proxyRes.on('error', () => {
+        if (done) return;
+        if (!res.headersSent && !res.destroyed) finish(502, { error: 'My Agent is not reachable.' });
+        else if (!res.writableEnded) res.destroy();
+      });
+      proxyRes.on('aborted', () => {
+        if (done) return;
+        if (!res.headersSent && !res.destroyed) finish(502, { error: 'My Agent is not reachable.' });
+        else if (!res.writableEnded) res.destroy();
+      });
+      proxyRes.on('end', () => {
+        if (done || res.writableEnded || res.destroyed) return;
+        const text = Buffer.concat(chunks).toString('utf8');
+        let parsed = null;
+        let wasJson = false;
+        try {
+          parsed = JSON.parse(text);
+          wasJson = true;
+        } catch {
+          wasJson = false;
+        }
+        const status = proxyRes.statusCode || 502;
+        const success = status >= 200 && status < 300;
+        const isObject = wasJson && parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+        const errorAnswer = () => {
+          if (!success) {
+            const errorStatus = status >= 400 && status < 500 ? status : 502;
+            const message =
+              isObject && typeof parsed.error === 'string' && parsed.error.length <= 200
+                ? parsed.error
+                : 'My Agent did not answer.';
+            finish(errorStatus, { error: message });
+          } else {
+            finish(502, { error: 'My Agent did not answer.' });
+          }
+        };
+        if (memberMode === 'member_create_bot') {
+          if (!success || status !== 200 && status !== 201) {
+            errorAnswer();
+            return;
+          }
+          if (!isObject) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          const wrapped =
+            parsed.bot && typeof parsed.bot === 'object' && !Array.isArray(parsed.bot);
+          const sourceBot = wrapped ? parsed.bot : parsed;
+          const createdId = typeof sourceBot.id === 'string' ? sourceBot.id : '';
+          if (
+            !createdId ||
+            createdId.length > 256 ||
+            !BOT_ID_PATTERN.test(createdId)
+          ) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          const cleanBot = scrubBotForMember(sourceBot);
+          if (!cleanBot || cleanBot.id !== createdId) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          try {
+            if (typeof phones.addMemberBot !== 'function') {
+              finish(500, { error: 'The new chat could not be saved.' });
+              return;
+            }
+            phones.addMemberBot(memberProfileId, createdId);
+          } catch (error) {
+            const message = error && error.message ? error.message : '';
+            if (String(message).includes('maximum number of chats')) {
+              finish(403, { error: 'This profile already has the maximum number of chats.' });
+            } else {
+              finish(500, { error: 'The new chat could not be saved.' });
+            }
+            return;
+          }
+          finish(status, wrapped ? { ...parsed, bot: cleanBot } : cleanBot);
+          return;
+        }
+        if (memberMode === 'member_bot' && req.method === 'DELETE') {
+          if (!success) {
+            errorAnswer();
+            return;
+          }
+          try {
+            if (typeof phones.removeMemberBot === 'function' && memberBotId) {
+              phones.removeMemberBot(memberProfileId, memberBotId);
+            }
+          } catch {
+            // The bot is gone in the engine; a save error must not keep access.
+          }
+          finish(200, { ok: true });
+          return;
+        }
+        if (!success) {
+          errorAnswer();
+          return;
+        }
+        if (!isObject) {
+          finish(502, { error: 'My Agent did not answer.' });
+          return;
+        }
+        if (memberMode === 'member_state') {
+          finish(200, scrubStateForMember(parsed, memberBotIds));
+          return;
+        }
+        if (memberMode === 'member_bot') {
+          const wrapped =
+            parsed.bot && typeof parsed.bot === 'object' && !Array.isArray(parsed.bot) && !parsed.id;
+          const cleanBot = scrubBotForMember(wrapped ? parsed.bot : parsed);
+          if (!cleanBot) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          finish(status, wrapped ? { ...parsed, bot: cleanBot } : cleanBot);
+          return;
+        }
+        if (memberMode === 'member_bot_messages') {
+          if (Array.isArray(parsed.messages)) {
+            const messages = parsed.messages.map(scrubMessageForMember).filter(Boolean);
+            finish(200, { messages, hasMore: parsed.hasMore === true });
+            return;
+          }
+          if (req.method === 'POST') {
+            const single = parsed.message && typeof parsed.message === 'object' ? parsed.message : parsed;
+            const clean = scrubMessageForMember(single);
+            finish(status, clean ?? { ok: true });
+            return;
+          }
+          finish(502, { error: 'My Agent did not answer.' });
+          return;
+        }
+        const label = auth && auth.phone && typeof auth.phone.name === 'string' ? auth.phone.name : 'Member';
+        finish(200, scrubSessionForMember(parsed, label));
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) proxyRes.destroy();
+      });
+    }
+
+    function handleMemberSse(proxyRes) {
+      const status = proxyRes.statusCode || 502;
+      if (status !== 200) {
+        proxyRes.resume();
+        proxyRes.destroy();
+        sendJson(res, 502, { error: 'My Agent is not reachable.' });
+        return;
+      }
+      let responseHeaders;
+      try {
+        responseHeaders = downstreamResponseHeaders(proxyRes);
+      } catch {
+        responseHeaders = {};
+      }
+      delete responseHeaders['content-length'];
+      delete responseHeaders['content-encoding'];
+      delete responseHeaders['transfer-encoding'];
+      responseHeaders['content-type'] = 'text/event-stream; charset=utf-8';
+      responseHeaders['cache-control'] = 'no-cache';
+      try {
+        res.writeHead(200, responseHeaders);
+      } catch {
+        proxyRes.destroy();
+        res.destroy();
+        return;
+      }
+      let buffer = '';
+      let paused = false;
+      let overflowed = false;
+      const overflow = () => {
+        if (overflowed) return;
+        overflowed = true;
+        buffer = '';
+        try { proxyRes.destroy(); } catch { /* already gone */ }
+        if (!res.writableEnded) {
+          try { res.destroy(); } catch { /* already gone */ }
+        }
+      };
+      const writeFrame = (frame) => {
+        if (overflowed || res.writableEnded || res.destroyed) return;
+        const accepted = res.write(frame);
+        if (!accepted && !paused) {
+          paused = true;
+          proxyRes.pause();
+          res.once('drain', () => {
+            paused = false;
+            if (!res.destroyed && !overflowed) proxyRes.resume();
+          });
+        }
+      };
+      const emitFrame = (eventName, data) => {
+        const scrubbed = scrubSseEventForMember(eventName, data, memberBotIds);
+        if (scrubbed === null || scrubbed === undefined) return;
+        const payload = JSON.stringify(scrubbed);
+        writeFrame(`data: ${payload}\n\n`);
+      };
+      const processFrame = (frameText) => {
+        if (!frameText) return;
+        let eventName = 'message';
+        const dataLines = [];
+        for (const rawLine of frameText.split(/\r?\n/)) {
+          if (!rawLine || rawLine.startsWith(':')) continue;
+          const colon = rawLine.indexOf(':');
+          const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
+          let value = colon === -1 ? '' : rawLine.slice(colon + 1);
+          if (value.startsWith(' ')) value = value.slice(1);
+          if (field === 'event') eventName = value;
+          else if (field === 'data') dataLines.push(value);
+        }
+        if (dataLines.length === 0) return;
+        const dataText = dataLines.join('\n');
+        let data;
+        try {
+          data = JSON.parse(dataText);
+        } catch {
+          data = dataText;
+        }
+        emitFrame(eventName, data);
+      };
+      const drain = (final) => {
+        if (overflowed) return;
+        for (;;) {
+          const match = /\r?\n\r?\n/.exec(buffer);
+          if (!match) break;
+          const frameText = buffer.slice(0, match.index);
+          buffer = buffer.slice(match.index + match[0].length);
+          if (Buffer.byteLength(frameText, 'utf8') > memberMaxSseFrameBytes) {
+            overflow();
+            return;
+          }
+          processFrame(frameText);
+        }
+        if (final && buffer.trim() !== '') {
+          const tail = buffer;
+          buffer = '';
+          if (Buffer.byteLength(tail, 'utf8') > memberMaxSseFrameBytes) {
+            overflow();
+            return;
+          }
+          processFrame(tail);
+        }
+        if (!final && Buffer.byteLength(buffer, 'utf8') > memberMaxSseFrameBytes) overflow();
+      };
+      proxyRes.setEncoding('utf8');
+      proxyRes.on('data', (chunk) => {
+        if (overflowed || res.writableEnded || res.destroyed) return;
+        buffer += chunk;
+        drain(false);
+      });
+      proxyRes.on('end', () => {
+        drain(true);
+        if (!overflowed && !res.writableEnded) res.end();
+      });
+      proxyRes.on('aborted', () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      proxyRes.on('error', () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) proxyRes.destroy();
+      });
+    }
+
+    function handleMemberStream(proxyRes) {
+      let responseHeaders;
+      try {
+        responseHeaders = downstreamResponseHeaders(proxyRes);
+      } catch {
+        responseHeaders = {};
+      }
+      try {
+        res.writeHead(proxyRes.statusCode || 502, responseHeaders);
+      } catch {
+        proxyRes.destroy();
+        res.destroy();
+        return;
+      }
+      let totalBytes = 0;
+      proxyRes.on('data', (chunk) => {
+        if (res.writableEnded || res.destroyed) {
+          proxyRes.destroy();
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > memberMaxStreamResponseBytes) {
+          proxyRes.destroy();
+          res.destroy();
+          return;
+        }
+        const accepted = res.write(buf);
+        if (!accepted) {
+          proxyRes.pause();
+          res.once('drain', () => {
+            if (!res.destroyed) proxyRes.resume();
+          });
+        }
+      });
+      proxyRes.on('end', () => {
+        if (!res.writableEnded) res.end();
+      });
+      proxyRes.on('aborted', () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      proxyRes.on('error', () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) proxyRes.destroy();
+      });
+    }
 
     proxyReq.on('response', (proxyRes) => {
       clearUpstreamTimers();
       entry.proxyRes = proxyRes;
+      if (proxyRes.socket && typeof proxyRes.socket.on === 'function') {
+        proxyRes.socket.on('error', () => {});
+      }
       if (entry.destroyed || res.destroyed) {
         proxyRes.destroy();
+        return;
+      }
+      if (memberProfileId !== null) {
+        armResponseIdle();
+        proxyRes.on('data', () => armResponseIdle());
+        res.on('drain', () => armResponseIdle());
+      }
+      if (
+        memberMode === 'member_state' ||
+        memberMode === 'member_session' ||
+        memberMode === 'member_create_bot' ||
+        memberMode === 'member_bot' ||
+        memberMode === 'member_bot_messages'
+      ) {
+        handleMemberBuffered(proxyRes);
+        return;
+      }
+      if (memberMode === 'member_sse') {
+        handleMemberSse(proxyRes);
+        return;
+      }
+      if (memberMode === 'member_my_apps') {
+        handleMemberStream(proxyRes);
         return;
       }
       let responseHeaders;
@@ -752,7 +1334,7 @@ export async function startGateway({
 
     proxyReq.on('error', () => {
       clearUpstreamTimers();
-      if (entry.destroyed) return;
+      if (entry.destroyed || entry.aborted) return;
       if (!res.headersSent && !res.destroyed) {
         req.resume();
         const text = destination === 'engine'
@@ -764,31 +1346,70 @@ export async function startGateway({
       }
     });
 
+    let memberBodyBytes = 0;
+    let memberBodyRejected = false;
+    const memberBodyChunks = [];
+    const rejectMemberBody = () => {
+      if (memberBodyRejected) return;
+      memberBodyRejected = true;
+      entry.aborted = true;
+      clearUpstreamTimers();
+      try { proxyReq.destroy(); } catch { /* already gone */ }
+      if (!res.headersSent && !res.destroyed) {
+        sendJson(res, 413, { error: 'The request is too large.' });
+      }
+      req.resume();
+    };
+
     req.on('aborted', () => {
       entry.destroy();
     });
     req.on('error', () => {
       entry.destroy();
     });
-    req.on('data', () => {
+    req.on('data', (chunk) => {
       if (!req.complete && !entry.destroyed) armUploadTimer();
+      if (memberProfileId === null || memberBodyRejected) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      memberBodyBytes += buf.length;
+      if (memberBodyBytes > memberMaxRequestBodyBytes) {
+        rejectMemberBody();
+        return;
+      }
+      memberBodyChunks.push(buf);
     });
-    req.on('end', () => clearUploadTimer());
+    req.on('end', () => {
+      clearUploadTimer();
+      if (memberProfileId !== null) {
+        if (!memberBodyRejected && !entry.aborted && !entry.destroyed) {
+          proxyReq.end(Buffer.concat(memberBodyChunks));
+        }
+      }
+    });
     req.on('close', () => clearUploadTimer());
     res.on('close', () => {
       active.delete(entry);
+      entry.releaseMember();
       clearUpstreamTimers();
       if (!res.writableEnded) entry.destroy();
     });
+    res.on('finish', () => entry.releaseMember());
 
     safeLog(destination === 'engine' ? 'Phone request to My Agent.' : 'Phone request to My apps.');
 
     if (res.destroyed || req.destroyed) {
       entry.destroy();
+      entry.releaseMember();
       return;
     }
     armUploadTimer();
-    req.pipe(proxyReq);
+    if (memberProfileId !== null) {
+      if (req.readableEnded && !memberBodyRejected && !entry.aborted && !entry.destroyed) {
+        proxyReq.end(Buffer.concat(memberBodyChunks));
+      }
+    } else {
+      req.pipe(proxyReq);
+    }
   }
 
   function onPhoneRemoved(id) {
