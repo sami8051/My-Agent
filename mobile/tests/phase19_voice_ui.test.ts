@@ -88,15 +88,16 @@ test('while micRowShown the right slot renders a Stop button and not <Mic', () =
   assert.ok(slotStart >= 0 && sendSlot > slotStart);
   const slot = composer.slice(slotStart, sendSlot);
   assert.ok(slot.includes('micRowShown ? ('));
-  const stopIndex = slot.indexOf('accessibilityLabel="Stop recording"');
+  const stopIndex = slot.indexOf("'Stop recording'");
   const micIndex = slot.indexOf('<Mic ');
   assert.ok(stopIndex >= 0, 'Stop button is in the touch slot');
   assert.ok(micIndex > stopIndex, '<Mic is only in the idle branch after Stop');
   assert.ok(slot.slice(stopIndex, micIndex).includes('<Square size={16} color={colors.error} fill={colors.error} strokeWidth={2} />'));
   assert.ok(slot.slice(stopIndex, micIndex).includes(') : ('), 'idle microphone is the else branch');
-  assert.ok(slot.includes('if (localSpeechRef.current) dispatchMic({ type: \'done\' });'));
-  assert.ok(slot.includes('else dispatchMic({ type: \'cancel\' });'));
+  assert.ok(slot.includes("if (localSpeechRef.current) dispatchMic({ type: 'done' });"));
+  assert.ok(slot.includes("else dispatchMic({ type: 'cancel' });"));
   assert.equal((composer.match(/<Mic /g) ?? []).length, 1);
+  assert.equal((slot.match(/<Pressable/g) ?? []).length, 1, 'single Pressable never unmounts mid-press');
 });
 
 test('live dictated text is a growing ScrollView with RTL and open partial text', () => {

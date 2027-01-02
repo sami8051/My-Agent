@@ -191,6 +191,7 @@ export function Composer() {
   const submittingRef = useRef(false);
   const durationRef = useRef(0);
   const micPanActiveRef = useRef(false);
+  const startedMicPressRef = useRef(false);
   // The microphone permission dialog pauses the activity; it must not interrupt our own start.
   const permissionPromptRef = useRef(false);
   const effectHandlersRef = useRef<(effect: MicEffect) => void>(() => undefined);
@@ -989,6 +990,7 @@ export function Composer() {
     (event?: GestureResponderEvent) => {
       if (!ready || uploading || micRef.current.phase !== 'idle') return;
       micPanActiveRef.current = false;
+      startedMicPressRef.current = true;
       durationRef.current = 0;
       // The press time comes from the touch event, not from when JS runs it (TASK-19D 2).
       dispatchMic({ type: 'pressIn', at: micEventAt(event?.nativeEvent?.timestamp, Date.now()) });
@@ -1487,48 +1489,44 @@ export function Composer() {
           >
             {/* This view owns the touch and never unmounts while recording (TASK-19C 1). */}
             <View {...micPan.panHandlers} style={{ alignItems: 'center', justifyContent: 'center' }}>
-              {micRowShown ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Stop recording"
-                  onPress={() => {
-                    if (localSpeechRef.current) dispatchMic({ type: 'done' });
-                    else dispatchMic({ type: 'cancel' });
-                  }}
-                  android_ripple={{ color: 'transparent' }}
-                  style={({ pressed }) => ({
-                    width: touchTarget,
-                    height: touchTarget,
-                    borderRadius: radii.pill,
-                    backgroundColor: colors.surfaceSage,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    opacity: pressed ? 0.65 : 1,
-                  })}
-                >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={micRowShown ? 'Stop recording' : 'Voice message'}
+                accessibilityHint={
+                  micRowShown
+                    ? 'Stops recording and keeps the words in the message field'
+                    : 'Tap to dictate hands-free, or press and hold to record'
+                }
+                accessibilityState={{ disabled: !micRowShown && (uploading || !ready) }}
+                disabled={!micRowShown && (uploading || !ready)}
+                onPressIn={micRowShown ? undefined : onMicPressIn}
+                onPressOut={onMicPressOut}
+                onPress={() => {
+                  if (startedMicPressRef.current) {
+                    startedMicPressRef.current = false;
+                    return;
+                  }
+                  if (!micRowShown) return;
+                  if (localSpeechRef.current) dispatchMic({ type: 'done' });
+                  else dispatchMic({ type: 'cancel' });
+                }}
+                android_ripple={{ color: 'transparent' }}
+                style={({ pressed }) => ({
+                  width: touchTarget,
+                  height: touchTarget,
+                  borderRadius: radii.pill,
+                  backgroundColor: micRowShown ? colors.surfaceSage : 'transparent',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: !micRowShown && (uploading || !ready) ? 0.4 : pressed ? 0.65 : 1,
+                })}
+              >
+                {micRowShown ? (
                   <Square size={16} color={colors.error} fill={colors.error} strokeWidth={2} />
-                </Pressable>
-              ) : (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Voice message"
-                  accessibilityHint="Press and hold to record. Release to send. Slide left to cancel. Slide up for hands-free."
-                  accessibilityState={{ disabled: uploading || !ready }}
-                  disabled={uploading || !ready}
-                  onPressIn={onMicPressIn}
-                  onPressOut={onMicPressOut}
-                  android_ripple={{ color: 'transparent' }}
-                  style={({ pressed }) => ({
-                    width: touchTarget,
-                    height: touchTarget,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    opacity: uploading || !ready ? 0.4 : pressed ? 0.65 : 1,
-                  })}
-                >
+                ) : (
                   <Mic size={22} color={colors.ink} strokeWidth={1.75} />
-                </Pressable>
-              )}
+                )}
+              </Pressable>
             </View>
             {micRowShown ? (
               micSendShown ? (

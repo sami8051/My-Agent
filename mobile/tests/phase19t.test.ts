@@ -310,7 +310,7 @@ test('Composer uses on-phone speech: live words up to 10 lines, paler open words
   assert.ok(composer.includes('writingDirection: speechDir.writingDirection'));
   assert.ok(composer.includes('isPersianText(speechFullText) ? fonts.persian : fonts.body'));
   // Stop button and Send button.
-  assert.ok(composer.includes('accessibilityLabel="Stop recording"'));
+  assert.ok(composer.includes("'Stop recording'") || composer.includes('accessibilityLabel="Stop recording"'));
   assert.ok(composer.includes("dispatchMic({ type: 'done' })"));
   // The old way (sound to the PC) is still there for devices without the module.
   assert.ok(composer.includes('await sendVoice('));
