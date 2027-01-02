@@ -13,6 +13,7 @@ import path from 'node:path';
 import { appRoot, freePort } from './helpers.mjs';
 import { startGateway } from '../gateway.mjs';
 import { createPhones } from '../phones.mjs';
+import { scrubModelsForMember } from '../member-isolation.mjs';
 
 const OWNER_ONLY = 'This section is available only to the owner.';
 
@@ -322,13 +323,28 @@ async function startLab() {
             provider: 'openai',
             label: 'Owner connection',
             keyEnding: 'sk-OWNER-KEY-TAIL',
+            apiKey: 'CONNECTION_KEY_SECRET',
+            token: 'CONNECTION_TOKEN_SECRET',
+            secret: 'CONNECTION_SECRET',
+            issue: { reason: 'CONNECTION_ISSUE_SECRET' },
             status: 'connected',
             models: [
-              { id: 'gpt-5-mini', name: 'GPT Mini', images: true, audio: false, apiKey: 'MODEL_SECRET', contextWindow: 128000 },
+              {
+                id: 'gpt-5-mini',
+                name: 'GPT Mini',
+                images: true,
+                audio: false,
+                apiKey: 'MODEL_SECRET',
+                token: 'MODEL_TOKEN_SECRET',
+                issue: { reason: 'MODEL_ISSUE_SECRET' },
+                efforts: ['low', 'high'],
+                contextWindow: 128000,
+                pricing: { input: 1, output: 2, secret: 'PRICING_SECRET' },
+              },
             ],
           },
         ],
-        selection: { connectionId: 'conn-secret-id', modelId: 'gpt-5-mini', effort: 'low' },
+        selected: { connectionId: 'conn-secret-id', modelId: 'gpt-5-mini', effort: 'low' },
         secret: 'MODELS_SECRET',
       });
       return;
@@ -405,6 +421,167 @@ async function startLab() {
     },
   };
 }
+
+test('scrubModelsForMember keeps the mobile ModelsResponse contract and strips secrets', () => {
+  const raw = {
+    connections: [
+      {
+        id: 'conn-1',
+        label: '',
+        provider: 'openai',
+        method: 'subscription',
+        status: 'expired',
+        keyEnding: 'sk-KEY-ENDING-SECRET',
+        apiKey: 'API_KEY_SECRET',
+        secret: 'CONNECTION_SECRET',
+        token: 'TOKEN_SECRET',
+        auth: { bearer: 'AUTH_SECRET' },
+        credentials: { key: 'CREDENTIALS_SECRET' },
+        headers: { authorization: 'HEADERS_SECRET' },
+        issue: { reason: 'ISSUE_SECRET' },
+        models: [
+          {
+            id: 'model-1',
+            name: '',
+            contextWindow: 64000,
+            efforts: ['low', 'medium', 7],
+            images: true,
+            audio: true,
+            pricing: { input: 0.5, output: 1.5, cacheRead: 9 },
+            keyEnding: 'MODEL_KEY_ENDING',
+            apiKey: 'MODEL_API_KEY',
+            secret: 'MODEL_SECRET',
+            token: 'MODEL_TOKEN',
+            issue: { reason: 'MODEL_ISSUE' },
+          },
+          { id: 'model-2', contextWindow: Number.NaN, efforts: 'high', pricing: 'variable' },
+        ],
+      },
+      { id: 'conn-2', provider: 'anthropic', status: 42, method: 'magic', models: 'bad' },
+      { label: 'no id' },
+    ],
+    selected: { connectionId: 'conn-1', modelId: 'model-1', effort: 'medium', secret: 'SELECTED_SECRET' },
+    selection: { connectionId: 'conn-other', modelId: 'model-other' },
+    models: [],
+    secret: 'ROOT_SECRET',
+  };
+  const out = scrubModelsForMember(raw);
+  assert.deepEqual(Object.keys(out).sort(), ['connections', 'models', 'selected']);
+  assert.equal(Array.isArray(out.connections), true);
+  assert.equal(out.connections.length, 2);
+  assert.deepEqual(out.connections[0], {
+    id: 'conn-1',
+    label: 'openai',
+    provider: 'openai',
+    method: 'subscription',
+    status: 'expired',
+    models: [
+      {
+        id: 'model-1',
+        name: 'model-1',
+        contextWindow: 64000,
+        efforts: ['low', 'medium'],
+        images: true,
+        audio: true,
+        pricing: { input: 0.5, output: 1.5 },
+      },
+      {
+        id: 'model-2',
+        name: 'model-2',
+        efforts: [],
+        images: false,
+        audio: false,
+      },
+    ],
+  });
+  assert.deepEqual(out.connections[1], {
+    id: 'conn-2',
+    label: 'anthropic',
+    provider: 'anthropic',
+    method: 'api_key',
+    status: 'connected',
+    models: [],
+  });
+  assert.deepEqual(out.selected, { connectionId: 'conn-1', modelId: 'model-1', effort: 'medium' });
+  assert.equal(out.models.length, 2);
+  assert.deepEqual(out.models[0], {
+    id: 'model-1',
+    name: 'model-1',
+    provider: 'openai',
+    capabilities: { text: true, images: true, audio: true },
+  });
+  for (const connection of out.connections) {
+    assert.equal(Array.isArray(connection.models), true);
+    for (const entry of connection.models) assert.equal(Array.isArray(entry.efforts), true);
+  }
+  const serialized = JSON.stringify(out);
+  for (const secret of [
+    'sk-KEY-ENDING-SECRET',
+    'API_KEY_SECRET',
+    'CONNECTION_SECRET',
+    'TOKEN_SECRET',
+    'AUTH_SECRET',
+    'CREDENTIALS_SECRET',
+    'HEADERS_SECRET',
+    'ISSUE_SECRET',
+    'MODEL_KEY_ENDING',
+    'MODEL_API_KEY',
+    'MODEL_SECRET',
+    'MODEL_TOKEN',
+    'MODEL_ISSUE',
+    'SELECTED_SECRET',
+    'ROOT_SECRET',
+    'conn-other',
+  ]) {
+    assert.equal(serialized.includes(secret), false, `models leak ${secret}`);
+  }
+
+  // A flat array or a legacy { models } reply always gets one usable connection.
+  const fromArray = scrubModelsForMember([
+    { id: 'flat-1', provider: 'openai', apiKey: 'FLAT_SECRET', images: true },
+  ]);
+  assert.deepEqual(Object.keys(fromArray).sort(), ['connections', 'models', 'selected']);
+  assert.deepEqual(fromArray.connections, [
+    {
+      id: 'default',
+      label: 'Available models',
+      provider: 'myagent',
+      method: 'api_key',
+      status: 'connected',
+      models: [{ id: 'flat-1', name: 'flat-1', efforts: [], images: true, audio: false }],
+    },
+  ]);
+  assert.equal(fromArray.selected, null);
+  assert.deepEqual(fromArray.models, [
+    { id: 'flat-1', name: 'flat-1', provider: 'openai', capabilities: { text: true, images: true, audio: false } },
+  ]);
+  assert.equal(JSON.stringify(fromArray).includes('FLAT_SECRET'), false);
+
+  const fromLegacy = scrubModelsForMember({ models: [{ id: 'legacy-1', secret: 'LEGACY_SECRET' }] });
+  assert.equal(Array.isArray(fromLegacy.connections), true);
+  assert.equal(fromLegacy.connections[0].id, 'default');
+  assert.equal(fromLegacy.connections[0].label, 'Available models');
+  assert.equal(fromLegacy.connections[0].models[0].efforts.length, 0);
+  assert.equal(JSON.stringify(fromLegacy).includes('LEGACY_SECRET'), false);
+
+  // Invalid selections fall back to null; missing input still has a connections array.
+  for (const bad of [
+    { selected: null },
+    { selected: { connectionId: 'c' } },
+    { selected: { modelId: 'm' } },
+    { selected: { connectionId: 1, modelId: 'm' } },
+    { selected: [] },
+    null,
+    7,
+  ]) {
+    const result = scrubModelsForMember(bad);
+    assert.equal(Array.isArray(result.connections), true);
+    assert.equal(result.selected, null);
+    assert.equal(Array.isArray(result.models), true);
+  }
+  const noEffort = scrubModelsForMember({ selected: { connectionId: 'c', modelId: 'm' } });
+  assert.deepEqual(noEffort.selected, { connectionId: 'c', modelId: 'm', effort: undefined });
+});
 
 test('phones store keeps per-member artifacts, schedules and default bot allowlists', async () => {
   const { dir, cleanup } = await tempDir('task-3i-phones-');
@@ -589,10 +766,31 @@ test('member state, private chat, models and owner-only routes stay isolated', a
       'member browser route must not reach the owner browser',
     );
 
-    // Models are reduced to safe entries with no key or secret fields.
+    // Models keep the mobile ModelsResponse contract: connections array, selected and flat models.
     const models = await request(port, { path: '/api/models', headers: memberA.auth });
     assert.equal(models.status, 200, models.text);
     assert.deepEqual(models.json, {
+      connections: [
+        {
+          id: 'conn-secret-id',
+          label: 'Owner connection',
+          provider: 'openai',
+          method: 'api_key',
+          status: 'connected',
+          models: [
+            {
+              id: 'gpt-5-mini',
+              name: 'GPT Mini',
+              contextWindow: 128000,
+              efforts: ['low', 'high'],
+              images: true,
+              audio: false,
+              pricing: { input: 1, output: 2 },
+            },
+          ],
+        },
+      ],
+      selected: { connectionId: 'conn-secret-id', modelId: 'gpt-5-mini', effort: 'low' },
       models: [
         {
           id: 'gpt-5-mini',
@@ -602,7 +800,25 @@ test('member state, private chat, models and owner-only routes stay isolated', a
         },
       ],
     });
-    for (const secret of ['sk-OWNER-KEY-TAIL', 'MODEL_SECRET', 'MODELS_SECRET', 'conn-secret-id']) {
+    assert.equal(Array.isArray(models.json.connections), true);
+    for (const connection of models.json.connections) {
+      assert.equal(Array.isArray(connection.models), true);
+      for (const entry of connection.models) {
+        assert.equal(Array.isArray(entry.efforts), true);
+      }
+    }
+    for (const secret of [
+      'sk-OWNER-KEY-TAIL',
+      'CONNECTION_KEY_SECRET',
+      'CONNECTION_TOKEN_SECRET',
+      'CONNECTION_SECRET',
+      'CONNECTION_ISSUE_SECRET',
+      'MODEL_SECRET',
+      'MODEL_TOKEN_SECRET',
+      'MODEL_ISSUE_SECRET',
+      'PRICING_SECRET',
+      'MODELS_SECRET',
+    ]) {
       assert.equal(models.text.includes(secret), false, `models leak ${secret}`);
     }
 

@@ -274,15 +274,82 @@ export function scrubScheduleForMember(schedule) {
   return pickFields(source, SCHEDULE_FIELDS);
 }
 
+const MODEL_METHODS = new Set(['api_key', 'subscription', 'oauth']);
+
 /**
- * Reduce a model list to safe entries with only id, name, provider and
- * boolean capabilities. Keys, connection ids and secrets are dropped.
+ * Project one connection model to the field allowlist the mobile
+ * ModelPicker reads. Keys, tokens, credentials, headers and issues are
+ * never copied.
+ * @param {unknown} model
+ * @returns {{ id: string, name: string, contextWindow?: number, efforts: string[], images: boolean, audio: boolean, pricing?: { input: number, output: number } } | null}
+ */
+function scrubConnectionModelForMember(model) {
+  if (!model || typeof model !== 'object' || Array.isArray(model)) return null;
+  const source = /** @type {Record<string, unknown>} */ (model);
+  if (typeof source.id !== 'string' || source.id.length === 0) return null;
+  const id = source.id.slice(0, 200);
+  const name =
+    typeof source.name === 'string' && source.name.length > 0 ? source.name.slice(0, 200) : id;
+  /** @type {{ id: string, name: string, contextWindow?: number, efforts: string[], images: boolean, audio: boolean, pricing?: { input: number, output: number } }} */
+  const safe = { id, name, efforts: [], images: source.images === true, audio: source.audio === true };
+  if (typeof source.contextWindow === 'number' && Number.isFinite(source.contextWindow)) {
+    safe.contextWindow = source.contextWindow;
+  }
+  if (Array.isArray(source.efforts)) {
+    safe.efforts = source.efforts.filter((effort) => typeof effort === 'string');
+  }
+  const pricing = source.pricing;
+  if (pricing && typeof pricing === 'object' && !Array.isArray(pricing)) {
+    const price = /** @type {Record<string, unknown>} */ (pricing);
+    if (
+      typeof price.input === 'number' &&
+      Number.isFinite(price.input) &&
+      typeof price.output === 'number' &&
+      Number.isFinite(price.output)
+    ) {
+      safe.pricing = { input: price.input, output: price.output };
+    }
+  }
+  return safe;
+}
+
+/**
+ * Project one model connection to only the fields the mobile model picker
+ * expects. Key endings, secrets, issues and unknown metadata are dropped.
+ * @param {unknown} connection
+ * @returns {{ id: string, label: string, provider: string, method: string, status: string, models: ReturnType<typeof scrubConnectionModelForMember>[] } | null}
+ */
+function scrubConnectionForMember(connection) {
+  if (!connection || typeof connection !== 'object' || Array.isArray(connection)) return null;
+  const source = /** @type {Record<string, unknown>} */ (connection);
+  if (typeof source.id !== 'string' || source.id.length === 0) return null;
+  const id = source.id.slice(0, 200);
+  const provider = typeof source.provider === 'string' ? source.provider.slice(0, 100) : '';
+  const label =
+    typeof source.label === 'string' && source.label.length > 0
+      ? source.label.slice(0, 200)
+      : provider || id;
+  const method =
+    typeof source.method === 'string' && MODEL_METHODS.has(source.method) ? source.method : 'api_key';
+  const status =
+    typeof source.status === 'string' && source.status.length > 0 ? source.status : 'connected';
+  const models = Array.isArray(source.models)
+    ? source.models.map(scrubConnectionModelForMember).filter(Boolean)
+    : [];
+  return { id, label, provider, method, status, models };
+}
+
+/**
+ * Reduce a model list to the mobile ModelsResponse contract: an always-array
+ * `connections`, a safe `selected` selection and a flat backward-compatible
+ * `models` list. Keys, connections ids, secrets and owner metadata never
+ * pass the field allowlists.
  * @param {unknown} models
- * @returns {{ models: { id: string, name: string, provider: string, capabilities: Record<string, boolean> }[] }}
+ * @returns {{ connections: { id: string, label: string, provider: string, method: string, status: string, models: Record<string, unknown>[] }[], selected: { connectionId: string, modelId: string, effort: string | undefined } | null, models: { id: string, name: string, provider: string, capabilities: Record<string, boolean> }[] }}
  */
 export function scrubModelsForMember(models) {
   /** @param {unknown} model @param {unknown} fallbackProvider */
-  const addEntry = (model, fallbackProvider) => {
+  const addFlat = (model, fallbackProvider) => {
     if (!model || typeof model !== 'object' || Array.isArray(model)) return;
     const source = /** @type {Record<string, unknown>} */ (model);
     if (typeof source.id !== 'string' || source.id.length === 0) return;
@@ -315,28 +382,66 @@ export function scrubModelsForMember(models) {
     if (capabilities.text === undefined) capabilities.text = true;
     if (capabilities.images === undefined) capabilities.images = source.images === true;
     if (capabilities.audio === undefined) capabilities.audio = source.audio === true;
-    entries.push({ id, name, provider, capabilities });
+    flat.push({ id, name, provider, capabilities });
   };
   /** @type {{ id: string, name: string, provider: string, capabilities: Record<string, boolean> }[]} */
-  const entries = [];
-  const root = models && typeof models === 'object' ? /** @type {any} */ (models) : null;
+  const flat = [];
+  /** @type {{ id: string, label: string, provider: string, method: string, status: string, models: Record<string, unknown>[] }[]} */
+  const connections = [];
+  /** @type {{ connectionId: string, modelId: string, effort: string | undefined } | null} */
+  let selected = null;
+  /** @param {unknown[]} items */
+  const defaultConnection = (items) => ({
+    id: 'default',
+    label: 'Available models',
+    provider: 'myagent',
+    method: 'api_key',
+    status: 'connected',
+    models: items.map(scrubConnectionModelForMember).filter(Boolean),
+  });
+  const root =
+    models && typeof models === 'object' ? /** @type {Record<string, unknown> | unknown[]} */ (models) : null;
   if (Array.isArray(root)) {
-    for (const item of root) addEntry(item, undefined);
+    for (const item of root) addFlat(item, undefined);
+    connections.push(defaultConnection(root));
   } else if (root) {
-    if (Array.isArray(root.models)) {
-      for (const item of root.models) addEntry(item, undefined);
-    }
-    if (Array.isArray(root.connections)) {
-      for (const connection of root.connections) {
-        if (!connection || typeof connection !== 'object' || Array.isArray(connection)) continue;
-        const provider = typeof connection.provider === 'string' ? connection.provider : undefined;
-        if (Array.isArray(connection.models)) {
-          for (const item of connection.models) addEntry(item, provider);
+    const rawConnections = Array.isArray(root.connections) ? root.connections : null;
+    if (rawConnections) {
+      for (const connection of rawConnections) {
+        const safe = scrubConnectionForMember(connection);
+        if (!safe) continue;
+        connections.push(safe);
+        if (Array.isArray(/** @type {any} */ (connection).models)) {
+          const provider =
+            typeof /** @type {any} */ (connection).provider === 'string'
+              ? /** @type {any} */ (connection).provider
+              : undefined;
+          for (const item of /** @type {any} */ (connection).models) addFlat(item, provider);
         }
       }
     }
+    if (Array.isArray(root.models)) {
+      for (const item of root.models) addFlat(item, undefined);
+      if (!rawConnections) connections.push(defaultConnection(root.models));
+    }
+    const rawSelected = root.selected;
+    if (rawSelected && typeof rawSelected === 'object' && !Array.isArray(rawSelected)) {
+      const source = /** @type {Record<string, unknown>} */ (rawSelected);
+      if (
+        typeof source.connectionId === 'string' &&
+        source.connectionId.length > 0 &&
+        typeof source.modelId === 'string' &&
+        source.modelId.length > 0
+      ) {
+        selected = {
+          connectionId: source.connectionId,
+          modelId: source.modelId,
+          effort: typeof source.effort === 'string' ? source.effort : undefined,
+        };
+      }
+    }
   }
-  return { models: entries };
+  return { connections, selected, models: flat };
 }
 
 /**
