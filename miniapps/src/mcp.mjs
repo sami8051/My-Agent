@@ -16,6 +16,12 @@ import { createObsidianService, MAX_SEARCH_RESULTS } from './obsidian.mjs';
 import { createTriggersService } from './triggers.mjs';
 import { createComputerAuditService, MAX_TEACH_STEPS, REDACTED_PASSWORD_STEP } from './computer-audit.mjs';
 import { createSpacesService } from './spaces.mjs';
+import { createWorkflowsService } from './workflows.mjs';
+import { createMemoryLayersService } from './memory-layers.mjs';
+import { createAgenticRagService, rewriteQuery } from './agentic-rag.mjs';
+import { createMiddlewareService } from './middleware.mjs';
+import { createTracesService } from './traces.mjs';
+import { checkProfileId } from './lc-common.mjs';
 
 const KNOWN_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const NEWEST_VERSION = KNOWN_VERSIONS[0];
@@ -987,6 +993,306 @@ export const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: 'lc_workflow_create',
+    description: 'Create a durable local StateGraph workflow for one profile. Give name, entryNode, nodes and optional edges, description and maxSteps (1 to 50). Node kinds: prompt, tool, condition, approval, rag, transform. A node has id, kind, config, requiresApproval and maxVisits. An edge has from, to and an optional safe structured predicate when { key, op, value } with op eq, neq, exists, contains, gt or lt. No code runs from workflow definitions. Returns the workflow.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Workflow name, 1 to 120 characters, unique for the profile.' },
+        description: { type: 'string', description: 'Optional description, at most 2000 characters.' },
+        entryNode: { type: 'string', description: 'Id of the first node to run.' },
+        nodes: { type: 'array', items: { type: 'object', description: 'A node with id, kind, config, requiresApproval and maxVisits.' }, description: 'Graph nodes, 1 to 50.' },
+        edges: { type: 'array', items: { type: 'object', description: 'An edge with from, to and optional when predicate.' }, description: 'Graph edges, at most 200.' },
+        maxSteps: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum steps for one run continuation, 1 to 50. Default 50.' },
+        profileId: { type: 'string', description: 'Profile that owns the workflow: owner or member-.... Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['name', 'entryNode', 'nodes'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_workflow_list',
+    description: 'List the durable local StateGraph workflows of one profile with id, name, description, entryNode, nodes, edges, maxSteps and times. Workflows are isolated per profile. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile whose workflows are listed. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_workflow_run',
+    description: 'Start a workflow run. It steps through the graph, saves a checkpoint after every node, records a local trace with per-node spans and applies middleware rules. A node with requiresApproval or kind approval stops with status waiting_approval and an interrupt payload. Returns the run with state, status, pendingNodeId, traceId and checkpoints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflowId: { type: 'string', description: 'Id of the workflow from lc_workflow_create or lc_workflow_list.' },
+        initialState: { type: 'object', description: 'Optional initial state object, at most 256 KiB.' },
+        profileId: { type: 'string', description: 'Profile that owns the workflow. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['workflowId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_workflow_resume',
+    description: 'Resume a waiting or rewound workflow run. approved true continues from the exact checkpoint with optional statePatch and note; approved false marks the run cancelled. Give runId and approved. Returns the updated run with checkpoints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'Id of the workflow run from lc_workflow_run or the runs API.' },
+        approved: { type: 'boolean', description: 'true resumes the run; false cancels it.' },
+        statePatch: { type: 'object', description: 'Optional state fields to merge before resuming.' },
+        note: { type: 'string', description: 'Optional approval note, at most 2000 characters.' },
+        profileId: { type: 'string', description: 'Profile that owns the run. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['runId', 'approved'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_workflow_rewind',
+    description: 'Time-travel a workflow run back to one prior checkpoint of the same profile and run. Restores the checkpoint state with an optional statePatch and marks the run rewound so it can continue or branch on resume. Returns the updated run.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'Id of the workflow run to rewind.' },
+        checkpointId: { type: 'string', description: 'Id of a checkpoint from the same run.' },
+        statePatch: { type: 'object', description: 'Optional state fields to merge onto the restored checkpoint state.' },
+        profileId: { type: 'string', description: 'Profile that owns the run. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['runId', 'checkpointId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_memory_put',
+    description: 'Upsert a structured memory for one profile in layer semantic, episodic or procedural. Give layer, key and content; namespace defaults to default. English and Persian text is normalized for recall. A memory is at most 4000 characters and a profile holds at most 2000 memories. Returns the saved memory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: 'Memory layer: semantic, episodic or procedural.' },
+        key: { type: 'string', description: 'Unique key inside the layer and namespace, 1 to 200 characters.' },
+        content: { type: 'string', description: 'Memory text, 1 to 4000 characters.' },
+        namespace: { type: 'string', description: 'Optional namespace, default "default".' },
+        tags: { type: 'array', items: { type: 'string', description: 'One tag.' }, description: 'Optional tags, at most 20.' },
+        confidence: { type: 'number', minimum: 0, maximum: 1, description: 'Confidence from 0 to 1. Default 0.7.' },
+        sourceRunId: { type: 'string', description: 'Optional workflow run id that produced this memory.' },
+        profileId: { type: 'string', description: 'Profile that owns the memory. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['layer', 'key', 'content'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_memory_recall',
+    description: 'Recall memories of one profile ranked by lexical overlap (TF) plus confidence, recency and access frequency. query is tokenized with English and Persian normalization (Arabic yeh/kaf, diacritics, ZWNJ, Persian digits). Returns ranked memories and updates access counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search text, at most 4000 characters.' },
+        layers: { type: 'array', items: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: 'One memory layer.' }, description: 'Optional layers to search.' },
+        layer: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: 'Optional single layer to search.' },
+        namespace: { type: 'string', description: 'Optional namespace filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum memories to return, 1 to 100. Default 10.' },
+        profileId: { type: 'string', description: 'Profile that owns the memories. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_memory_list',
+    description: 'List memories of one profile, newest updated first, with optional layer, namespace, limit (1 to 200) and offset. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: 'Optional layer filter.' },
+        layers: { type: 'array', items: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: 'One memory layer.' }, description: 'Optional layers filter.' },
+        namespace: { type: 'string', description: 'Optional namespace filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum memories to return, 1 to 200. Default 50.' },
+        offset: { type: 'integer', minimum: 0, description: 'Number of memories to skip. Default 0.' },
+        profileId: { type: 'string', description: 'Profile that owns the memories. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_memory_delete',
+    description: 'Delete one memory of one profile by id. A profile cannot read or delete another profile\'s memory. Returns ok and the deleted id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Id of the memory from lc_memory_put, lc_memory_list or lc_memory_recall.' },
+        profileId: { type: 'string', description: 'Profile that owns the memory. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'lc_rag_index',
+    description: 'Index or replace a local RAG document for one profile. Content is chunked by Markdown headings and paragraphs (English and Persian safe) and stored with normalized token frequencies. Replaces cleanly by docId or by sourceRef. Documents are at most 2 MiB and a profile holds at most 500. Returns the document with its chunk count.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Document title, 1 to 200 characters.' },
+        content: { type: 'string', description: 'Document text, at most 2 MiB.' },
+        sourceType: { type: 'string', description: 'Optional source type word such as note, markdown, chat or workflow. Default note.' },
+        sourceRef: { type: 'string', description: 'Optional source reference; a second index with the same sourceRef replaces the document.' },
+        chunkSize: { type: 'integer', minimum: 20, maximum: 8000, description: 'Chunk size in characters, 20 to 8000. Default 1000.' },
+        chunkOverlap: { type: 'integer', minimum: 0, maximum: 2000, description: 'Chunk overlap in characters, less than chunkSize. Default 100.' },
+        docId: { type: 'string', description: 'Optional explicit document id.' },
+        profileId: { type: 'string', description: 'Profile that owns the documents. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['title', 'content'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_rag_retrieve',
+    description: 'Retrieve cited chunks from one profile\'s local RAG documents. Generates deterministic English and Persian query variants, ranks chunks with BM25 plus heading match and phrase boost, grades each high, medium or low, drops noise and returns citations with docId, title, sourceType, sourceRef, chunkIndex, heading, score, grade and excerpt.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search question or keywords, 1 to 2000 characters.' },
+        topK: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum chunks to return, 1 to 50. Default 5.' },
+        sourceTypes: { type: 'array', items: { type: 'string', description: 'One source type.' }, description: 'Optional source types to search.' },
+        rewriteQueries: { type: 'boolean', description: 'Generate query variants. Default true.' },
+        profileId: { type: 'string', description: 'Profile that owns the documents. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_rag_list',
+    description: 'List the local RAG documents of one profile with id, title, sourceType, sourceRef, contentBytes, chunkSize, chunkOverlap, chunkCount and times. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile that owns the documents. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_rag_delete',
+    description: 'Delete one local RAG document and its chunks by docId. Only works inside the owning profile. Returns ok, docId and deleted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        docId: { type: 'string', description: 'Id of the document from lc_rag_index or lc_rag_list.' },
+        profileId: { type: 'string', description: 'Profile that owns the document. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['docId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'lc_middleware_list',
+    description: 'List the active and disabled middleware rules of one profile in priority order: kind (retry, rate_limit, pii_redact, approval_gate, cost_cap or context_trim), name, priority and config. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile whose rules are listed. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_middleware_set',
+    description: 'Create a middleware rule for one profile, or update one when id is given. Kinds: retry, rate_limit, pii_redact, approval_gate, cost_cap, context_trim. Hard PII redaction always applies and a pii_redact rule cannot be disabled. Lower priority numbers run first (1 to 10000, default 100). Returns the saved rule.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional rule id to update instead of creating a new rule.' },
+        kind: { type: 'string', enum: ['retry', 'rate_limit', 'pii_redact', 'approval_gate', 'cost_cap', 'context_trim'], description: 'Rule kind for a new rule.' },
+        name: { type: 'string', description: 'Optional rule name, 1 to 120 characters.' },
+        priority: { type: 'integer', minimum: 1, maximum: 10000, description: 'Rule priority, 1 to 10000. Lower runs first. Default 100.' },
+        enabled: { type: 'boolean', description: 'Enable or disable the rule. PII redaction rules cannot be disabled.' },
+        config: { type: 'object', description: 'Rule config: retry maxRetries/baseDelayMs/maxDelayMs/retryOnErrors/retryNonIdempotent, rate_limit maxCallsPerMinute/windowMs, approval_gate tools/minCostUsd/reason, cost_cap maxCostUsd or context_trim maxChars/keepRecent.' },
+        profileId: { type: 'string', description: 'Profile that owns the rule. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_middleware_check',
+    description: 'Run the middleware rules of the bound profile before a tool call. Returns decision allow, require_approval or deny, a reason, sanitizedArgs with PII redacted, and the matched rules in priority order. Retry policy and context trimming are library helpers and are not reported by this tool.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolName: { type: 'string', description: 'Name of the tool about to run.' },
+        args: { type: 'object', description: 'Tool arguments; sensitive values are redacted before return.' },
+        estimatedCostUsd: { type: 'number', minimum: 0, description: 'Estimated cost of the call in US dollars. Default 0.' },
+        profileId: { type: 'string', description: 'Profile whose rules are checked. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['toolName'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_trace_list',
+    description: 'List local run traces of one profile, newest first, with id, name, kind, status, costUsd, durationMs, spanCount and times. Inputs and outputs are stored scrubbed of secrets. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum traces to return, 1 to 200. Default 50.' },
+        offset: { type: 'integer', minimum: 0, description: 'Number of traces to skip. Default 0.' },
+        profileId: { type: 'string', description: 'Profile that owns the traces. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_trace_get',
+    description: 'Read one local trace of one profile with ordered spans and a nested span tree. Spans carry input, output, metadata, costUsd, durationMs and status. Read only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        traceId: { type: 'string', description: 'Id of the trace from lc_trace_list or a workflow run.' },
+        profileId: { type: 'string', description: 'Profile that owns the trace. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['traceId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'lc_trace_eval',
+    description: 'Run deterministic offline evals on one trace and persist score 0 to 1 with per-check details. Checks: maxDurationMs, maxCostUsd, mustCallTools, forbidTools, outputContains and minRagCitations. Returns the saved evaluation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        traceId: { type: 'string', description: 'Id of the trace to evaluate.' },
+        checks: { type: 'object', description: 'Checks to run: maxDurationMs, maxCostUsd, mustCallTools, forbidTools, outputContains, minRagCitations.' },
+        profileId: { type: 'string', description: 'Profile that owns the trace. Optional; must equal the assistant bound profile (default owner).' },
+      },
+      required: ['traceId', 'checks'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
 ];
 
 /**
@@ -1057,7 +1363,9 @@ async function waitForJob(media, id, maxMs) {
 /**
  * @param {{ store: import('./store.mjs').Store, signal?: AbortSignal, media: import('./media.mjs').MediaService }} deps
  */
-export function createMcp({ store, signal, media }) {
+export function createMcp({
+  store, signal, media, boundProfile = 'owner', traces, middleware, rag, memory, workflows,
+}) {
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   const toolbox = createToolboxService({ store });
   const handoffs = createHandoffService({ store });
@@ -1065,6 +1373,31 @@ export function createMcp({ store, signal, media }) {
   const triggers = createTriggersService(store.db);
   const computerAudit = createComputerAuditService(store.db);
   const spaces = createSpacesService(store);
+  const lcTraces = traces ?? createTracesService({ store });
+  const lcMiddleware = middleware ?? createMiddlewareService({ store });
+  const lcRag = rag ?? createAgenticRagService({ store });
+  const lcMemory = memory ?? createMemoryLayersService({ store });
+  const lcWorkflows = workflows ?? createWorkflowsService({
+    store, traces: lcTraces, middleware: lcMiddleware, rag: lcRag, signal,
+  });
+  const bound = checkProfileId(boundProfile, 'boundProfile');
+  const lcProfile = (args) => {
+    if (args.profileId !== undefined && args.profileId !== null) {
+      const requested = typeof args.profileId === 'string' ? args.profileId.trim() : args.profileId;
+      if (requested !== bound) {
+        throw new AppError(403, 'This assistant can use only its bound profile.');
+      }
+    }
+    return bound;
+  };
+  const lcPick = (args, keys) => {
+    /** @type {Record<string, any>} */
+    const out = {};
+    for (const key of keys) {
+      if (args[key] !== undefined) out[key] = args[key];
+    }
+    return out;
+  };
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
   /** @param {any} app */
@@ -1858,6 +2191,148 @@ export function createMcp({ store, signal, media }) {
         content: args.content,
       });
       return { item };
+    },
+
+    lc_workflow_create(args) {
+      rejectUnknown(args, ['name', 'description', 'entryNode', 'nodes', 'edges', 'maxSteps', 'profileId']);
+      const profileId = lcProfile(args);
+      const workflow = lcWorkflows.createWorkflow(profileId, lcPick(args, [
+        'name', 'description', 'entryNode', 'nodes', 'edges', 'maxSteps',
+      ]));
+      return { workflow };
+    },
+
+    lc_workflow_list(args) {
+      rejectUnknown(args, ['profileId']);
+      const profileId = lcProfile(args);
+      const workflows = lcWorkflows.listWorkflows(profileId);
+      return { profileId, workflows, count: workflows.length };
+    },
+
+    async lc_workflow_run(args) {
+      rejectUnknown(args, ['workflowId', 'initialState', 'profileId']);
+      const profileId = lcProfile(args);
+      const run = await lcWorkflows.startRun(profileId, args.workflowId, args.initialState === undefined ? {} : args.initialState);
+      return { run };
+    },
+
+    async lc_workflow_resume(args) {
+      rejectUnknown(args, ['runId', 'approved', 'statePatch', 'note', 'profileId']);
+      const profileId = lcProfile(args);
+      const run = await lcWorkflows.resumeRun(profileId, args.runId, lcPick(args, ['approved', 'statePatch', 'note']));
+      return { run };
+    },
+
+    lc_workflow_rewind(args) {
+      rejectUnknown(args, ['runId', 'checkpointId', 'statePatch', 'profileId']);
+      const profileId = lcProfile(args);
+      const run = lcWorkflows.rewindRun(profileId, args.runId, args.checkpointId, lcPick(args, ['statePatch']));
+      return { run };
+    },
+
+    lc_memory_put(args) {
+      rejectUnknown(args, ['layer', 'key', 'content', 'namespace', 'tags', 'confidence', 'sourceRunId', 'profileId']);
+      const profileId = lcProfile(args);
+      const memory = lcMemory.put(profileId, lcPick(args, [
+        'layer', 'key', 'content', 'namespace', 'tags', 'confidence', 'sourceRunId',
+      ]));
+      return { memory };
+    },
+
+    lc_memory_recall(args) {
+      rejectUnknown(args, ['query', 'layers', 'layer', 'namespace', 'limit', 'profileId']);
+      const profileId = lcProfile(args);
+      const memories = lcMemory.recall(profileId, lcPick(args, ['query', 'layers', 'layer', 'namespace', 'limit']));
+      return { profileId, memories, count: memories.length };
+    },
+
+    lc_memory_list(args) {
+      rejectUnknown(args, ['layer', 'layers', 'namespace', 'limit', 'offset', 'profileId']);
+      const profileId = lcProfile(args);
+      const memories = lcMemory.list(profileId, lcPick(args, ['layer', 'layers', 'namespace', 'limit', 'offset']));
+      return { profileId, memories, count: memories.length };
+    },
+
+    lc_memory_delete(args) {
+      rejectUnknown(args, ['id', 'profileId']);
+      const profileId = lcProfile(args);
+      return lcMemory.delete(profileId, args.id);
+    },
+
+    lc_rag_index(args) {
+      rejectUnknown(args, ['title', 'content', 'sourceType', 'sourceRef', 'chunkSize', 'chunkOverlap', 'docId', 'profileId']);
+      const profileId = lcProfile(args);
+      const document = lcRag.indexDocument(profileId, lcPick(args, [
+        'title', 'content', 'sourceType', 'sourceRef', 'chunkSize', 'chunkOverlap', 'docId',
+      ]));
+      return { document };
+    },
+
+    lc_rag_retrieve(args) {
+      rejectUnknown(args, ['query', 'topK', 'sourceTypes', 'rewriteQueries', 'profileId']);
+      const profileId = lcProfile(args);
+      const results = lcRag.retrieve(profileId, lcPick(args, ['query', 'topK', 'sourceTypes', 'rewriteQueries']));
+      const variants = rewriteQuery(args.query);
+      const rewrittenQueries = args.rewriteQueries === false ? variants.slice(0, 1) : variants;
+      return { profileId, query: args.query, rewrittenQueries, results, count: results.length };
+    },
+
+    lc_rag_list(args) {
+      rejectUnknown(args, ['profileId']);
+      const profileId = lcProfile(args);
+      const documents = lcRag.listDocuments(profileId);
+      return { profileId, documents, count: documents.length };
+    },
+
+    lc_rag_delete(args) {
+      rejectUnknown(args, ['docId', 'profileId']);
+      const profileId = lcProfile(args);
+      return lcRag.deleteDocument(profileId, args.docId);
+    },
+
+    lc_middleware_list(args) {
+      rejectUnknown(args, ['profileId']);
+      const profileId = lcProfile(args);
+      const rules = lcMiddleware.listRules(profileId);
+      return { profileId, rules, count: rules.length };
+    },
+
+    lc_middleware_set(args) {
+      rejectUnknown(args, ['id', 'kind', 'name', 'priority', 'enabled', 'config', 'profileId']);
+      const profileId = lcProfile(args);
+      let rule;
+      if (args.id !== undefined && args.id !== null) {
+        rule = lcMiddleware.updateRule(profileId, args.id, lcPick(args, ['name', 'priority', 'enabled', 'config']));
+      } else {
+        rule = lcMiddleware.createRule(profileId, lcPick(args, ['kind', 'name', 'priority', 'enabled', 'config']));
+      }
+      return { rule };
+    },
+
+    lc_middleware_check(args) {
+      rejectUnknown(args, ['toolName', 'args', 'estimatedCostUsd', 'profileId']);
+      const profileId = lcProfile(args);
+      const evaluation = lcMiddleware.evaluateBeforeTool(profileId, lcPick(args, ['toolName', 'args', 'estimatedCostUsd']));
+      return { profileId, ...evaluation };
+    },
+
+    lc_trace_list(args) {
+      rejectUnknown(args, ['limit', 'offset', 'profileId']);
+      const profileId = lcProfile(args);
+      const traces = lcTraces.listTraces(profileId, lcPick(args, ['limit', 'offset']));
+      return { profileId, traces, count: traces.length };
+    },
+
+    lc_trace_get(args) {
+      rejectUnknown(args, ['traceId', 'profileId']);
+      const profileId = lcProfile(args);
+      return lcTraces.getTrace(profileId, args.traceId);
+    },
+
+    lc_trace_eval(args) {
+      rejectUnknown(args, ['traceId', 'checks', 'profileId']);
+      const profileId = lcProfile(args);
+      return { evaluation: lcTraces.evaluateTrace(profileId, args.traceId, args.checks) };
     },
   };
 

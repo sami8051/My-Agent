@@ -16,6 +16,12 @@ import { createObsidianService } from './obsidian.mjs';
 import { createTriggersService } from './triggers.mjs';
 import { createComputerAuditService } from './computer-audit.mjs';
 import { createSpacesService } from './spaces.mjs';
+import { createWorkflowsService } from './workflows.mjs';
+import { createMemoryLayersService } from './memory-layers.mjs';
+import { createAgenticRagService, rewriteQuery } from './agentic-rag.mjs';
+import { createMiddlewareService } from './middleware.mjs';
+import { createTracesService } from './traces.mjs';
+import { checkProfileId } from './lc-common.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAITERS = 20;
@@ -303,13 +309,23 @@ async function readJsonOptional(req, allowed) {
 export function createRoutes({ store, settings, signal, media }) {
   const phoneHash = Buffer.from(settings.phoneKeySha256, 'hex');
   const mcpHash = createHash('sha256').update(settings.mcpKey, 'utf8').digest();
-  const mcp = createMcp({ store, signal, media });
   const toolbox = createToolboxService({ store });
   const handoffs = createHandoffService({ store });
   const obsidian = createObsidianService({ store });
   const triggers = createTriggersService(store.db);
   const computerAudit = createComputerAuditService(store.db);
   const spaces = createSpacesService(store);
+  const lcTraces = createTracesService({ store });
+  const lcMiddleware = createMiddlewareService({ store });
+  const lcRag = createAgenticRagService({ store });
+  const lcMemory = createMemoryLayersService({ store });
+  const lcWorkflows = createWorkflowsService({
+    store, traces: lcTraces, middleware: lcMiddleware, rag: lcRag, signal,
+  });
+  const mcp = createMcp({
+    store, signal, media, boundProfile: 'owner',
+    traces: lcTraces, middleware: lcMiddleware, rag: lcRag, memory: lcMemory, workflows: lcWorkflows,
+  });
   const publicUrl = media && typeof media.publicUrl === 'string' ? media.publicUrl : null;
   /** @param {any} app */
   const withLink = (app) => ({ ...app, link: appLink(publicUrl, app.id) });
@@ -957,6 +973,288 @@ export function createRoutes({ store, settings, signal, media }) {
     throw new AppError(404, 'Not found.');
   }
 
+  async function handleLcApi(req, res, url, parts, method) {
+    /** @param {string} name @param {number} min @param {number} max @param {number} fallback */
+    const queryInt = (name, min, max, fallback) => {
+      const text = url.searchParams.get(name);
+      if (text === null || text === '') return fallback;
+      if (!/^\d+$/.test(text)) throw new AppError(400, `${name} must be a whole number from ${min} to ${max}.`);
+      const value = Number(text);
+      if (!Number.isSafeInteger(value) || value < min || value > max) {
+        throw new AppError(400, `${name} must be a whole number from ${min} to ${max}.`);
+      }
+      return value;
+    };
+    if (url.searchParams.has('profileId') || url.searchParams.has('actorProfileId')) {
+      throw new AppError(403, 'profileId and actorProfileId are not accepted in the query; the profile comes from X-MyAgent-Profile.');
+    }
+    /** @param {import('node:http').IncomingMessage} request */
+    const isLoopbackRequest = (request) => {
+      const address = request.socket && request.socket.remoteAddress;
+      return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+    };
+    /** @param {Record<string, any>} body */
+    const resolveProfile = (body = {}) => {
+      if (body.profileId !== undefined || body.actorProfileId !== undefined) {
+        throw new AppError(403, 'Do not send profileId or actorProfileId; the profile comes from X-MyAgent-Profile.');
+      }
+      if (!isLoopbackRequest(req)) {
+        throw new AppError(403, 'Profile identity is accepted only from the local gateway.');
+      }
+      const header = req.headers['x-myagent-profile'];
+      if (typeof header === 'string' && header.trim() !== '') {
+        const fromHeader = checkProfileId(header.trim(), 'X-MyAgent-Profile');
+        if (!spaces.getProfile(fromHeader)) {
+          throw new AppError(403, 'Unknown profile.');
+        }
+        return fromHeader;
+      }
+      return checkProfileId('owner');
+    };
+    /** @param {Record<string, any>} body @param {string[]} keys */
+    const pick = (body, keys) => {
+      /** @type {Record<string, any>} */
+      const out = {};
+      for (const key of keys) {
+        if (body[key] !== undefined) out[key] = body[key];
+      }
+      return out;
+    };
+
+    const section = parts[2];
+
+    if (section === 'workflows') {
+      if (parts.length === 3) {
+        requireMethod(method, ['GET', 'POST']);
+        if (method === 'GET') {
+          const profileId = resolveProfile();
+          const workflows = lcWorkflows.listWorkflows(profileId);
+          return sendJson(res, 200, { profileId, workflows, count: workflows.length });
+        }
+        const body = await readJson(req, [
+          'profileId', 'actorProfileId', 'name', 'description', 'entryNode', 'nodes', 'edges', 'maxSteps',
+        ]);
+        const profileId = resolveProfile(body);
+        const workflow = lcWorkflows.createWorkflow(profileId, pick(body, [
+          'name', 'description', 'entryNode', 'nodes', 'edges', 'maxSteps',
+        ]));
+        return sendJson(res, 201, { workflow });
+      }
+      if (parts.length === 4) {
+        requireMethod(method, ['GET', 'DELETE']);
+        const profileId = resolveProfile();
+        if (method === 'GET') {
+          const workflow = lcWorkflows.getWorkflow(profileId, parts[3]);
+          return sendJson(res, 200, { workflow });
+        }
+        return sendJson(res, 200, lcWorkflows.deleteWorkflow(profileId, parts[3]));
+      }
+      if (parts.length === 5 && parts[4] === 'run') {
+        requireMethod(method, ['POST']);
+        const body = await readJsonOptional(req, ['initialState', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const run = await lcWorkflows.startRun(profileId, parts[3], body.initialState === undefined ? {} : body.initialState);
+        return sendJson(res, 201, { run });
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    if (section === 'runs') {
+      if (parts.length === 3) {
+        requireMethod(method, ['GET']);
+        const profileId = resolveProfile();
+        const workflowId = url.searchParams.get('workflowId') ?? undefined;
+        const limit = queryInt('limit', 1, 200, 50);
+        const offset = queryInt('offset', 0, Number.MAX_SAFE_INTEGER, 0);
+        const runs = lcWorkflows.listRuns(profileId, { workflowId, limit, offset });
+        return sendJson(res, 200, { profileId, runs, count: runs.length });
+      }
+      if (parts.length === 4) {
+        requireMethod(method, ['GET']);
+        const profileId = resolveProfile();
+        return sendJson(res, 200, { run: lcWorkflows.getRun(profileId, parts[3]) });
+      }
+      if (parts.length === 5 && parts[4] === 'resume') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['approved', 'statePatch', 'note', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const options = pick(body, ['approved', 'statePatch', 'note']);
+        const run = await lcWorkflows.resumeRun(profileId, parts[3], options);
+        return sendJson(res, 200, { run });
+      }
+      if (parts.length === 5 && parts[4] === 'rewind') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['checkpointId', 'statePatch', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const options = pick(body, ['statePatch']);
+        const run = lcWorkflows.rewindRun(profileId, parts[3], body.checkpointId, options);
+        return sendJson(res, 200, { run });
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    if (section === 'memory') {
+      if (parts.length === 3) {
+        requireMethod(method, ['GET', 'POST']);
+        if (method === 'GET') {
+          const profileId = resolveProfile();
+          const layers = url.searchParams.getAll('layers').filter((entry) => entry !== '');
+          const memories = lcMemory.list(profileId, {
+            layer: url.searchParams.get('layer') ?? undefined,
+            layers: layers.length > 0 ? layers : undefined,
+            namespace: url.searchParams.get('namespace') ?? undefined,
+            limit: queryInt('limit', 1, 200, 50),
+            offset: queryInt('offset', 0, Number.MAX_SAFE_INTEGER, 0),
+          });
+          return sendJson(res, 200, { profileId, memories, count: memories.length });
+        }
+        const body = await readJson(req, [
+          'profileId', 'actorProfileId', 'id', 'layer', 'namespace', 'key', 'content', 'tags', 'confidence', 'sourceRunId',
+        ]);
+        const profileId = resolveProfile(body);
+        const memory = lcMemory.put(profileId, pick(body, [
+          'id', 'layer', 'namespace', 'key', 'content', 'tags', 'confidence', 'sourceRunId',
+        ]));
+        return sendJson(res, 201, { memory });
+      }
+      if (parts.length === 4 && parts[3] === 'recall' && method === 'POST') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['query', 'layers', 'layer', 'namespace', 'limit', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const memories = lcMemory.recall(profileId, pick(body, ['query', 'layers', 'layer', 'namespace', 'limit']));
+        return sendJson(res, 200, { profileId, memories, count: memories.length });
+      }
+      if (parts.length === 4) {
+        requireMethod(method, ['PATCH', 'DELETE']);
+        if (method === 'PATCH') {
+          const body = await readJson(req, [
+            'content', 'tags', 'confidence', 'layer', 'namespace', 'key', 'sourceRunId', 'profileId', 'actorProfileId',
+          ]);
+          const profileId = resolveProfile(body);
+          const memory = lcMemory.update(profileId, parts[3], pick(body, [
+            'content', 'tags', 'confidence', 'layer', 'namespace', 'key', 'sourceRunId',
+          ]));
+          return sendJson(res, 200, { memory });
+        }
+        const profileId = resolveProfile();
+        return sendJson(res, 200, lcMemory.delete(profileId, parts[3]));
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    if (section === 'rag') {
+      if (parts.length === 4 && parts[3] === 'docs') {
+        requireMethod(method, ['GET', 'POST']);
+        if (method === 'GET') {
+          const profileId = resolveProfile();
+          const documents = lcRag.listDocuments(profileId);
+          return sendJson(res, 200, { profileId, documents, count: documents.length });
+        }
+        const body = await readJson(req, [
+          'profileId', 'actorProfileId', 'docId', 'title', 'sourceType', 'sourceRef', 'content', 'chunkSize', 'chunkOverlap',
+        ]);
+        const profileId = resolveProfile(body);
+        const document = lcRag.indexDocument(profileId, pick(body, [
+          'docId', 'title', 'sourceType', 'sourceRef', 'content', 'chunkSize', 'chunkOverlap',
+        ]));
+        return sendJson(res, 201, { document });
+      }
+      if (parts.length === 5 && parts[3] === 'docs') {
+        requireMethod(method, ['DELETE']);
+        const profileId = resolveProfile();
+        return sendJson(res, 200, lcRag.deleteDocument(profileId, parts[4]));
+      }
+      if (parts.length === 4 && parts[3] === 'retrieve') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['query', 'topK', 'sourceTypes', 'rewriteQueries', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const results = lcRag.retrieve(profileId, pick(body, ['query', 'topK', 'sourceTypes', 'rewriteQueries']));
+        const variants = rewriteQuery(body.query);
+        const rewrittenQueries = body.rewriteQueries === false ? variants.slice(0, 1) : variants;
+        return sendJson(res, 200, { profileId, query: body.query, rewrittenQueries, results, count: results.length });
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    if (section === 'middleware') {
+      if (parts.length === 3) {
+        requireMethod(method, ['GET', 'POST']);
+        if (method === 'GET') {
+          const profileId = resolveProfile();
+          const rules = lcMiddleware.listRules(profileId);
+          return sendJson(res, 200, { profileId, rules, count: rules.length });
+        }
+        const body = await readJson(req, ['kind', 'name', 'priority', 'enabled', 'config', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const rule = lcMiddleware.createRule(profileId, pick(body, ['kind', 'name', 'priority', 'enabled', 'config']));
+        return sendJson(res, 201, { rule });
+      }
+      if (parts.length === 4 && parts[3] === 'check' && method === 'POST') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['toolName', 'args', 'estimatedCostUsd', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const evaluation = lcMiddleware.evaluateBeforeTool(profileId, pick(body, ['toolName', 'args', 'estimatedCostUsd']));
+        return sendJson(res, 200, { profileId, ...evaluation });
+      }
+      if (parts.length === 4) {
+        requireMethod(method, ['PATCH', 'DELETE']);
+        if (method === 'PATCH') {
+          const body = await readJson(req, ['name', 'priority', 'enabled', 'config', 'profileId', 'actorProfileId']);
+          const profileId = resolveProfile(body);
+          const rule = lcMiddleware.updateRule(profileId, parts[3], pick(body, ['name', 'priority', 'enabled', 'config']));
+          return sendJson(res, 200, { rule });
+        }
+        const profileId = resolveProfile();
+        return sendJson(res, 200, lcMiddleware.deleteRule(profileId, parts[3]));
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    if (section === 'traces') {
+      if (parts.length === 3) {
+        requireMethod(method, ['GET']);
+        const profileId = resolveProfile();
+        const traces = lcTraces.listTraces(profileId, {
+          limit: queryInt('limit', 1, 200, 50),
+          offset: queryInt('offset', 0, Number.MAX_SAFE_INTEGER, 0),
+        });
+        return sendJson(res, 200, { profileId, traces, count: traces.length });
+      }
+      if (parts.length === 4) {
+        requireMethod(method, ['GET', 'DELETE']);
+        const profileId = resolveProfile();
+        if (method === 'GET') {
+          return sendJson(res, 200, lcTraces.getTrace(profileId, parts[3]));
+        }
+        return sendJson(res, 200, lcTraces.deleteTrace(profileId, parts[3]));
+      }
+      if (parts.length === 5 && parts[4] === 'eval') {
+        requireMethod(method, ['POST']);
+        const body = await readJson(req, ['checks', 'profileId', 'actorProfileId']);
+        const profileId = resolveProfile(body);
+        const evaluation = lcTraces.evaluateTrace(profileId, parts[3], body.checks);
+        return sendJson(res, 201, { evaluation });
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    if (section === 'evals') {
+      if (parts.length === 3) {
+        requireMethod(method, ['GET']);
+        const profileId = resolveProfile();
+        const traceId = url.searchParams.get('traceId') ?? undefined;
+        const evaluations = lcTraces.listEvals(profileId, {
+          traceId,
+          limit: queryInt('limit', 1, 200, 50),
+        });
+        return sendJson(res, 200, { profileId, evaluations, count: evaluations.length });
+      }
+      throw new AppError(404, 'Not found.');
+    }
+
+    throw new AppError(404, 'Not found.');
+  }
+
   async function handleApi(req, res, url, path) {
     let parts;
     try {
@@ -968,6 +1266,10 @@ export function createRoutes({ store, settings, signal, media }) {
 
     if (parts.length >= 2 && parts[1] === 'spaces') {
       return handleSpacesApi(req, res, url, parts, method);
+    }
+
+    if (parts.length >= 2 && parts[1] === 'lc') {
+      return handleLcApi(req, res, url, parts, method);
     }
 
     if (parts.length >= 2 && parts[1] === 'toolbox') {

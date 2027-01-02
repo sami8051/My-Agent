@@ -42,6 +42,11 @@ const TOOL_NAMES = [
   'space_profile_list', 'space_share_grant', 'space_share_revoke', 'space_shared_with_me',
   'peer_agent_send', 'peer_agent_inbox',
   'shared_space_create', 'shared_space_list', 'shared_space_invite', 'shared_space_post',
+  'lc_workflow_create', 'lc_workflow_list', 'lc_workflow_run', 'lc_workflow_resume', 'lc_workflow_rewind',
+  'lc_memory_put', 'lc_memory_recall', 'lc_memory_list', 'lc_memory_delete',
+  'lc_rag_index', 'lc_rag_retrieve', 'lc_rag_list', 'lc_rag_delete',
+  'lc_middleware_list', 'lc_middleware_set', 'lc_middleware_check',
+  'lc_trace_list', 'lc_trace_get', 'lc_trace_eval',
 ];
 
 test('MCP handshake: initialize, notifications, ping and instructions', async () => {
@@ -102,7 +107,7 @@ test('tools/list has every tool with descriptions, closed schemas and hints', as
   assert.equal(res.status, 200);
   const tools = res.body.result.tools;
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [...TOOL_NAMES].sort());
-  assert.equal(tools.length, 61);
+  assert.equal(tools.length, 80);
   for (const tool of tools) {
     assert.equal(typeof tool.description, 'string');
     assert.ok(tool.description.length > 20, `${tool.name} needs a description`);

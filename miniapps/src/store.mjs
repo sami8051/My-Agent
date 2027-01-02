@@ -3,6 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { AppError, checkReminderPatch, isRealDate } from './checks.mjs';
+import { LANGCHAIN_SCHEMA } from './lc-schema.mjs';
 
 const SCHEMA_VERSION = 5;
 const MAX_APPS = 100;
@@ -376,6 +377,7 @@ export class Store {
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.migrate();
+    this.db.exec(LANGCHAIN_SCHEMA);
   }
 
   migrate() {
