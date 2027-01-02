@@ -5,6 +5,11 @@ export const OWNER_ONLY_MESSAGE = 'This section is available only to the owner.'
 export const MEMBER_SSE_PING = Object.freeze({ type: 'ping' });
 
 const UUID_SOURCE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const OWNED_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9._~-]{0,127}';
+const ARTIFACT_BASE_ROUTE = new RegExp(`^/api/artifacts/(${OWNED_ID_SOURCE})$`);
+const ARTIFACT_SUB_ROUTE = new RegExp(`^/api/artifacts/(${OWNED_ID_SOURCE})/(?:metadata|versions|content)$`);
+const SCHEDULE_BASE_ROUTE = new RegExp(`^/api/schedules/(${OWNED_ID_SOURCE})$`);
+const SCHEDULE_RUN_ROUTE = new RegExp(`^/api/schedules/(${OWNED_ID_SOURCE})/run$`);
 const BOT_ROUTE = /^\/api\/bots\/([^/]+)$/;
 const BOT_MESSAGES_ROUTE = /^\/api\/bots\/([^/]+)\/messages$/;
 // TASK-3H: exact member-safe LangChain routes. The id segment is a safe ASCII
@@ -27,6 +32,27 @@ const LC_TRACE_EVAL = new RegExp(`^/my-apps/api/lc/traces/${LC_ID}/eval$`);
 const MEMBER_MY_APPS_ROUTES = Object.freeze([
   ['GET', /^\/my-apps\/api\/apps$/],
   ['GET', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}$`, 'i')],
+  ['PATCH', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}$`, 'i')],
+  ['DELETE', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}$`, 'i')],
+  ['POST', /^\/my-apps\/api\/apps$/],
+  ['GET', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}/items$`, 'i')],
+  ['POST', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}/items$`, 'i')],
+  ['PATCH', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}/items/${UUID_SOURCE}$`, 'i')],
+  ['DELETE', new RegExp(`^/my-apps/api/apps/${UUID_SOURCE}/items/${UUID_SOURCE}$`, 'i')],
+  ['GET', /^\/my-apps\/api\/layout$/],
+  ['PUT', /^\/my-apps\/api\/layout$/],
+  ['GET', /^\/my-apps\/api\/changes$/],
+  ['GET', /^\/my-apps\/api\/todos$/],
+  ['POST', /^\/my-apps\/api\/todos$/],
+  ['PATCH', new RegExp(`^/my-apps/api/todos/${UUID_SOURCE}$`, 'i')],
+  ['DELETE', new RegExp(`^/my-apps/api/todos/${UUID_SOURCE}$`, 'i')],
+  ['GET', /^\/my-apps\/api\/reminders$/],
+  ['POST', /^\/my-apps\/api\/reminders$/],
+  ['GET', /^\/my-apps\/api\/reminders\/full$/],
+  ['PATCH', new RegExp(`^/my-apps/api/reminders/${UUID_SOURCE}$`, 'i')],
+  ['DELETE', new RegExp(`^/my-apps/api/reminders/${UUID_SOURCE}$`, 'i')],
+  ['GET', /^\/my-apps\/api\/media\/key$/],
+  ['POST', /^\/my-apps\/api\/media\/uploads?$/],
   ['GET', /^\/my-apps\/api\/spaces\/profiles$/],
   ['GET', /^\/my-apps\/api\/spaces\/shared$/],
   ['POST', /^\/my-apps\/api\/spaces\/shared$/],
@@ -88,6 +114,37 @@ const ACTIVITY_FIELDS = Object.freeze([
   'received',
 ]);
 const TURN_FIELDS = Object.freeze(['id', 'botId', 'status', 'createdAt', 'finishedAt']);
+const TASK_FIELDS = Object.freeze([
+  'id',
+  'botId',
+  'title',
+  'status',
+  'doneWhen',
+  'now',
+  'result',
+  'question',
+  'nextCheck',
+  'createdAt',
+  'updatedAt',
+  'closedAt',
+  'work',
+]);
+const SCHEDULE_FIELDS = Object.freeze([
+  'id',
+  'botId',
+  'title',
+  'prompt',
+  'kind',
+  'cron',
+  'runAt',
+  'timeZone',
+  'enabled',
+  'needsInstruction',
+  'revision',
+  'nextRun',
+  'monthlyUsd',
+  'runUsd',
+]);
 const MESSAGE_FIELDS = Object.freeze([
   'id',
   'role',
@@ -194,24 +251,168 @@ export function scrubActivityForMember(item) {
 }
 
 /**
+ * Project one task to safe scalar fields.
+ * @param {unknown} task
+ * @returns {Record<string, unknown> | null}
+ */
+export function scrubTaskForMember(task) {
+  if (!task || typeof task !== 'object' || Array.isArray(task)) return null;
+  const source = /** @type {Record<string, unknown>} */ (task);
+  if (typeof source.id !== 'string' || source.id.length === 0) return null;
+  return pickFields(source, TASK_FIELDS);
+}
+
+/**
+ * Project one schedule to safe scalar fields.
+ * @param {unknown} schedule
+ * @returns {Record<string, unknown> | null}
+ */
+export function scrubScheduleForMember(schedule) {
+  if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) return null;
+  const source = /** @type {Record<string, unknown>} */ (schedule);
+  if (typeof source.id !== 'string' || source.id.length === 0) return null;
+  return pickFields(source, SCHEDULE_FIELDS);
+}
+
+/**
+ * Reduce a model list to safe entries with only id, name, provider and
+ * boolean capabilities. Keys, connection ids and secrets are dropped.
+ * @param {unknown} models
+ * @returns {{ models: { id: string, name: string, provider: string, capabilities: Record<string, boolean> }[] }}
+ */
+export function scrubModelsForMember(models) {
+  /** @param {unknown} model @param {unknown} fallbackProvider */
+  const addEntry = (model, fallbackProvider) => {
+    if (!model || typeof model !== 'object' || Array.isArray(model)) return;
+    const source = /** @type {Record<string, unknown>} */ (model);
+    if (typeof source.id !== 'string' || source.id.length === 0) return;
+    const id = source.id.slice(0, 200);
+    const name =
+      typeof source.name === 'string' && source.name.length > 0
+        ? source.name.slice(0, 200)
+        : id;
+    const provider =
+      typeof fallbackProvider === 'string' && fallbackProvider.length > 0
+        ? fallbackProvider.slice(0, 100)
+        : typeof source.provider === 'string'
+          ? source.provider.slice(0, 100)
+          : '';
+    const capsSource =
+      source.capabilities && typeof source.capabilities === 'object' && !Array.isArray(source.capabilities)
+        ? /** @type {Record<string, unknown>} */ (source.capabilities)
+        : {};
+    /** @type {Record<string, boolean>} */
+    const capabilities = {};
+    for (const [key, value] of Object.entries(capsSource)) {
+      if (
+        typeof value === 'boolean' &&
+        /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(key) &&
+        !/(?:key|secret|token|password)/i.test(key)
+      ) {
+        capabilities[key] = value;
+      }
+    }
+    if (capabilities.text === undefined) capabilities.text = true;
+    if (capabilities.images === undefined) capabilities.images = source.images === true;
+    if (capabilities.audio === undefined) capabilities.audio = source.audio === true;
+    entries.push({ id, name, provider, capabilities });
+  };
+  /** @type {{ id: string, name: string, provider: string, capabilities: Record<string, boolean> }[]} */
+  const entries = [];
+  const root = models && typeof models === 'object' ? /** @type {any} */ (models) : null;
+  if (Array.isArray(root)) {
+    for (const item of root) addEntry(item, undefined);
+  } else if (root) {
+    if (Array.isArray(root.models)) {
+      for (const item of root.models) addEntry(item, undefined);
+    }
+    if (Array.isArray(root.connections)) {
+      for (const connection of root.connections) {
+        if (!connection || typeof connection !== 'object' || Array.isArray(connection)) continue;
+        const provider = typeof connection.provider === 'string' ? connection.provider : undefined;
+        if (Array.isArray(connection.models)) {
+          for (const item of connection.models) addEntry(item, provider);
+        }
+      }
+    }
+  }
+  return { models: entries };
+}
+
+/**
  * Strict fail-closed route allowlist for a member phone. Only explicitly
  * allowed exact method and path pairs pass; every other route is 403.
+ * Artifact and schedule ids must also be in the member's own allowlists.
  * @param {unknown} method
  * @param {unknown} pathname
  * @param {Set<string> | string[] | Iterable<string> | null | undefined} memberBotIds
- * @returns {{ allow: true, mode: string, botId?: string } | { allow: false, status: 403, error: string }}
+ * @param {{ memberArtifactIds?: unknown, memberScheduleIds?: unknown, artifactIds?: unknown, scheduleIds?: unknown }} [options]
+ * @returns {{ allow: true, mode: string, botId?: string, artifactId?: string, scheduleId?: string } | { allow: false, status: 403, error: string }}
  */
-export function classifyMemberRoute(method, pathname, memberBotIds) {
+export function classifyMemberRoute(method, pathname, memberBotIds, options = {}) {
   const verb = typeof method === 'string' ? method.toUpperCase() : '';
   const path = typeof pathname === 'string' ? pathname : '';
   const denied = { allow: false, status: 403, error: OWNER_ONLY_MESSAGE };
   if (!path.startsWith('/')) return denied;
+  const opts = options && typeof options === 'object' ? /** @type {any} */ (options) : {};
+  const artifactIds = botIdSet(opts.memberArtifactIds ?? opts.artifactIds);
+  const scheduleIds = botIdSet(opts.memberScheduleIds ?? opts.scheduleIds);
 
   if (verb === 'GET' && path === '/api/session') return { allow: true, mode: 'member_session' };
   if (verb === 'GET' && path === '/api/state') return { allow: true, mode: 'member_state' };
   if (verb === 'GET' && path === '/api/events') return { allow: true, mode: 'member_sse' };
-  if (verb === 'GET' && path === '/api/messages') return { allow: true, mode: 'member_empty_main' };
+  if (verb === 'GET' && path === '/api/messages') return { allow: true, mode: 'member_main_messages' };
+  if (verb === 'POST' && path === '/api/messages') return { allow: true, mode: 'member_main_send' };
+  if (verb === 'POST' && (path === '/api/audio' || path === '/api/messages/audio')) {
+    return { allow: true, mode: 'member_send_audio' };
+  }
+  if (verb === 'POST' && path === '/api/thread/stop') return { allow: true, mode: 'member_thread_stop' };
+  if (verb === 'GET' && path === '/api/models') return { allow: true, mode: 'member_models' };
+  if (verb === 'GET' && path === '/api/browser') return { allow: true, mode: 'member_browser' };
+  if (verb === 'GET' && path === '/api/tasks') return { allow: true, mode: 'member_tasks_list' };
+  if (verb === 'GET' && path === '/api/schedules') return { allow: true, mode: 'member_schedules_list' };
+  if (verb === 'POST' && path === '/api/schedules') return { allow: true, mode: 'member_schedule_create' };
+  if (verb === 'GET' && path === '/api/artifacts') return { allow: true, mode: 'member_artifacts_list' };
+  if (verb === 'POST' && path === '/api/uploads') return { allow: true, mode: 'member_upload' };
   if (verb === 'POST' && path === '/api/bots') return { allow: true, mode: 'member_create_bot' };
+
+  const artifactBase = ARTIFACT_BASE_ROUTE.exec(path);
+  if (artifactBase) {
+    if (verb !== 'GET' && verb !== 'PUT' && verb !== 'DELETE') return denied;
+    const artifactId = artifactBase[1];
+    if (artifactId.length > 0 && artifactIds.has(artifactId)) {
+      return { allow: true, mode: 'member_artifact', artifactId };
+    }
+    return denied;
+  }
+  const artifactSub = ARTIFACT_SUB_ROUTE.exec(path);
+  if (artifactSub) {
+    if (verb !== 'GET') return denied;
+    const artifactId = artifactSub[1];
+    if (artifactId.length > 0 && artifactIds.has(artifactId)) {
+      return { allow: true, mode: 'member_artifact', artifactId };
+    }
+    return denied;
+  }
+
+  const scheduleBase = SCHEDULE_BASE_ROUTE.exec(path);
+  if (scheduleBase) {
+    if (verb !== 'GET' && verb !== 'PATCH' && verb !== 'DELETE') return denied;
+    const scheduleId = scheduleBase[1];
+    if (scheduleId.length > 0 && scheduleIds.has(scheduleId)) {
+      return { allow: true, mode: 'member_schedule', scheduleId };
+    }
+    return denied;
+  }
+  const scheduleRun = SCHEDULE_RUN_ROUTE.exec(path);
+  if (scheduleRun) {
+    if (verb !== 'POST') return denied;
+    const scheduleId = scheduleRun[1];
+    if (scheduleId.length > 0 && scheduleIds.has(scheduleId)) {
+      return { allow: true, mode: 'member_schedule', scheduleId };
+    }
+    return denied;
+  }
 
   const botMatch = BOT_ROUTE.exec(path);
   if (botMatch) {
@@ -264,18 +465,24 @@ export function scrubSessionForMember(session, memberLabel) {
 
 /**
  * Scrub a state reply for a member phone: no owner main chat, only the
- * member's own bots/turns/activity projected to field allowlists, and no
- * owner tasks or schedules. Unknown top-level keys are dropped (fail-closed).
+ * member's own bots/turns/activity/tasks/schedules projected to field
+ * allowlists, plus the member's own default bot messages. A stable threadId
+ * and hasMore:false keep the mobile AppProvider out of its loading state.
+ * Unknown top-level keys are dropped (fail-closed).
  * @param {unknown} state
  * @param {Set<string> | string[] | Iterable<string> | null | undefined} memberBotIds
- * @returns {{ messages: unknown[], bots: unknown[], turns: unknown[], activity: unknown[], tasks: unknown[], schedules: unknown[] }}
+ * @param {{ profileId?: unknown, memberScheduleIds?: unknown, scheduleIds?: unknown, defaultMessages?: unknown }} [options]
+ * @returns {{ threadId: string, hasMore: false, messages: unknown[], bots: unknown[], turns: unknown[], activity: unknown[], tasks: unknown[], schedules: unknown[], approvals: unknown[], ready: true }}
  */
-export function scrubStateForMember(state, memberBotIds) {
+export function scrubStateForMember(state, memberBotIds, options = {}) {
   const source =
     state && typeof state === 'object' && !Array.isArray(state)
       ? /** @type {Record<string, unknown>} */ (state)
       : {};
+  const opts = options && typeof options === 'object' ? /** @type {any} */ (options) : {};
+  const profileId = typeof opts.profileId === 'string' ? opts.profileId : '';
   const ids = botIdSet(memberBotIds);
+  const scheduleIds = botIdSet(opts.memberScheduleIds ?? opts.scheduleIds);
   const ownBots = Array.isArray(source.bots)
     ? source.bots
         .filter(
@@ -305,13 +512,44 @@ export function scrubStateForMember(state, memberBotIds) {
           )
           .filter(Boolean)
       : [];
+  const ownTasks = Array.isArray(source.tasks)
+    ? source.tasks
+        .filter(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            typeof /** @type {any} */ (item).botId === 'string' &&
+            ids.has(/** @type {any} */ (item).botId),
+        )
+        .map(scrubTaskForMember)
+        .filter(Boolean)
+    : [];
+  const ownSchedules = Array.isArray(source.schedules)
+    ? source.schedules
+        .filter(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            typeof /** @type {any} */ (item).id === 'string' &&
+            scheduleIds.has(/** @type {any} */ (item).id),
+        )
+        .map(scrubScheduleForMember)
+        .filter(Boolean)
+    : [];
+  const messages = Array.isArray(opts.defaultMessages)
+    ? opts.defaultMessages.map(scrubMessageForMember).filter(Boolean)
+    : [];
   return {
-    messages: [],
+    threadId: profileId ? `member-thread-${profileId}` : 'member-thread',
+    hasMore: false,
+    messages,
     bots: ownBots,
     turns: ownByBotId(source.turns, TURN_FIELDS),
     activity: ownByBotId(source.activity, ACTIVITY_FIELDS),
-    tasks: [],
-    schedules: [],
+    tasks: ownTasks,
+    schedules: ownSchedules,
+    approvals: [],
+    ready: true,
   };
 }
 

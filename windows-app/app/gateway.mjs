@@ -10,13 +10,16 @@ import {
 } from './shared-spaces-bridge.mjs';
 import { isPrivateLanHost } from './connect-code.mjs';
 import {
+  OWNER_ONLY_MESSAGE,
   classifyMemberRoute,
   isOwnerProfile,
   scrubBotForMember,
   scrubMessageForMember,
+  scrubModelsForMember,
   scrubSessionForMember,
   scrubSseEventForMember,
   scrubStateForMember,
+  scrubTaskForMember,
 } from './member-isolation.mjs';
 
 const DEFAULT_HEADER_LIMIT_BYTES = 16 * 1024;
@@ -40,6 +43,14 @@ const DEFAULT_MEMBER_BOT_CREATE_WINDOW_MS = 60_000;
 const DEFAULT_MEMBER_MAX_REQUESTS_PER_PROFILE = 8;
 const MEMBER_REQUEST_HEADERS = new Set(['accept', 'content-type', 'content-length']);
 const BOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MEMBER_RESOURCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/;
+const MEMBER_SYNTHETIC_THREAD_PREFIX = 'member-thread';
+const MEMBER_BODY_REWRITE_MODES = new Set([
+  'member_main_send',
+  'member_send_audio',
+  'member_schedule_create',
+  'member_thread_stop',
+]);
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -203,6 +214,137 @@ function isBrowserEnginePath(parsed) {
   if (parsed.rawPath !== parsed.decodedPath) return false;
   if (parsed.decodedPath === BROWSER_ENGINE_CALLBACK_PATH) return true;
   return BROWSER_ENGINE_CONNECT_PATH.test(parsed.decodedPath);
+}
+
+/**
+ * Parse a request body as JSON object text. Returns ok:false on invalid JSON.
+ * @param {Buffer} rawBody
+ */
+function readJsonBodyText(rawBody) {
+  const text = rawBody.toString('utf8').trim();
+  if (text === '') return { ok: true, value: {}, empty: true };
+  try {
+    return { ok: true, value: JSON.parse(text), empty: false };
+  } catch {
+    return { ok: false, value: null, empty: false };
+  }
+}
+
+/**
+ * Rewrite one member chat message body: force the private bot id and remove
+ * the synthetic member thread id so the engine accepts the message.
+ * @param {Buffer} rawBody
+ * @param {string} botId
+ * @returns {Buffer}
+ */
+function rewriteMemberMessageBody(rawBody, botId) {
+  const parsed = readJsonBodyText(rawBody);
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+    return rawBody;
+  }
+  const body = { ...parsed.value, botId };
+  delete body.threadId;
+  delete body.chatClearedAt;
+  return Buffer.from(JSON.stringify(body), 'utf8');
+}
+
+/**
+ * Rewrite one member schedule create body. Never lets a member point a
+ * schedule at another profile's bot.
+ * @param {Buffer} rawBody
+ * @param {string} defaultBotId
+ * @param {Set<string>} memberBotIds
+ * @returns {Buffer}
+ */
+function rewriteMemberScheduleBody(rawBody, defaultBotId, memberBotIds) {
+  const parsed = readJsonBodyText(rawBody);
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+    return rawBody;
+  }
+  const body = { ...parsed.value };
+  if (defaultBotId) body.botId = defaultBotId;
+  else if (typeof body.botId === 'string' && memberBotIds.has(body.botId)) {
+    // A bot the member owns is already safe.
+  } else {
+    delete body.botId;
+  }
+  return Buffer.from(JSON.stringify(body), 'utf8');
+}
+
+/**
+ * Replace the JSON `message` part of a multipart body without touching any
+ * binary file part bytes. Returns null when the message part cannot be read.
+ * @param {Buffer} rawBody
+ * @param {string} contentType
+ * @param {(value: Record<string, unknown>) => Record<string, unknown>} update
+ * @returns {Buffer | null}
+ */
+function rewriteMultipartMessagePart(rawBody, contentType, update) {
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType || '');
+  const boundary = match ? (match[1] || match[2]).trim() : '';
+  if (!boundary) return null;
+  const marker = `--${boundary}`;
+  const text = rawBody.toString('latin1');
+  const parts = text.split(marker);
+  let changed = false;
+  for (let i = 1; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.startsWith('--')) continue;
+    const headerEnd = part.indexOf('\r\n\r\n');
+    if (headerEnd === -1) continue;
+    const headerText = part.slice(0, headerEnd);
+    if (!/name="message"/i.test(headerText)) continue;
+    let bodyText = part.slice(headerEnd + 4);
+    let suffix = '';
+    if (bodyText.endsWith('\r\n')) {
+      suffix = '\r\n';
+      bodyText = bodyText.slice(0, -2);
+    }
+    let value;
+    try {
+      value = JSON.parse(bodyText);
+    } catch {
+      return null;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const next = update(/** @type {Record<string, unknown>} */ (value));
+    if (!next) return null;
+    parts[i] = `${part.slice(0, headerEnd + 4)}${JSON.stringify(next)}${suffix}`;
+    changed = true;
+    break;
+  }
+  if (!changed) return null;
+  return Buffer.from(parts.join(marker), 'latin1');
+}
+
+/**
+ * Safe reply for one member message send: only ids and the member's own text.
+ * @param {unknown} parsed
+ * @param {string} threadId
+ */
+function scrubSubmitMessageForMember(parsed, threadId) {
+  const source =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? /** @type {Record<string, any>} */ (parsed)
+      : {};
+  /** @type {Record<string, unknown>} */
+  const out = { ok: true, threadId };
+  for (const key of ['messageId', 'turnId', 'messageText', 'displayText', 'audioCaption']) {
+    const value = source[key];
+    if (typeof value === 'string') out[key] = value;
+  }
+  if (out.messageId === undefined && typeof source.id === 'string') out.messageId = source.id;
+  if (
+    typeof source.verificationStatus === 'string' &&
+    ['pending', 'submitted', 'unavailable'].includes(source.verificationStatus)
+  ) {
+    out.verificationStatus = source.verificationStatus;
+  }
+  if (source.message && typeof source.message === 'object') {
+    const clean = scrubMessageForMember(source.message);
+    if (clean) out.message = clean;
+  }
+  return out;
 }
 
 /**
@@ -430,6 +572,8 @@ export async function startGateway({
   const memberBotCreations = new Map();
   /** @type {Map<string, number>} */
   const memberActiveRequests = new Map();
+  /** @type {Map<string, Promise<string>>} */
+  const memberDefaultBotPromises = new Map();
   let actualPort = port;
 
   /**
@@ -455,6 +599,262 @@ export async function startGateway({
       }
     }
     return 0;
+  }
+
+  /**
+   * Read one member's bot ids fresh from the store.
+   * @param {unknown} profileId
+   * @returns {Set<string>}
+   */
+  function freshMemberBotIds(profileId) {
+    try {
+      if (typeof phones.getMemberBotIds !== 'function') return new Set();
+      const ids = phones.getMemberBotIds(profileId);
+      return ids instanceof Set ? new Set(ids) : new Set(Array.isArray(ids) ? ids : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * Read one member's stored id set fresh from the store.
+   * @param {string} methodName
+   * @param {unknown} profileId
+   * @returns {Set<string>}
+   */
+  function freshMemberIdSet(methodName, profileId) {
+    try {
+      const fn = /** @type {any} */ (phones)[methodName];
+      if (typeof fn !== 'function') return new Set();
+      const ids = fn.call(phones, profileId);
+      return ids instanceof Set ? new Set(ids) : new Set(Array.isArray(ids) ? ids : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * The member's private default bot id when it is still in their bot list.
+   * @param {unknown} profileId
+   * @param {Set<string>} [knownBotIds]
+   * @returns {string}
+   */
+  function memberDefaultBotFor(profileId, knownBotIds) {
+    let stored = '';
+    try {
+      if (typeof phones.getMemberDefaultBotId === 'function') {
+        stored = phones.getMemberDefaultBotId(profileId);
+      }
+    } catch {
+      stored = '';
+    }
+    if (typeof stored !== 'string' || stored.length === 0) return '';
+    const ids = knownBotIds ?? freshMemberBotIds(profileId);
+    return ids.has(stored) ? stored : '';
+  }
+
+  /** @returns {ReturnType<typeof readTarget>} */
+  function readEngineTarget() {
+    let info = null;
+    try {
+      info = engine();
+    } catch {
+      info = null;
+    }
+    return readTarget(info, ENGINE_AUTH);
+  }
+
+  /**
+   * One bounded JSON request to the local engine with the engine key.
+   * @param {NonNullable<ReturnType<typeof readTarget>>} target
+   * @param {string} method
+   * @param {string} requestPath
+   * @param {Buffer} [bodyBuffer]
+   * @param {Record<string, string>} [extraHeaders]
+   */
+  function engineJsonRequest(target, method, requestPath, bodyBuffer, extraHeaders = {}) {
+    return new Promise((resolve, reject) => {
+      const transport = target.protocol === 'https:' ? https : http;
+      /** @type {Record<string, string>} */
+      const headers = {
+        host: target.hostHeader,
+        [target.authHeader]: `${target.authPrefix}${target.key}`,
+        accept: 'application/json',
+        ...extraHeaders,
+      };
+      let payload = null;
+      if (bodyBuffer !== undefined && bodyBuffer !== null) {
+        payload = Buffer.isBuffer(bodyBuffer) ? bodyBuffer : Buffer.from(String(bodyBuffer), 'utf8');
+        headers['content-type'] = headers['content-type'] || 'application/json';
+        headers['content-length'] = String(payload.length);
+      }
+      const req = transport.request(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port,
+          method,
+          path: `${target.basePath}${requestPath}`,
+          headers,
+          agent: false,
+          setHost: false,
+        },
+        (res) => {
+          const chunks = [];
+          let total = 0;
+          let done = false;
+          const fail = (error) => {
+            if (done) return;
+            done = true;
+            reject(error);
+          };
+          res.on('data', (chunk) => {
+            if (done) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.length;
+            if (total > memberMaxBufferedResponseBytes) {
+              fail(new Error('My Agent sent too much data.'));
+              try { res.destroy(); } catch { /* already gone */ }
+              return;
+            }
+            chunks.push(buf);
+          });
+          res.on('error', (error) => fail(error));
+          res.on('aborted', () => fail(new Error('My Agent is not reachable.')));
+          res.on('end', () => {
+            if (done) return;
+            done = true;
+            const text = Buffer.concat(chunks).toString('utf8');
+            let parsed = null;
+            let wasJson = false;
+            try {
+              parsed = JSON.parse(text);
+              wasJson = true;
+            } catch {
+              wasJson = false;
+            }
+            resolve({ status: res.statusCode || 502, parsed, wasJson, text });
+          });
+        },
+      );
+      req.setTimeout(15000, () => {
+        try { req.destroy(new Error('timeout')); } catch { /* already gone */ }
+      });
+      req.on('error', (error) => reject(error));
+      req.end(payload ?? undefined);
+    });
+  }
+
+  /**
+   * Make sure a member has a private default chat bot. Creates one on the
+   * engine with { name: 'My Agent' } when missing, then saves it.
+   * @param {string} profileId
+   * @returns {Promise<string>}
+   */
+  function ensureMemberDefaultBot(profileId) {
+    const idFromSnapshot = memberDefaultBotFor(profileId, freshMemberBotIds(profileId));
+    if (idFromSnapshot) return Promise.resolve(idFromSnapshot);
+    const pending = memberDefaultBotPromises.get(profileId);
+    if (pending) return pending;
+    const task = (async () => {
+      const currentIds = freshMemberBotIds(profileId);
+      const previous = memberDefaultBotFor(profileId, currentIds);
+      if (previous) return previous;
+      if (currentIds.size >= memberMaxBotsPerProfile) {
+        const error = new Error('This profile already has the maximum number of chats.');
+        /** @type {any} */ (error).code = 'MEMBER_BOT_CAP';
+        throw error;
+      }
+      const target = readEngineTarget();
+      if (!target) {
+        const error = new Error('My Agent is starting. Try again in a moment.');
+        /** @type {any} */ (error).code = 'ENGINE_NOT_READY';
+        throw error;
+      }
+      const answer = await engineJsonRequest(
+        target,
+        'POST',
+        '/api/bots',
+        Buffer.from(JSON.stringify({ name: 'My Agent' }), 'utf8'),
+        { 'content-type': 'application/json' },
+      );
+      const success = answer.status >= 200 && answer.status < 300;
+      if (!success || !answer.parsed || typeof answer.parsed !== 'object' || Array.isArray(answer.parsed)) {
+        const error = new Error('My Agent did not answer.');
+        /** @type {any} */ (error).code = 'ENGINE_BAD_ANSWER';
+        throw error;
+      }
+      const wrapped =
+        /** @type {any} */ (answer.parsed).bot &&
+        typeof /** @type {any} */ (answer.parsed).bot === 'object' &&
+        !Array.isArray(/** @type {any} */ (answer.parsed).bot);
+      const sourceBot = wrapped ? /** @type {any} */ (answer.parsed).bot : answer.parsed;
+      const createdId = typeof sourceBot.id === 'string' ? sourceBot.id : '';
+      if (!createdId || createdId.length > 256 || !BOT_ID_PATTERN.test(createdId)) {
+        const error = new Error('My Agent did not answer.');
+        /** @type {any} */ (error).code = 'ENGINE_BAD_ANSWER';
+        throw error;
+      }
+      if (typeof phones.addMemberBot !== 'function') {
+        const error = new Error('The new chat could not be saved.');
+        /** @type {any} */ (error).code = 'STORE_FAILED';
+        throw error;
+      }
+      phones.addMemberBot(profileId, createdId);
+      if (typeof phones.setMemberDefaultBotId === 'function') {
+        phones.setMemberDefaultBotId(profileId, createdId);
+      }
+      return createdId;
+    })();
+    memberDefaultBotPromises.set(profileId, task);
+    task
+      .finally(() => {
+        if (memberDefaultBotPromises.get(profileId) === task) memberDefaultBotPromises.delete(profileId);
+      })
+      .catch(() => {});
+    return task;
+  }
+
+  /**
+   * Read the member's default bot messages from the engine (best effort).
+   * @param {string} profileId
+   */
+  async function readMemberDefaultMessages(profileId) {
+    const botId = memberDefaultBotFor(profileId, freshMemberBotIds(profileId));
+    if (!botId) return [];
+    const target = readEngineTarget();
+    if (!target) return [];
+    try {
+      const answer = await engineJsonRequest(
+        target,
+        'GET',
+        `/api/bots/${encodeURIComponent(botId)}/messages`,
+      );
+      if (answer.status < 200 || answer.status >= 300) return [];
+      const parsed = /** @type {any} */ (answer.parsed);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.messages)) return [];
+      return parsed.messages;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Read the engine's active thread id for voice message validation.
+   * @returns {Promise<string>}
+   */
+  async function readEngineThreadId() {
+    const target = readEngineTarget();
+    if (!target) return '';
+    try {
+      const answer = await engineJsonRequest(target, 'GET', '/api/state');
+      const parsed = /** @type {any} */ (answer.parsed);
+      return answer.status >= 200 && answer.status < 300 && parsed && typeof parsed.threadId === 'string'
+        ? parsed.threadId
+        : '';
+    } catch {
+      return '';
+    }
   }
 
   function closeSocketQuietly(socket) {
@@ -680,8 +1080,14 @@ export async function startGateway({
     // an isolated member and must pass the strict fail-closed allowlist.
     let memberMode = null;
     let memberBotIds = new Set();
+    let memberArtifactIds = new Set();
+    let memberScheduleIds = new Set();
     let memberProfileId = null;
     let memberBotId = null;
+    let memberArtifactId = null;
+    let memberScheduleId = null;
+    let memberUpstreamPath = null;
+    let memberBodyRewrite = false;
     if (!browserRequest && auth && auth.phone && !isOwnerProfile(auth.phone.profileId)) {
       memberProfileId = auth.phone.profileId;
       // Missing or invalid profile ids fail closed to 403 (never owner).
@@ -694,34 +1100,46 @@ export async function startGateway({
         sendJson(res, 403, { error: 'This section is available only to the owner.' });
         return;
       }
-      try {
-        const ids =
-          typeof phones.getMemberBotIds === 'function'
-            ? phones.getMemberBotIds(memberProfileId)
-            : new Set();
-        memberBotIds = ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []);
-      } catch {
-        memberBotIds = new Set();
-      }
+      memberBotIds = freshMemberBotIds(memberProfileId);
+      memberArtifactIds = freshMemberIdSet('getMemberArtifactIds', memberProfileId);
+      memberScheduleIds = freshMemberIdSet('getMemberScheduleIds', memberProfileId);
       if (
         (url.decodedPath === '/my-apps' || url.decodedPath.startsWith('/my-apps/')) &&
         url.rawPath !== url.decodedPath
       ) {
         req.resume();
-        sendJson(res, 403, { error: 'This section is available only to the owner.' });
+        sendJson(res, 403, { error: OWNER_ONLY_MESSAGE });
         return;
       }
-      const route = classifyMemberRoute(req.method || 'GET', url.decodedPath, memberBotIds);
+      const route = classifyMemberRoute(req.method || 'GET', url.decodedPath, memberBotIds, {
+        memberArtifactIds,
+        memberScheduleIds,
+      });
       if (!route.allow) {
         req.resume();
         sendJson(res, route.status || 403, { error: route.error });
         return;
       }
-      if (route.mode === 'member_empty_main') {
+      let routeMode = route.mode;
+      if (routeMode === 'member_browser') {
         req.resume();
-        sendJson(res, 200, { messages: [], hasMore: false });
+        sendJson(res, 200, { currentBrowser: null });
         return;
       }
+      if (routeMode === 'member_main_messages') {
+        const defaultBotId = memberDefaultBotFor(memberProfileId, memberBotIds);
+        if (!defaultBotId) {
+          req.resume();
+          sendJson(res, 200, { messages: [], hasMore: false });
+          return;
+        }
+        routeMode = 'member_bot_messages';
+        memberBotId = defaultBotId;
+        const queryAt = url.rawUrl.indexOf('?');
+        const query = queryAt === -1 ? '' : url.rawUrl.slice(queryAt);
+        memberUpstreamPath = `/api/bots/${encodeURIComponent(defaultBotId)}/messages${query}`;
+      }
+      if (MEMBER_BODY_REWRITE_MODES.has(routeMode)) memberBodyRewrite = true;
       if (route.mode === 'member_create_bot') {
         if (memberBotIds.size >= memberMaxBotsPerProfile) {
           req.resume();
@@ -742,7 +1160,9 @@ export async function startGateway({
         }
       }
       if (route.botId) memberBotId = route.botId;
-      memberMode = route.mode;
+      if (route.artifactId) memberArtifactId = route.artifactId;
+      if (route.scheduleId) memberScheduleId = route.scheduleId;
+      memberMode = routeMode;
     }
 
     // TASK-2P C6: the PC's own About routes stay on this PC. The phone key was
@@ -830,6 +1250,7 @@ export async function startGateway({
       }
       Object.assign(headers, profileHeader);
     }
+    if (memberProfileId !== null && memberBodyRewrite) delete headers['content-length'];
     if (memberProfileId !== null) {
       const activeCount = memberActiveRequests.get(memberProfileId) ?? 0;
       if (activeCount >= memberMaxRequestsPerProfile) {
@@ -847,7 +1268,7 @@ export async function startGateway({
     }
 
     const transport = target.protocol === 'https:' ? https : http;
-    const upstreamPath = `${target.basePath}${url.rawUrl}`;
+    const upstreamPath = `${target.basePath}${memberUpstreamPath || url.rawUrl}`;
     const proxyReq = transport.request({
       protocol: target.protocol,
       hostname: target.hostname,
@@ -1077,12 +1498,203 @@ export async function startGateway({
           errorAnswer();
           return;
         }
-        if (!isObject) {
+        if (memberMode === 'member_state') {
+          if (!isObject) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          const stateSource = parsed;
+          void readMemberDefaultMessages(memberProfileId)
+            .catch(() => [])
+            .then((defaultMessages) => {
+              finish(
+                200,
+                scrubStateForMember(stateSource, memberBotIds, {
+                  profileId: memberProfileId,
+                  memberScheduleIds,
+                  defaultMessages,
+                }),
+              );
+            });
+          return;
+        }
+        if (memberMode === 'member_artifact') {
+          if (req.method === 'DELETE') {
+            try {
+              if (typeof phones.removeMemberArtifact === 'function' && memberArtifactId) {
+                phones.removeMemberArtifact(memberProfileId, memberArtifactId);
+              }
+            } catch {
+              // The file is gone in the engine; a save error must not keep access.
+            }
+            finish(200, { ok: true });
+            return;
+          }
+          if (!wasJson) {
+            finish(200, { ok: true });
+            return;
+          }
+          finish(status, parsed);
+          return;
+        }
+        if (memberMode === 'member_upload') {
+          if (!isObject) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          const wrappedUpload =
+            parsed.artifact && typeof parsed.artifact === 'object' && !Array.isArray(parsed.artifact);
+          const sourceArtifact = wrappedUpload ? parsed.artifact : parsed;
+          const uploadedId = typeof sourceArtifact.id === 'string' ? sourceArtifact.id : '';
+          if (!uploadedId || !MEMBER_RESOURCE_ID_PATTERN.test(uploadedId)) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          try {
+            if (typeof phones.addMemberArtifact !== 'function') {
+              finish(500, { error: 'The file could not be saved.' });
+              return;
+            }
+            phones.addMemberArtifact(memberProfileId, uploadedId);
+            memberArtifactIds.add(uploadedId);
+          } catch (error) {
+            const message = error && error.message ? error.message : '';
+            if (String(message).includes('maximum number of artifacts')) {
+              finish(403, { error: 'This profile already has the maximum number of artifacts.' });
+            } else {
+              finish(500, { error: 'The file could not be saved.' });
+            }
+            return;
+          }
+          finish(status, parsed);
+          return;
+        }
+        if (memberMode === 'member_artifacts_list') {
+          if (!isObject) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          const artifacts = (Array.isArray(parsed.artifacts) ? parsed.artifacts : []).filter(
+            (item) =>
+              item &&
+              typeof item === 'object' &&
+              typeof /** @type {any} */ (item).id === 'string' &&
+              memberArtifactIds.has(/** @type {any} */ (item).id),
+          );
+          finish(200, { artifacts });
+          return;
+        }
+        if (memberMode === 'member_models') {
+          finish(200, scrubModelsForMember(parsed));
+          return;
+        }
+        if (memberMode === 'member_schedules_list') {
+          /** @param {unknown[]} items */
+          const filterSchedules = (items) =>
+            items.filter(
+              (item) =>
+                item &&
+                typeof item === 'object' &&
+                typeof /** @type {any} */ (item).id === 'string' &&
+                memberScheduleIds.has(/** @type {any} */ (item).id),
+            );
+          if (Array.isArray(parsed)) {
+            finish(200, filterSchedules(parsed));
+            return;
+          }
+          if (isObject && Array.isArray(parsed.schedules)) {
+            finish(200, { schedules: filterSchedules(parsed.schedules) });
+            return;
+          }
           finish(502, { error: 'My Agent did not answer.' });
           return;
         }
-        if (memberMode === 'member_state') {
-          finish(200, scrubStateForMember(parsed, memberBotIds));
+        if (memberMode === 'member_schedule_create') {
+          if (!isObject) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          const wrappedSchedule =
+            parsed.schedule && typeof parsed.schedule === 'object' && !Array.isArray(parsed.schedule);
+          const sourceSchedule = wrappedSchedule ? parsed.schedule : parsed;
+          const createdScheduleId = typeof sourceSchedule.id === 'string' ? sourceSchedule.id : '';
+          if (!createdScheduleId || !MEMBER_RESOURCE_ID_PATTERN.test(createdScheduleId)) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          try {
+            if (typeof phones.addMemberSchedule !== 'function') {
+              finish(500, { error: 'The schedule could not be saved.' });
+              return;
+            }
+            phones.addMemberSchedule(memberProfileId, createdScheduleId);
+            memberScheduleIds.add(createdScheduleId);
+          } catch (error) {
+            const message = error && error.message ? error.message : '';
+            if (String(message).includes('maximum number of schedules')) {
+              finish(403, { error: 'This profile already has the maximum number of schedules.' });
+            } else {
+              finish(500, { error: 'The schedule could not be saved.' });
+            }
+            return;
+          }
+          finish(status, parsed);
+          return;
+        }
+        if (memberMode === 'member_schedule') {
+          if (req.method === 'DELETE') {
+            try {
+              if (typeof phones.removeMemberSchedule === 'function' && memberScheduleId) {
+                phones.removeMemberSchedule(memberProfileId, memberScheduleId);
+              }
+            } catch {
+              // The schedule is gone in the engine; a save error must not keep access.
+            }
+            finish(200, { ok: true });
+            return;
+          }
+          if (wasJson) finish(status, parsed);
+          else finish(200, { ok: true });
+          return;
+        }
+        if (memberMode === 'member_tasks_list') {
+          /** @param {unknown[]} items */
+          const filterTasks = (items) =>
+            items
+              .filter(
+                (item) =>
+                  item &&
+                  typeof item === 'object' &&
+                  typeof /** @type {any} */ (item).botId === 'string' &&
+                  memberBotIds.has(/** @type {any} */ (item).botId),
+              )
+              .map(scrubTaskForMember)
+              .filter(Boolean);
+          if (Array.isArray(parsed)) {
+            finish(200, filterTasks(parsed));
+            return;
+          }
+          if (isObject && Array.isArray(parsed.tasks)) {
+            finish(200, { tasks: filterTasks(parsed.tasks) });
+            return;
+          }
+          finish(502, { error: 'My Agent did not answer.' });
+          return;
+        }
+        if (memberMode === 'member_main_send' || memberMode === 'member_send_audio') {
+          if (!isObject) {
+            finish(502, { error: 'My Agent did not answer.' });
+            return;
+          }
+          finish(status, scrubSubmitMessageForMember(parsed, `${MEMBER_SYNTHETIC_THREAD_PREFIX}-${memberProfileId}`));
+          return;
+        }
+        if (memberMode === 'member_thread_stop') {
+          finish(200, { ok: true });
+          return;
+        }
+        if (!isObject) {
+          finish(502, { error: 'My Agent did not answer.' });
           return;
         }
         if (memberMode === 'member_bot') {
@@ -1307,12 +1919,27 @@ export async function startGateway({
         proxyRes.on('data', () => armResponseIdle());
         res.on('drain', () => armResponseIdle());
       }
+      if (memberMode === 'member_artifact' && req.method === 'GET') {
+        handleMemberStream(proxyRes);
+        return;
+      }
       if (
         memberMode === 'member_state' ||
         memberMode === 'member_session' ||
         memberMode === 'member_create_bot' ||
         memberMode === 'member_bot' ||
-        memberMode === 'member_bot_messages'
+        memberMode === 'member_bot_messages' ||
+        memberMode === 'member_main_send' ||
+        memberMode === 'member_send_audio' ||
+        memberMode === 'member_models' ||
+        memberMode === 'member_artifacts_list' ||
+        memberMode === 'member_upload' ||
+        memberMode === 'member_artifact' ||
+        memberMode === 'member_schedules_list' ||
+        memberMode === 'member_schedule_create' ||
+        memberMode === 'member_schedule' ||
+        memberMode === 'member_tasks_list' ||
+        memberMode === 'member_thread_stop'
       ) {
         handleMemberBuffered(proxyRes);
         return;
@@ -1384,6 +2011,137 @@ export async function startGateway({
       req.resume();
     };
 
+    const finishMemberLocal = (status, payload) => {
+      if (entry.destroyed || res.writableEnded || res.destroyed) return;
+      entry.aborted = true;
+      clearUpstreamTimers();
+      try { proxyReq.destroy(); } catch { /* already gone */ }
+      sendJson(res, status, payload);
+    };
+
+    /** @param {any} error */
+    const memberRewriteError = (error) => {
+      const code = error && error.code ? String(error.code) : '';
+      const message = error && error.message ? String(error.message) : '';
+      if (code === 'MEMBER_BOT_CAP') {
+        return { status: 403, error: 'This profile already has the maximum number of chats.' };
+      }
+      if (code === 'ENGINE_NOT_READY') {
+        return { status: 503, error: 'My Agent is starting. Try again in a moment.' };
+      }
+      if (code === 'ENGINE_BAD_ANSWER' || message.includes('too much data')) {
+        return { status: 502, error: 'My Agent did not answer.' };
+      }
+      if (code === 'STORE_FAILED') {
+        return { status: 500, error: 'The new chat could not be saved.' };
+      }
+      if (message.includes('maximum number of chats')) {
+        return { status: 403, error: 'This profile already has the maximum number of chats.' };
+      }
+      return { status: 502, error: 'My Agent is not reachable.' };
+    };
+
+    /** @param {Buffer} rawBody @returns {Promise<Buffer | null>} */
+    const prepareMemberBody = async (rawBody) => {
+      if (memberMode === 'member_main_send') {
+        const defaultBotId = await ensureMemberDefaultBot(memberProfileId);
+        memberBotIds.add(defaultBotId);
+        return rewriteMemberMessageBody(rawBody, defaultBotId);
+      }
+      if (memberMode === 'member_send_audio') {
+        const defaultBotId = await ensureMemberDefaultBot(memberProfileId);
+        memberBotIds.add(defaultBotId);
+        const contentType =
+          typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+        if (/^multipart\/form-data/i.test(contentType)) {
+          const engineThreadId = await readEngineThreadId();
+          const updated = rewriteMultipartMessagePart(rawBody, contentType, (value) => {
+            const next = { ...value, botId: defaultBotId };
+            delete next.chatClearedAt;
+            if (engineThreadId) next.threadId = engineThreadId;
+            else delete next.threadId;
+            return next;
+          });
+          if (!updated) {
+            finishMemberLocal(400, { error: 'Check the voice message details.' });
+            return null;
+          }
+          return updated;
+        }
+        if (/json/i.test(contentType)) {
+          const parsed = readJsonBodyText(rawBody);
+          if (
+            !parsed.ok ||
+            !parsed.value ||
+            typeof parsed.value !== 'object' ||
+            Array.isArray(parsed.value)
+          ) {
+            finishMemberLocal(400, { error: 'Check the message details.' });
+            return null;
+          }
+          const next = { .../** @type {Record<string, unknown>} */ (parsed.value), botId: defaultBotId };
+          delete next.threadId;
+          delete next.chatClearedAt;
+          return Buffer.from(JSON.stringify(next), 'utf8');
+        }
+        finishMemberLocal(400, { error: 'Check the message details.' });
+        return null;
+      }
+      if (memberMode === 'member_schedule_create') {
+        const defaultBotId = memberDefaultBotFor(memberProfileId, freshMemberBotIds(memberProfileId));
+        return rewriteMemberScheduleBody(rawBody, defaultBotId, memberBotIds);
+      }
+      if (memberMode === 'member_thread_stop') {
+        const parsed = readJsonBodyText(rawBody);
+        if (!parsed.ok) {
+          finishMemberLocal(400, { error: 'Check the request.' });
+          return null;
+        }
+        const body =
+          parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)
+            ? /** @type {Record<string, unknown>} */ (parsed.value)
+            : {};
+        const requested = typeof body.botId === 'string' ? body.botId.trim() : '';
+        let resolved = '';
+        if (requested) {
+          const ids = freshMemberBotIds(memberProfileId);
+          if (!ids.has(requested)) {
+            finishMemberLocal(403, { error: OWNER_ONLY_MESSAGE });
+            return null;
+          }
+          resolved = requested;
+        } else {
+          resolved = memberDefaultBotFor(memberProfileId, freshMemberBotIds(memberProfileId));
+          if (!resolved) {
+            finishMemberLocal(200, { ok: true });
+            return null;
+          }
+        }
+        return Buffer.from(JSON.stringify({ botId: resolved }), 'utf8');
+      }
+      return rawBody;
+    };
+
+    const endMemberUpstream = () => {
+      if (memberBodyRejected || entry.aborted || entry.destroyed) return;
+      const rawBody = Buffer.concat(memberBodyChunks);
+      if (!memberBodyRewrite) {
+        proxyReq.end(rawBody);
+        return;
+      }
+      void prepareMemberBody(rawBody)
+        .then((prepared) => {
+          if (prepared === null) return;
+          if (entry.destroyed || entry.aborted || res.writableEnded || res.destroyed) return;
+          proxyReq.end(prepared);
+        })
+        .catch((error) => {
+          if (entry.destroyed || entry.aborted || res.writableEnded || res.destroyed) return;
+          const answer = memberRewriteError(error);
+          finishMemberLocal(answer.status, { error: answer.error });
+        });
+    };
+
     req.on('aborted', () => {
       entry.destroy();
     });
@@ -1404,9 +2162,7 @@ export async function startGateway({
     req.on('end', () => {
       clearUploadTimer();
       if (memberProfileId !== null) {
-        if (!memberBodyRejected && !entry.aborted && !entry.destroyed) {
-          proxyReq.end(Buffer.concat(memberBodyChunks));
-        }
+        endMemberUpstream();
       }
     });
     req.on('close', () => clearUploadTimer());
@@ -1428,7 +2184,7 @@ export async function startGateway({
     armUploadTimer();
     if (memberProfileId !== null) {
       if (req.readableEnded && !memberBodyRejected && !entry.aborted && !entry.destroyed) {
-        proxyReq.end(Buffer.concat(memberBodyChunks));
+        endMemberUpstream();
       }
     } else {
       req.pipe(proxyReq);

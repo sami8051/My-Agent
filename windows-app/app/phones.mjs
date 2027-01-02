@@ -17,6 +17,8 @@ const MAX_TOKEN_CHARS = 512;
 const MAX_SENDER_CHARS = 80;
 const MAX_NOTICES = 50;
 const MAX_BOT_ID_CHARS = 256;
+const MAX_MEMBER_ARTIFACTS = 500;
+const MAX_MEMBER_SCHEDULES = 100;
 const DEFAULT_MAX_MEMBER_BOTS = 25;
 const DEFAULT_MEMBER_PERSIST_DELAY_MS = 25;
 
@@ -62,6 +64,17 @@ function cleanMemberBotId(value) {
   }
   if (/[\u0000-\u001f\u007f]/.test(botId)) throw new Error('The bot id is not valid.');
   return botId;
+}
+
+/** @param {unknown} value @param {string} label */
+function cleanMemberItemId(value, label) {
+  if (typeof value !== 'string') throw new Error(`The ${label} must be text.`);
+  const id = value.trim();
+  if (id.length === 0 || id.length > MAX_BOT_ID_CHARS) {
+    throw new Error(`The ${label} is not valid.`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(id)) throw new Error(`The ${label} is not valid.`);
+  return id;
 }
 
 /** @param {string} token */
@@ -303,6 +316,12 @@ export class Phones extends EventEmitter {
     this.pending = new Map();
     /** @type {Map<string, Set<string>>} */
     this.memberBots = new Map();
+    /** @type {Map<string, Set<string>>} */
+    this.memberArtifacts = new Map();
+    /** @type {Map<string, Set<string>>} */
+    this.memberSchedules = new Map();
+    /** @type {Map<string, string>} */
+    this.memberDefaultBot = new Map();
     /** @type {Map<string, { failures: number, pausedUntil: number, lastAt: number, alerted: boolean }>} */
     this.senders = new Map();
     /** @type {{ at: string, sender: string, count: number }[]} */
@@ -347,7 +366,12 @@ export class Phones extends EventEmitter {
       if (pending.id === excludePendingId) continue;
       if (pending.profileId === profileId) return true;
     }
-    return this.memberBots.has(profileId);
+    return (
+      this.memberBots.has(profileId) ||
+      this.memberArtifacts.has(profileId) ||
+      this.memberSchedules.has(profileId) ||
+      this.memberDefaultBot.has(profileId)
+    );
   }
 
   /**
@@ -428,6 +452,43 @@ export class Phones extends EventEmitter {
         if (set.size > 0) this.memberBots.set(profileId, set);
       }
     }
+    const loadIdMap = (/** @type {any} */ source, /** @type {Map<string, Set<string>>} */ target) => {
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return;
+      for (const [profileId, list] of Object.entries(source)) {
+        if (!isMemberProfileId(profileId) || !Array.isArray(list)) continue;
+        const set = new Set();
+        for (const id of list) {
+          if (
+            typeof id === 'string' &&
+            id.length > 0 &&
+            id.length <= MAX_BOT_ID_CHARS &&
+            !/[\u0000-\u001f\u007f]/.test(id)
+          ) {
+            set.add(id);
+          }
+        }
+        if (set.size > 0) target.set(profileId, set);
+      }
+    };
+    loadIdMap(parsed.memberArtifacts, this.memberArtifacts);
+    loadIdMap(parsed.memberSchedules, this.memberSchedules);
+    if (
+      parsed.memberDefaultBot &&
+      typeof parsed.memberDefaultBot === 'object' &&
+      !Array.isArray(parsed.memberDefaultBot)
+    ) {
+      for (const [profileId, botId] of Object.entries(parsed.memberDefaultBot)) {
+        if (!isMemberProfileId(profileId)) continue;
+        if (
+          typeof botId === 'string' &&
+          botId.length > 0 &&
+          botId.length <= MAX_BOT_ID_CHARS &&
+          !/[\u0000-\u001f\u007f]/.test(botId)
+        ) {
+          this.memberDefaultBot.set(profileId, botId);
+        }
+      }
+    }
     if (migrated) {
       try {
         this.persist();
@@ -492,8 +553,149 @@ export class Phones extends EventEmitter {
     if (!set || !set.has(cleanBotId)) return false;
     set.delete(cleanBotId);
     if (set.size === 0) this.memberBots.delete(profileId);
+    if (this.memberDefaultBot.get(profileId) === cleanBotId) {
+      this.memberDefaultBot.delete(profileId);
+    }
     this.scheduleMemberPersist();
     return true;
+  }
+
+  /**
+   * The artifact ids one member profile is allowed to reach.
+   * @param {unknown} profileId
+   * @returns {Set<string>}
+   */
+  getMemberArtifactIds(profileId) {
+    if (!isMemberProfileId(profileId)) return new Set();
+    const set = this.memberArtifacts.get(/** @type {string} */ (profileId));
+    return set ? new Set(set) : new Set();
+  }
+
+  /**
+   * Allow one member profile to reach an artifact it uploaded or owns.
+   * @param {string} profileId
+   * @param {string} artifactId
+   * @returns {Set<string>}
+   */
+  addMemberArtifact(profileId, artifactId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanId = cleanMemberItemId(artifactId, 'artifact id');
+    const existing = this.memberArtifacts.get(profileId);
+    if (existing && existing.has(cleanId)) return this.getMemberArtifactIds(profileId);
+    if (existing && existing.size >= MAX_MEMBER_ARTIFACTS) {
+      throw new Error('This profile already has the maximum number of artifacts.');
+    }
+    let set = existing;
+    if (!set) {
+      set = new Set();
+      this.memberArtifacts.set(profileId, set);
+    }
+    set.add(cleanId);
+    this.scheduleMemberPersist();
+    return this.getMemberArtifactIds(profileId);
+  }
+
+  /**
+   * Remove one artifact from a member profile's allowed list.
+   * @param {string} profileId
+   * @param {string} artifactId
+   * @returns {boolean}
+   */
+  removeMemberArtifact(profileId, artifactId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanId = cleanMemberItemId(artifactId, 'artifact id');
+    const set = this.memberArtifacts.get(profileId);
+    if (!set || !set.has(cleanId)) return false;
+    set.delete(cleanId);
+    if (set.size === 0) this.memberArtifacts.delete(profileId);
+    this.scheduleMemberPersist();
+    return true;
+  }
+
+  /**
+   * The schedule ids one member profile is allowed to reach.
+   * @param {unknown} profileId
+   * @returns {Set<string>}
+   */
+  getMemberScheduleIds(profileId) {
+    if (!isMemberProfileId(profileId)) return new Set();
+    const set = this.memberSchedules.get(/** @type {string} */ (profileId));
+    return set ? new Set(set) : new Set();
+  }
+
+  /**
+   * Allow one member profile to reach a schedule it created.
+   * @param {string} profileId
+   * @param {string} scheduleId
+   * @returns {Set<string>}
+   */
+  addMemberSchedule(profileId, scheduleId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanId = cleanMemberItemId(scheduleId, 'schedule id');
+    const existing = this.memberSchedules.get(profileId);
+    if (existing && existing.has(cleanId)) return this.getMemberScheduleIds(profileId);
+    if (existing && existing.size >= MAX_MEMBER_SCHEDULES) {
+      throw new Error('This profile already has the maximum number of schedules.');
+    }
+    let set = existing;
+    if (!set) {
+      set = new Set();
+      this.memberSchedules.set(profileId, set);
+    }
+    set.add(cleanId);
+    this.scheduleMemberPersist();
+    return this.getMemberScheduleIds(profileId);
+  }
+
+  /**
+   * Remove one schedule from a member profile's allowed list.
+   * @param {string} profileId
+   * @param {string} scheduleId
+   * @returns {boolean}
+   */
+  removeMemberSchedule(profileId, scheduleId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanId = cleanMemberItemId(scheduleId, 'schedule id');
+    const set = this.memberSchedules.get(profileId);
+    if (!set || !set.has(cleanId)) return false;
+    set.delete(cleanId);
+    if (set.size === 0) this.memberSchedules.delete(profileId);
+    this.scheduleMemberPersist();
+    return true;
+  }
+
+  /**
+   * The private default chat bot id for one member profile, or an empty string.
+   * @param {unknown} profileId
+   * @returns {string}
+   */
+  getMemberDefaultBotId(profileId) {
+    if (!isMemberProfileId(profileId)) return '';
+    return this.memberDefaultBot.get(/** @type {string} */ (profileId)) ?? '';
+  }
+
+  /**
+   * Save the private default chat bot id for one member profile.
+   * @param {string} profileId
+   * @param {string} botId
+   * @returns {string}
+   */
+  setMemberDefaultBotId(profileId, botId) {
+    if (!isMemberProfileId(profileId)) {
+      throw new Error('Choose a valid profile.');
+    }
+    const cleanBotId = cleanMemberBotId(botId);
+    this.memberDefaultBot.set(profileId, cleanBotId);
+    this.scheduleMemberPersist();
+    return cleanBotId;
   }
 
   /** @param {any} parsed */
@@ -538,6 +740,48 @@ export class Phones extends EventEmitter {
           ) {
             throw new Error('bad member bot id');
           }
+        }
+      }
+    }
+    const validateIdMap = (/** @type {any} */ value, /** @type {string} */ label, /** @type {string} */ idLabel) => {
+      if (value === undefined) return;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`bad ${label}`);
+      }
+      for (const [profileId, list] of Object.entries(value)) {
+        if (!isMemberProfileId(profileId)) throw new Error(`bad ${label} profile`);
+        if (!Array.isArray(list)) throw new Error(`bad ${label} list`);
+        for (const id of list) {
+          if (
+            typeof id !== 'string' ||
+            id.length === 0 ||
+            id.length > MAX_BOT_ID_CHARS ||
+            /[\u0000-\u001f\u007f]/.test(id)
+          ) {
+            throw new Error(`bad ${idLabel}`);
+          }
+        }
+      }
+    };
+    validateIdMap(parsed.memberArtifacts, 'member artifacts', 'member artifact id');
+    validateIdMap(parsed.memberSchedules, 'member schedules', 'member schedule id');
+    if (parsed.memberDefaultBot !== undefined) {
+      if (
+        !parsed.memberDefaultBot ||
+        typeof parsed.memberDefaultBot !== 'object' ||
+        Array.isArray(parsed.memberDefaultBot)
+      ) {
+        throw new Error('bad member default bot');
+      }
+      for (const [profileId, botId] of Object.entries(parsed.memberDefaultBot)) {
+        if (!isMemberProfileId(profileId)) throw new Error('bad member default bot profile');
+        if (
+          typeof botId !== 'string' ||
+          botId.length === 0 ||
+          botId.length > MAX_BOT_ID_CHARS ||
+          /[\u0000-\u001f\u007f]/.test(botId)
+        ) {
+          throw new Error('bad member default bot id');
         }
       }
     }
@@ -603,6 +847,26 @@ export class Phones extends EventEmitter {
           .sort()
           .map((profileId) => [profileId, [...this.memberBots.get(profileId)].sort()])
           .filter(([, list]) => list.length > 0),
+      ),
+      memberArtifacts: Object.fromEntries(
+        [...this.memberArtifacts.keys()]
+          .filter((profileId) => isMemberProfileId(profileId))
+          .sort()
+          .map((profileId) => [profileId, [...this.memberArtifacts.get(profileId)].sort()])
+          .filter(([, list]) => list.length > 0),
+      ),
+      memberSchedules: Object.fromEntries(
+        [...this.memberSchedules.keys()]
+          .filter((profileId) => isMemberProfileId(profileId))
+          .sort()
+          .map((profileId) => [profileId, [...this.memberSchedules.get(profileId)].sort()])
+          .filter(([, list]) => list.length > 0),
+      ),
+      memberDefaultBot: Object.fromEntries(
+        [...this.memberDefaultBot.keys()]
+          .filter((profileId) => isMemberProfileId(profileId))
+          .sort()
+          .map((profileId) => [profileId, this.memberDefaultBot.get(profileId)]),
       ),
     };
     return `${JSON.stringify(data, null, 2)}\n`;

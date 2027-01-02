@@ -199,8 +199,75 @@ test('member isolation module is fail-closed with exact allowlists and field scr
   assert.deepEqual(classifyMemberRoute('GET', '/api/session', bots), { allow: true, mode: 'member_session' });
   assert.deepEqual(classifyMemberRoute('GET', '/api/state', bots), { allow: true, mode: 'member_state' });
   assert.deepEqual(classifyMemberRoute('GET', '/api/events', bots), { allow: true, mode: 'member_sse' });
-  assert.deepEqual(classifyMemberRoute('GET', '/api/messages', bots), { allow: true, mode: 'member_empty_main' });
+  assert.deepEqual(classifyMemberRoute('GET', '/api/messages', bots), { allow: true, mode: 'member_main_messages' });
+  assert.deepEqual(classifyMemberRoute('POST', '/api/messages', bots), { allow: true, mode: 'member_main_send' });
+  assert.deepEqual(classifyMemberRoute('POST', '/api/audio', bots), { allow: true, mode: 'member_send_audio' });
+  assert.deepEqual(classifyMemberRoute('POST', '/api/messages/audio', bots), { allow: true, mode: 'member_send_audio' });
+  assert.deepEqual(classifyMemberRoute('POST', '/api/thread/stop', bots), { allow: true, mode: 'member_thread_stop' });
+  assert.deepEqual(classifyMemberRoute('GET', '/api/models', bots), { allow: true, mode: 'member_models' });
+  assert.deepEqual(classifyMemberRoute('GET', '/api/browser', bots), { allow: true, mode: 'member_browser' });
+  assert.deepEqual(classifyMemberRoute('GET', '/api/tasks', bots), { allow: true, mode: 'member_tasks_list' });
+  assert.deepEqual(classifyMemberRoute('GET', '/api/schedules', bots), { allow: true, mode: 'member_schedules_list' });
+  assert.deepEqual(classifyMemberRoute('POST', '/api/schedules', bots), { allow: true, mode: 'member_schedule_create' });
+  assert.deepEqual(classifyMemberRoute('GET', '/api/artifacts', bots), { allow: true, mode: 'member_artifacts_list' });
+  assert.deepEqual(classifyMemberRoute('POST', '/api/uploads', bots), { allow: true, mode: 'member_upload' });
   assert.deepEqual(classifyMemberRoute('POST', '/api/bots', bots), { allow: true, mode: 'member_create_bot' });
+  const ownArtifact = 'art-own-1';
+  const ownSchedule = 'sched-own-1';
+  for (const method of ['GET', 'PUT', 'DELETE']) {
+    assert.deepEqual(
+      classifyMemberRoute(method, `/api/artifacts/${ownArtifact}`, bots, { memberArtifactIds: [ownArtifact] }),
+      { allow: true, mode: 'member_artifact', artifactId: ownArtifact },
+    );
+  }
+  for (const suffix of ['/metadata', '/versions', '/content']) {
+    assert.deepEqual(
+      classifyMemberRoute('GET', `/api/artifacts/${ownArtifact}${suffix}`, bots, { memberArtifactIds: [ownArtifact] }),
+      { allow: true, mode: 'member_artifact', artifactId: ownArtifact },
+    );
+  }
+  assert.deepEqual(classifyMemberRoute('GET', `/api/artifacts/${ownArtifact}`, bots), {
+    allow: false,
+    status: 403,
+    error: OWNER_ONLY,
+  });
+  for (const method of ['GET', 'PATCH', 'DELETE']) {
+    assert.deepEqual(
+      classifyMemberRoute(method, `/api/schedules/${ownSchedule}`, bots, { memberScheduleIds: [ownSchedule] }),
+      { allow: true, mode: 'member_schedule', scheduleId: ownSchedule },
+    );
+  }
+  assert.deepEqual(
+    classifyMemberRoute('POST', `/api/schedules/${ownSchedule}/run`, bots, { memberScheduleIds: [ownSchedule] }),
+    { allow: true, mode: 'member_schedule', scheduleId: ownSchedule },
+  );
+  assert.deepEqual(classifyMemberRoute('GET', `/api/schedules/${ownSchedule}`, bots), {
+    allow: false,
+    status: 403,
+    error: OWNER_ONLY,
+  });
+  const memberAppId = randomUUID();
+  for (const [method, route] of [
+    ['GET', '/my-apps/api/layout'],
+    ['PUT', '/my-apps/api/layout'],
+    ['GET', '/my-apps/api/changes'],
+    ['POST', '/my-apps/api/apps'],
+    ['PATCH', `/my-apps/api/apps/${memberAppId}`],
+    ['DELETE', `/my-apps/api/apps/${memberAppId}`],
+    ['GET', `/my-apps/api/apps/${memberAppId}/items`],
+    ['POST', `/my-apps/api/apps/${memberAppId}/items`],
+    ['GET', '/my-apps/api/media/key'],
+    ['GET', '/my-apps/api/todos'],
+    ['POST', '/my-apps/api/todos'],
+    ['GET', '/my-apps/api/reminders'],
+    ['POST', '/my-apps/api/reminders'],
+    ['GET', '/my-apps/api/reminders/full'],
+  ]) {
+    assert.deepEqual(classifyMemberRoute(method, route, bots), {
+      allow: true,
+      mode: 'member_my_apps',
+    }, `${method} ${route} must be allowed`);
+  }
   for (const method of ['GET', 'PATCH', 'DELETE']) {
     assert.deepEqual(classifyMemberRoute(method, '/api/bots/bot-a', bots), {
       allow: true,
@@ -255,10 +322,7 @@ test('member isolation module is fail-closed with exact allowlists and field scr
     ['GET', '/api/channels'],
     ['GET', '/api/apps'],
     ['GET', '/api/mcp'],
-    ['GET', '/api/models'],
     ['GET', '/api/providers'],
-    ['GET', '/api/schedules'],
-    ['GET', '/api/tasks'],
     ['GET', '/api/proactive'],
     ['GET', '/api/trust'],
     ['GET', '/api/audit'],
@@ -267,7 +331,6 @@ test('member isolation module is fail-closed with exact allowlists and field scr
     ['GET', '/api/onboarding'],
     ['GET', '/api/computer'],
     ['GET', '/api/files'],
-    ['POST', '/api/messages'],
     ['PUT', '/api/state'],
     ['GET', '/api/unknown'],
     ['GET', '/api/myagent/something'],
@@ -280,10 +343,10 @@ test('member isolation module is fail-closed with exact allowlists and field scr
     ['GET', '/my-apps/openrouter/callback'],
     ['GET', `/my-apps/open/${appId}`],
     ['GET', '/my-apps/api/toolbox'],
-    ['GET', '/my-apps/api/media/key'],
+    ['PUT', '/my-apps/api/media/key'],
+    ['DELETE', '/my-apps/api/media/key'],
     ['GET', '/my-apps/api/apps/not-a-uuid'],
     ['DELETE', '/my-apps/api/apps'],
-    ['POST', '/my-apps/api/apps'],
     ['GET', '/my-apps/api/spaces/grants'],
     ['DELETE', `/my-apps/api/spaces/grants/${appId}`],
     ['POST', `/my-apps/api/apps/${appId}/pictures`],
@@ -372,30 +435,69 @@ test('member isolation module is fail-closed with exact allowlists and field scr
   };
   const state = scrubStateForMember(rawState, bots);
   assert.deepEqual(state, {
+    threadId: 'member-thread',
+    hasMore: false,
     messages: [],
     bots: [{ id: 'bot-a', name: 'Mine', avatar: 'a.png', status: 'running' }],
     turns: [{ id: 't1', botId: 'bot-a', status: 'done', createdAt: '2026-01-01T00:00:00.000Z' }],
     activity: [{ botId: 'bot-a', title: 'Task', doing: 'tool' }],
     tasks: [],
     schedules: [],
+    approvals: [],
+    ready: true,
   });
   assert.deepEqual(Object.keys(state).sort(), [
     'activity',
+    'approvals',
     'bots',
+    'hasMore',
     'messages',
+    'ready',
     'schedules',
     'tasks',
+    'threadId',
     'turns',
   ]);
+  const stateWithOptions = scrubStateForMember(
+    {
+      ...rawState,
+      tasks: [
+        { id: 'task-a', botId: 'bot-a', title: 'Mine', result: 'done', secret: 'OWNER_TASK_SECRET' },
+        { id: 'task-owner', botId: 'owner-bot', title: 'Owner' },
+      ],
+      schedules: [
+        { id: 'sched-a', title: 'Mine', cron: '0 9 * * *', secret: 'OWNER_SCHEDULE_SECRET' },
+        { id: 'sched-owner', title: 'Owner' },
+      ],
+    },
+    bots,
+    {
+      profileId: 'member-kid',
+      memberScheduleIds: ['sched-a'],
+      defaultMessages: [{ id: 'm-own', role: 'assistant', text: 'own reply', turnId: 'SECRET_TURN' }],
+    },
+  );
+  assert.equal(stateWithOptions.threadId, 'member-thread-member-kid');
+  assert.equal(stateWithOptions.hasMore, false);
+  assert.equal(stateWithOptions.ready, true);
+  assert.deepEqual(stateWithOptions.messages, [{ id: 'm-own', role: 'assistant', text: 'own reply' }]);
+  assert.deepEqual(stateWithOptions.tasks, [{ id: 'task-a', botId: 'bot-a', title: 'Mine', result: 'done' }]);
+  assert.deepEqual(stateWithOptions.schedules, [{ id: 'sched-a', title: 'Mine', cron: '0 9 * * *' }]);
+  assert.equal(JSON.stringify(stateWithOptions).includes('OWNER_'), false);
+  assert.equal(JSON.stringify(stateWithOptions).includes('SECRET_TURN'), false);
   assert.equal(JSON.stringify(state).includes('OWNER_'), false);
   assert.equal(rawState.messages.length, 1, 'the input state is not changed');
   assert.deepEqual(scrubStateForMember(null, bots), {
+    threadId: 'member-thread',
+    hasMore: false,
     messages: [],
     bots: [],
     turns: [],
     activity: [],
     tasks: [],
     schedules: [],
+    approvals: [],
+    ready: true,
   });
 
   // Bot and message field allowlists.
@@ -996,12 +1098,16 @@ test('gateway enforces member isolation, scrubs all replies and keeps owner unch
     const memberState = await request(port, { path: '/api/state', headers: kid.auth });
     assert.equal(memberState.status, 200, memberState.text);
     assert.deepEqual(memberState.json, {
+      threadId: `member-thread-${kid.profileId}`,
+      hasMore: false,
       messages: [],
       bots: [{ id: BOT_ALPHA, name: 'Alpha bot', avatar: 'alpha.png', status: 'running' }],
       turns: [{ id: 't-alpha', botId: BOT_ALPHA, status: 'done', createdAt: '2026-01-01T00:00:00.000Z' }],
       activity: [{ botId: BOT_ALPHA, title: 'Alpha task', doing: 'tool', tool: 'read' }],
       tasks: [],
       schedules: [],
+      approvals: [],
+      ready: true,
     });
     for (const secret of [
       'OWNER_CHAT_SECRET',
@@ -1070,10 +1176,7 @@ test('gateway enforces member isolation, scrubs all replies and keeps owner unch
       ['GET', '/api/channels'],
       ['GET', '/api/apps'],
       ['GET', '/api/mcp'],
-      ['GET', '/api/models'],
       ['GET', '/api/providers'],
-      ['GET', '/api/schedules'],
-      ['GET', '/api/tasks'],
       ['GET', '/api/proactive'],
       ['GET', '/api/trust'],
       ['GET', '/api/audit'],
@@ -1082,7 +1185,6 @@ test('gateway enforces member isolation, scrubs all replies and keeps owner unch
       ['GET', '/api/onboarding'],
       ['GET', '/api/computer'],
       ['GET', '/api/files'],
-      ['POST', '/api/messages'],
       ['GET', '/api/unknown-route'],
       ['GET', `/api/bots/${BOT_ALPHA}/settings`],
       ['GET', `/api/bots/${BOT_ALPHA}/`],
@@ -1091,9 +1193,8 @@ test('gateway enforces member isolation, scrubs all replies and keeps owner unch
       ['GET', '/my-apps/health'],
       ['GET', '/my-apps/mcp'],
       ['GET', '/my-apps/api/toolbox'],
-      ['GET', '/my-apps/api/media/key'],
+      ['PUT', '/my-apps/api/media/key'],
       ['GET', `/my-apps/api/apps/not-a-uuid`],
-      ['POST', '/my-apps/api/apps'],
       ['DELETE', '/my-apps/api/spaces/grants'],
       ['GET', '/my-apps/api/%61pps'],
     ];
@@ -1294,12 +1395,16 @@ test('gateway enforces member isolation, scrubs all replies and keeps owner unch
       { type: 'ping' },
       { type: 'ping' },
       {
+        threadId: 'member-thread',
+        hasMore: false,
         messages: [],
         bots: [{ id: BOT_ALPHA, name: 'Alpha bot', avatar: 'alpha.png', status: 'running' }],
         turns: [{ id: 't-alpha', botId: BOT_ALPHA, status: 'done', createdAt: '2026-01-01T00:00:00.000Z' }],
         activity: [{ botId: BOT_ALPHA, title: 'Alpha task', doing: 'tool', tool: 'read' }],
         tasks: [],
         schedules: [],
+        approvals: [],
+        ready: true,
       },
     ]);
     for (const secret of [
