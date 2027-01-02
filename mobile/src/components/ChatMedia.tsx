@@ -34,6 +34,7 @@ function ratioFromDimensions(source: { width?: number; height?: number } | null 
 export function ChatMedia({
   item,
   onPress,
+  onLongPress,
   knownRatio,
   maxWidth,
   fixedSize,
@@ -42,6 +43,8 @@ export function ChatMedia({
 }: {
   item: ChatMediaItem;
   onPress?: () => void;
+  /** Hold on the media, for example to open its actions. */
+  onLongPress?: () => void;
   /** Shape from the job or file data when known. */
   knownRatio?: number | null;
   maxWidth?: number;
@@ -160,6 +163,8 @@ export function ChatMedia({
           accessibilityRole="imagebutton"
           accessibilityLabel={failed ? `${label}. Could not load.` : screenLabel}
           onPress={onPress}
+          onLongPress={onLongPress}
+          delayLongPress={350}
           style={({ pressed }) => ({ opacity: pressed ? 0.85 : 1 })}
         >
           {content}

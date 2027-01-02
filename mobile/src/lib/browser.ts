@@ -394,6 +394,8 @@ export interface BrowserViewState {
   unavailable: boolean;
   /** The screen is paused while My Agent enters a private sign-in. */
   paused: boolean;
+  /** No page picture is ready, after waiting long enough or with no browser open. */
+  notShowing?: boolean;
 }
 
 /** The one state line of the page. */
@@ -404,8 +406,74 @@ export function browserStateLine(state: BrowserViewState): string {
   if (state.paused) return 'The view is paused while My Agent signs in.';
   if (state.reconnecting) return 'Reconnecting…';
   if (state.connecting) return 'Connecting…';
+  if (state.notShowing) return BROWSER_NOT_SHOWING_LINE;
   if (state.open) return 'My Agent is reading the page';
   return 'Nothing open';
+}
+
+// ---------------------------------------------------------------------------
+// Screen polling when no handoff is open
+// ---------------------------------------------------------------------------
+
+/** A calm line for a browser with a current turn but no page picture yet. */
+export const BROWSER_NOT_SHOWING_LINE = 'The browser is not showing a page right now.';
+
+/** Timeout of one screen poll tick (current browser and screen picture). */
+export const BROWSER_TICK_TIMEOUT_MS = 8000;
+
+/** Wait between calm polls while the page picture is missing. */
+export const BROWSER_IDLE_POLL_MS = 2500;
+
+/** Consecutive empty screen answers before "Connecting…" stops. */
+export const BROWSER_SCREEN_MISS_LIMIT = 3;
+
+export type BrowserScreenEvent = 'frame' | 'missing' | 'timeout' | 'error';
+
+export interface BrowserScreenStepInput {
+  /** A browser page exists on the server (a current browser is reported). */
+  present: boolean;
+  connecting: boolean;
+  live: boolean;
+  /** Consecutive 404 or timeout misses before this event. */
+  screenMisses: number;
+  event: BrowserScreenEvent;
+}
+
+export interface BrowserScreenStepResult {
+  connecting: boolean;
+  live: boolean;
+  screenMisses: number;
+  /** Show the calm "not showing a page" line instead of "Connecting…". */
+  idle: boolean;
+}
+
+/**
+ * One poll tick of the screen picture when no handoff is open. A browser that
+ * is starting up may miss one or two screen answers; after the limit, or at
+ * once when no browser is reported, the view leaves "Connecting…" and shows
+ * the calm not-showing line. A frame clears the misses and goes live.
+ */
+export function browserScreenStep(input: BrowserScreenStepInput): BrowserScreenStepResult {
+  if (input.event === 'frame') {
+    return { connecting: false, live: true, screenMisses: 0, idle: false };
+  }
+  if (input.event === 'error') {
+    return {
+      connecting: false,
+      live: false,
+      screenMisses: input.screenMisses,
+      idle: false,
+    };
+  }
+  // 'missing' (404) and 'timeout' both count as a screen miss.
+  const screenMisses = input.screenMisses + 1;
+  const cleared = !input.present || screenMisses >= BROWSER_SCREEN_MISS_LIMIT;
+  return {
+    connecting: cleared ? false : input.connecting,
+    live: false,
+    screenMisses,
+    idle: cleared,
+  };
 }
 
 /** The view stops trying after this many failed connections, as in the web app. */

@@ -12,7 +12,7 @@ import {
 import { Image } from 'expo-image';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Check, ChevronRight, ExternalLink, MoreVertical, Pin, Plus, Share2, SlidersHorizontal, X } from 'lucide-react-native';
+import { Check, ChevronRight, ExternalLink, MoreVertical, Pin, Plus, Share2, SlidersHorizontal, Trash2, X } from 'lucide-react-native';
 
 import { RequireSession, TabScreen } from '../../components/TabScreen';
 import { BottomFade } from '../../components/BottomFade';
@@ -39,19 +39,23 @@ import {
   type LibrarySegment,
 } from '../../lib/library-apps';
 import {
+  artifactDeleteId,
   canReadTextSnippet,
   changedToday,
+  deleteArtifactQuestion,
+  deleteMediaQuestion,
   isNewEntry,
   libraryTime,
   libraryUnfiltered,
   previewKind,
   previewLines,
+  removeArtifactEntry,
   splitPinned,
   withoutChanged,
 } from '../../lib/library';
 import { artifactRouteParams } from '../../lib/document-viewer';
 import { bottomBarClearance } from '../../lib/bottom-bar';
-import { markLibraryOpened, pinLibraryEntry, useLibraryPrefs } from '../../state/library-prefs';
+import { markLibraryOpened, pinLibraryEntry, unpinLibraryEntry, useLibraryPrefs } from '../../state/library-prefs';
 import { deleteChatQuestion } from '../../lib/chat-delete';
 import { ownerName } from '../../lib/bidi';
 import { alert } from '../../lib/alert';
@@ -175,6 +179,33 @@ function ArtifactRow({
   );
 }
 
+/** Destructive pill for the preview sheet: Delete. */
+function DeleteChip({ onPress }: { onPress: () => void }) {
+  const { colors } = useTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Delete"
+      onPress={onPress}
+      style={({ pressed }) => ({
+        minHeight: touchTarget,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        paddingHorizontal: spacing.lg,
+        borderRadius: radii.pill,
+        borderWidth: hairline,
+        borderColor: colors.error,
+        backgroundColor: colors.errorSurface,
+        opacity: pressed ? 0.75 : 1,
+      })}
+    >
+      <Trash2 size={16} color={colors.error} strokeWidth={1.75} />
+      <Text style={{ ...typeScale.secondary, color: colors.error, fontFamily: fonts.medium }}>Delete</Text>
+    </Pressable>
+  );
+}
+
 /** One card of "Changed today": a real small preview, the name and the time. */
 function ChangedCard({
   entry,
@@ -289,7 +320,7 @@ function ChangedCard({
 }
 
 function LibraryContent() {
-  const { api, refreshTick, refreshNow, online, serverUrl, mediaJobs, myApps, myAppsError, refreshMyAppsIndex, readArtifactText, shareArtifact, openArtifact, makeImageSource } = useApp();
+  const { api, refreshTick, refreshNow, online, serverUrl, mediaJobs, refreshMediaJobs, removeMediaFile, myApps, myAppsError, refreshMyAppsIndex, readArtifactText, shareArtifact, openArtifact, makeImageSource } = useApp();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const prefs = useLibraryPrefs();
@@ -309,6 +340,7 @@ function LibraryContent() {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [menuEntry, setMenuEntry] = useState<ArtifactEntry | null>(null);
+  const [mediaMenu, setMediaMenu] = useState<Extract<LibItem, { kind: 'media' }> | null>(null);
   const [preview, setPreview] = useState<
     | { kind: 'artifact'; entry: ArtifactEntry }
     | { kind: 'media'; item: Extract<LibItem, { kind: 'media' }> }
@@ -409,6 +441,54 @@ function LibraryContent() {
       { text: 'Open', onPress: () => router.push({ pathname: '/my-app/[id]', params: { id: appId } }) },
       { text: 'Delete', style: 'destructive', onPress: () => askDeleteApp(appId, name) },
       { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+  const askDeleteArtifact = (entry: ArtifactEntry) => {
+    const question = deleteArtifactQuestion(entry.title);
+    alert(question.title, question.body, [
+      { text: question.cancelLabel, style: 'cancel' },
+      {
+        text: question.deleteLabel,
+        style: 'destructive',
+        onPress: () => {
+          void api
+            .deleteArtifact(artifactDeleteId(entry))
+            .then(() => {
+              setItems((current) => (current ? removeArtifactEntry(current, entry.id) : current));
+              unpinLibraryEntry(entry.id);
+              setMenuEntry((current) => (current && current.id === entry.id ? null : current));
+              setPreview((current) => (current?.kind === 'artifact' && current.entry.id === entry.id ? null : current));
+              setPreviewMenuOpen(false);
+              void loadFirst();
+              void refreshNow();
+            })
+            .catch((caught: unknown) => alert('Could not delete', caught instanceof Error ? caught.message : 'Try again.'));
+        },
+      },
+    ]);
+  };
+  const askDeleteMedia = (item: Extract<LibItem, { kind: 'media' }>) => {
+    const question = deleteMediaQuestion(item.file.kind);
+    alert(question.title, question.body, [
+      { text: question.cancelLabel, style: 'cancel' },
+      {
+        text: question.deleteLabel,
+        style: 'destructive',
+        onPress: () => {
+          void api
+            .deleteMediaItem(item.file.id)
+            .then(() => {
+              removeMediaFile(item.file.id);
+              setMediaMenu((current) => (current && current.file.id === item.file.id ? null : current));
+              setPreview((current) =>
+                current?.kind === 'media' && current.item.file.id === item.file.id ? null : current,
+              );
+              setPreviewMenuOpen(false);
+              void refreshMediaJobs();
+            })
+            .catch((caught: unknown) => alert('Could not delete', caught instanceof Error ? caught.message : 'Try again.'));
+        },
+      },
     ]);
   };
   const unfiltered = libraryUnfiltered({ segment, type, query: debouncedQuery });
@@ -698,42 +778,77 @@ function LibraryContent() {
               onMenu={() => setMenuEntry(item.entry)}
             />
           ) : item.file.kind === 'video' ? (
-            <View style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.xs, borderTopWidth: hairline, borderColor: colors.line }}>
-              <ChatMedia
-                item={{ kind: 'video', video: videoFromMediaFile(item.file, mediaMetaForJob(item.job, item.file.id), { baseUrl: serverUrl, origin: 'Library', botId: null }) }}
-                fixedSize={{ width: 120, height: 72 }}
-                onPress={() => openMedia(item)}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                paddingLeft: spacing.lg,
+                paddingRight: spacing.xs,
+                paddingVertical: spacing.xs,
+                borderTopWidth: hairline,
+                borderColor: colors.line,
+              }}
+            >
+              <View style={{ flex: 1 }}>
+                <ChatMedia
+                  item={{ kind: 'video', video: videoFromMediaFile(item.file, mediaMetaForJob(item.job, item.file.id), { baseUrl: serverUrl, origin: 'Library', botId: null }) }}
+                  fixedSize={{ width: 120, height: 72 }}
+                  onPress={() => openMedia(item)}
+                  onLongPress={() => setMediaMenu(item)}
+                />
+              </View>
+              <IconButton
+                label={`Actions for ${truncate(item.job.prompt || item.file.name, 40)}`}
+                onPress={() => setMediaMenu(item)}
+                icon={<MoreVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
               />
             </View>
           ) : (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`${truncate(item.job.prompt || 'Made picture', 60)}. Picture. ${item.file.name}. ${formatBytes(item.file.size)}. Open preview.`}
-              onPress={() => openMedia(item)}
-              style={({ pressed }) => ({
+            <View
+              style={{
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: spacing.md,
-                paddingHorizontal: spacing.lg,
-                paddingVertical: spacing.md,
-                minHeight: 64,
+                paddingRight: spacing.xs,
                 borderTopWidth: hairline,
                 borderColor: colors.line,
-                opacity: pressed ? 0.7 : 1,
-              })}
+              }}
             >
-              <FileTile type="images" imageUrl={mediaFileUrl(item.file.id)} />
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text numberOfLines={1} style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>
-                  {truncate(item.job.prompt || item.file.name, 60)}
-                </Text>
-                <MetaLine
-                  numberOfLines={1}
-                  parts={['Picture', truncate(item.file.name, 34), formatBytes(item.file.size), formatRelative(item.file.createdAt ?? item.job.createdAt)]}
-                />
-              </View>
-              <ChevronRight size={22} color={colors.inkMuted} strokeWidth={1.75} />
-            </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`${truncate(item.job.prompt || 'Made picture', 60)}. Picture. ${item.file.name}. ${formatBytes(item.file.size)}. Open preview.`}
+                accessibilityHint="Hold for actions"
+                onPress={() => openMedia(item)}
+                onLongPress={() => setMediaMenu(item)}
+                delayLongPress={350}
+                style={({ pressed }) => ({
+                  flex: 1,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.md,
+                  paddingLeft: spacing.lg,
+                  paddingRight: spacing.xs,
+                  paddingVertical: spacing.md,
+                  minHeight: 64,
+                  opacity: pressed ? 0.7 : 1,
+                })}
+              >
+                <FileTile type="images" imageUrl={mediaFileUrl(item.file.id)} />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text numberOfLines={1} style={{ ...typeScale.message, color: colors.ink, fontFamily: fonts.medium }}>
+                    {truncate(item.job.prompt || item.file.name, 60)}
+                  </Text>
+                  <MetaLine
+                    numberOfLines={1}
+                    parts={['Picture', truncate(item.file.name, 34), formatBytes(item.file.size), formatRelative(item.file.createdAt ?? item.job.createdAt)]}
+                  />
+                </View>
+              </Pressable>
+              <IconButton
+                label={`Actions for ${truncate(item.job.prompt || item.file.name, 40)}`}
+                onPress={() => setMediaMenu(item)}
+                icon={<MoreVertical size={20} color={colors.inkMuted} strokeWidth={1.75} />}
+              />
+            </View>
           )
         }
         ListHeaderComponent={listHeader}
@@ -821,6 +936,26 @@ function LibraryContent() {
                 },
                 { key: 'share', label: 'Share', Icon: Share2, onPress: () => void shareArtifact(menuEntry.artifact).catch((caught: unknown) => alert('Could not share', caught instanceof Error ? caught.message : 'Try again.')) },
                 { key: 'open', label: 'Open with phone app', Icon: ExternalLink, onPress: () => void openArtifact(menuEntry.artifact).catch((caught: unknown) => alert('Could not open', caught instanceof Error ? caught.message : 'Try again.')) },
+                { key: 'delete', label: 'Delete', Icon: Trash2, destructive: true, onPress: () => askDeleteArtifact(menuEntry) },
+              ]
+            : []
+        }
+      />
+
+      <FloatingMenu
+        visible={mediaMenu !== null}
+        onClose={() => setMediaMenu(null)}
+        title="Actions"
+        items={
+          mediaMenu
+            ? [
+                {
+                  key: 'delete',
+                  label: 'Delete',
+                  Icon: Trash2,
+                  destructive: true,
+                  onPress: () => askDeleteMedia(mediaMenu),
+                },
               ]
             : []
         }
@@ -914,35 +1049,56 @@ function LibraryContent() {
                 )}
               </View>
             ) : null}
-            {previewEntry ? (
+            {previewEntry || previewMedia ? (
               <FloatingMenu
                 visible={previewMenuOpen}
                 onClose={() => setPreviewMenuOpen(false)}
                 title="Preview actions"
-                items={[
-                  {
-                    key: 'pin',
-                    label: prefs.pinned.includes(previewEntry.id) ? 'Unpin' : 'Pin',
-                    Icon: Pin,
-                    onPress: () => pinLibraryEntry(previewEntry.id),
-                  },
-                  {
-                    key: 'share',
-                    label: 'Share',
-                    Icon: Share2,
-                    onPress: () => void shareArtifact(previewEntry.artifact).catch((caught: unknown) => alert('Could not share', caught instanceof Error ? caught.message : 'Try again.')),
-                  },
-                  {
-                    key: 'open',
-                    label: 'Open with phone app',
-                    Icon: ExternalLink,
-                    onPress: () => void openArtifact(previewEntry.artifact).catch((caught: unknown) => alert('Could not open', caught instanceof Error ? caught.message : 'Try again.')),
-                  },
-                ]}
+                items={
+                  previewEntry
+                    ? [
+                        {
+                          key: 'pin',
+                          label: prefs.pinned.includes(previewEntry.id) ? 'Unpin' : 'Pin',
+                          Icon: Pin,
+                          onPress: () => pinLibraryEntry(previewEntry.id),
+                        },
+                        {
+                          key: 'share',
+                          label: 'Share',
+                          Icon: Share2,
+                          onPress: () => void shareArtifact(previewEntry.artifact).catch((caught: unknown) => alert('Could not share', caught instanceof Error ? caught.message : 'Try again.')),
+                        },
+                        {
+                          key: 'open',
+                          label: 'Open with phone app',
+                          Icon: ExternalLink,
+                          onPress: () => void openArtifact(previewEntry.artifact).catch((caught: unknown) => alert('Could not open', caught instanceof Error ? caught.message : 'Try again.')),
+                        },
+                        {
+                          key: 'delete',
+                          label: 'Delete',
+                          Icon: Trash2,
+                          destructive: true,
+                          onPress: () => askDeleteArtifact(previewEntry),
+                        },
+                      ]
+                    : previewMedia
+                      ? [
+                          {
+                            key: 'delete',
+                            label: 'Delete',
+                            Icon: Trash2,
+                            destructive: true,
+                            onPress: () => askDeleteMedia(previewMedia),
+                          },
+                        ]
+                      : []
+                }
               />
             ) : null}
             {previewEntry ? (
-              <View style={{ flexDirection: 'row', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingTop: spacing.xs }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingTop: spacing.xs }}>
                 <ChoiceChip
                   label={prefs.pinned.includes(previewEntry.id) ? 'Unpin' : 'Pin'}
                   selected={prefs.pinned.includes(previewEntry.id)}
@@ -958,6 +1114,12 @@ function LibraryContent() {
                   selected={false}
                   onPress={() => void openArtifact(previewEntry.artifact).catch((caught: unknown) => alert('Could not open', caught instanceof Error ? caught.message : 'Try again.'))}
                 />
+                <DeleteChip onPress={() => askDeleteArtifact(previewEntry)} />
+              </View>
+            ) : null}
+            {previewMedia ? (
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingTop: spacing.xs }}>
+                <DeleteChip onPress={() => askDeleteMedia(previewMedia)} />
               </View>
             ) : null}
           </View>

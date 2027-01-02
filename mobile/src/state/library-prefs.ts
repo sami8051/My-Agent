@@ -4,7 +4,7 @@
 
 import { useSyncExternalStore } from 'react';
 
-import { markOpened, togglePin, type LibraryPrefs } from '../lib/library.ts';
+import { markOpened, removePinnedId, togglePin, type LibraryPrefs } from '../lib/library.ts';
 import {
   ensureSharedLocalLoaded,
   getSharedSettingsValues,
@@ -78,6 +78,14 @@ export function subscribeLibraryPrefs(listener: () => void): () => void {
 
 export function pinLibraryEntry(id: string): void {
   prefs = { ...prefs, pinned: togglePin(prefs.pinned, id) };
+  emit();
+  writeSharedSetting('libraryPrefs', prefs);
+}
+
+/** Removes one entry from the pinned list after it is deleted. */
+export function unpinLibraryEntry(id: string): void {
+  if (!prefs.pinned.includes(id)) return;
+  prefs = { ...prefs, pinned: removePinnedId(prefs.pinned, id) };
   emit();
   writeSharedSetting('libraryPrefs', prefs);
 }

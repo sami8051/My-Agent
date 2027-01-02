@@ -99,6 +99,7 @@ import { uuidv4 } from '../lib/ids';
 import { resolveDownloadRedirect, serverUrlFor } from '../lib/address';
 import { renewUploadsBody, shouldRenewUpload } from '../lib/models-manage';
 import { MAX_UPLOAD_BYTES, type MediaJob } from '../lib/make';
+import { removeMediaFileFromJobs } from '../lib/library';
 import { isImageMime } from '../lib/picture';
 import { looksLikeVideoBytes } from '../lib/video.ts';
 import { clearVideoRows, clearVideoStops } from '../lib/video-row';
@@ -259,6 +260,8 @@ interface AppContextValue {
   ) => Promise<{ deleted: string[]; failed: Array<{ name: string; reason: string }> }>;
   mediaJobs: MediaJob[];
   refreshMediaJobs: () => Promise<void>;
+  /** Drops one deleted media file from the media jobs at once. */
+  removeMediaFile: (fileId: string) => void;
   sendMainChatMessage: (text: string) => Promise<boolean>;
   /** The chat screen reports when it is open on the screen. */
   setChatOnScreen: (visible: boolean) => void;
@@ -1222,6 +1225,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // An older server has no media routes: keep the list empty.
     }
   }, [api, sessionReady]);
+
+  const removeMediaFile = useCallback((fileId: string): void => {
+    setMediaJobs((current) => removeMediaFileFromJobs(current, fileId));
+  }, []);
 
   // Jobs come from GET jobs, polled only when the changes feed wakes the app.
   useEffect(() => {
@@ -2942,6 +2949,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       deleteChats,
       mediaJobs,
       refreshMediaJobs,
+      removeMediaFile,
       sendMainChatMessage,
       setChatOnScreen,
       refreshNow: refreshState,
@@ -3017,6 +3025,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       deleteChats,
       mediaJobs,
       refreshMediaJobs,
+      removeMediaFile,
       sendMainChatMessage,
       setChatOnScreen,
       refreshState,

@@ -30,7 +30,9 @@ import { ApiError } from '../api/client';
 import { bytesToBase64 } from '../lib/my-apps-api';
 import { uuidv4 } from '../lib/ids';
 import {
+  BROWSER_IDLE_POLL_MS,
   BROWSER_INPUT_BATCH,
+  BROWSER_TICK_TIMEOUT_MS,
   BrowserFrameParser,
   browserAddress,
   browserDragScroll,
@@ -42,6 +44,7 @@ import {
   browserPinchZoom,
   browserPresence,
   browserReconnectDelay,
+  browserScreenStep,
   browserScrollInput,
   browserStateLine,
   browserTapInputs,
@@ -52,6 +55,8 @@ import {
   touchToPagePoint,
   type BrowserHandoffInput,
   type BrowserPoint,
+  type BrowserScreenEvent,
+  type BrowserScreenStepResult,
 } from '../lib/browser';
 import type { CurrentBrowser } from '../api/types';
 
@@ -119,6 +124,9 @@ function BrowserContent() {
 
   const [live, setLive] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [notShowing, setNotShowing] = useState(false);
+  const [screenRetry, setScreenRetry] = useState(0);
+  const screenMissesRef = useRef(0);
   const [reconnecting, setReconnecting] = useState(false);
   const [returning, setReturning] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -147,6 +155,7 @@ function BrowserContent() {
   // --- Refs used inside effects and gesture callbacks -----------------------
   const controlRef = useRef(false);
   const liveRef = useRef(false);
+  const connectingRef = useRef(false);
   const returningRef = useRef(false);
   const zoomRef = useRef(1);
   const turnIdRef = useRef<string | null>(null);
@@ -158,6 +167,7 @@ function BrowserContent() {
   const flushRef = useRef<Promise<void> | null>(null);
   controlRef.current = control;
   liveRef.current = live;
+  connectingRef.current = connecting;
   returningRef.current = returning;
   zoomRef.current = zoom;
   turnIdRef.current = handoffTurnId;
@@ -339,88 +349,123 @@ function BrowserContent() {
     let stopped = false;
     let busy = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const controller = new AbortController();
+    const unmount = new AbortController();
+    screenMissesRef.current = 0;
     setConnecting(true);
+    setNotShowing(false);
     setError(null);
+
+    const applyScreen = (event: BrowserScreenEvent, present: boolean): BrowserScreenStepResult => {
+      const result = browserScreenStep({
+        present,
+        connecting: connectingRef.current,
+        live: liveRef.current,
+        screenMisses: screenMissesRef.current,
+        event,
+      });
+      screenMissesRef.current = result.screenMisses;
+      setLive(result.live);
+      setConnecting(result.connecting);
+      setNotShowing(result.idle);
+      return result;
+    };
+
     const tick = async () => {
       if (stopped || busy) return;
       busy = true;
-      let present = currentBrowserRef.current;
+      const tickAbort = new AbortController();
+      let timedOut = false;
+      const onUnmount = () => tickAbort.abort();
+      unmount.signal.addEventListener('abort', onUnmount);
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        tickAbort.abort();
+      }, BROWSER_TICK_TIMEOUT_MS);
+      let delay = 1000;
       try {
-        const answer = await api.getCurrentBrowser(controller.signal);
-        if (stopped) return;
-        present = answer.currentBrowser ?? null;
-        currentBrowserRef.current = present;
-        setCurrentBrowser(present);
-      } catch (caught) {
-        if (stopped || controller.signal.aborted) return;
-        if (caught instanceof ApiError && caught.status === 404) {
-          present = null;
-          currentBrowserRef.current = null;
-          setCurrentBrowser(null);
-          setLive(false);
-          setConnecting(false);
-          setFrameUri(null);
-          setError(browserFailureMessage({ status: 404 }));
-          timer = setTimeout(() => {
-            busy = false;
-            void tick();
-          }, 4000);
-          return;
+        let present = currentBrowserRef.current !== null;
+        try {
+          const answer = await api.getCurrentBrowser(tickAbort.signal);
+          if (stopped) return;
+          present = answer.currentBrowser != null;
+          currentBrowserRef.current = answer.currentBrowser ?? null;
+          setCurrentBrowser(answer.currentBrowser ?? null);
+        } catch (caught) {
+          if (stopped) return;
+          if (timedOut) {
+            // The PC did not answer in time: count it as a screen miss.
+            const result = applyScreen('timeout', present);
+            delay = result.idle ? BROWSER_IDLE_POLL_MS : 1000;
+            if (result.idle) setError(null);
+            return;
+          }
+          if (caught instanceof ApiError && caught.status === 404) {
+            present = false;
+            currentBrowserRef.current = null;
+            setCurrentBrowser(null);
+            setLive(false);
+            setConnecting(false);
+            setNotShowing(false);
+            setFrameUri(null);
+            screenMissesRef.current = 0;
+            setError(browserFailureMessage({ status: 404 }));
+            delay = 4000;
+            return;
+          }
+          // Keep the last presence; the screen call below reports the same network fault.
         }
-        // Keep the last presence; the screen call below reports the same network fault.
-      }
-      try {
-        const screen = await api.getBrowserScreen(controller.signal);
-        if (stopped) return;
-        setFrameUri(`data:${screen.type};base64,${screen.base64}`);
-        setLive(true);
-        setConnecting(false);
-        setReconnecting(false);
-        setPaused(false);
-        setError(null);
-      } catch (caught) {
-        if (stopped || controller.signal.aborted) return;
-        setLive(false);
-        if (caught instanceof ApiError) {
-          if (caught.kind === 'not_reachable') {
+        try {
+          const screen = await api.getBrowserScreen(tickAbort.signal);
+          if (stopped) return;
+          setFrameUri(`data:${screen.type};base64,${screen.base64}`);
+          const result = applyScreen('frame', present);
+          delay = result.idle ? BROWSER_IDLE_POLL_MS : 1000;
+          setReconnecting(false);
+          setPaused(false);
+          setError(null);
+        } catch (caught) {
+          if (stopped) return;
+          if (timedOut || (caught instanceof ApiError && caught.status === 404)) {
+            const result = applyScreen(timedOut ? 'timeout' : 'missing', present);
+            setPaused(false);
+            setReconnecting(false);
+            setFrameUri(null);
+            // After the wait, or at once with no browser open, stop saying
+            // "Connecting…" and keep polling calmly for a page.
+            if (result.idle) setError(null);
+            delay = result.idle ? BROWSER_IDLE_POLL_MS : 1000;
+          } else if (caught instanceof ApiError && caught.kind === 'not_reachable') {
+            applyScreen('error', present);
             setReconnecting(true);
             setError(browserFailureMessage({ notReachable: true }));
-          } else if (caught.status === 423) {
+          } else if (caught instanceof ApiError && caught.status === 423) {
+            applyScreen('error', present);
             setPaused(true);
             setReconnecting(false);
             setFrameUri(null);
             setError(null);
-          } else if (caught.status === 404) {
-            setPaused(false);
-            setReconnecting(false);
-            setFrameUri(null);
-            if (!present) setError(null);
           } else {
+            applyScreen('error', present);
             setReconnecting(false);
             setError(failureWords(caught));
           }
-        } else {
-          setReconnecting(true);
-          setError(failureWords(caught));
         }
-        if (!present) setConnecting(false);
       } finally {
+        clearTimeout(timeout);
+        unmount.signal.removeEventListener('abort', onUnmount);
         if (!stopped) {
-          timer = setTimeout(() => {
-            busy = false;
-            void tick();
-          }, 1000);
+          busy = false;
+          timer = setTimeout(() => void tick(), delay);
         }
       }
     };
     void tick();
     return () => {
       stopped = true;
-      controller.abort();
+      unmount.abort();
       if (timer) clearTimeout(timer);
     };
-  }, [api, handoffTurnId, active]);
+  }, [api, handoffTurnId, active, screenRetry]);
 
   // --- Leaving the page or the app closes the stream and clears control ----
   useEffect(() => {
@@ -428,6 +473,7 @@ function BrowserContent() {
     setControl(false);
     setLive(false);
     setConnecting(false);
+    setNotShowing(false);
     setReconnecting(false);
     setPaused(false);
     setFrameUri(null);
@@ -439,6 +485,7 @@ function BrowserContent() {
     setSavedLogin(false);
     setDoneTurnId(null);
     setFailures(0);
+    screenMissesRef.current = 0;
     setError(null);
     queueRef.current.length = 0;
     return undefined;
@@ -675,6 +722,7 @@ function BrowserContent() {
     reconnecting,
     unavailable,
     paused,
+    notShowing,
   });
   const presence = browserPresence({
     currentBrowser,
@@ -909,11 +957,26 @@ function BrowserContent() {
               <Button label="Take control" disabled={!live || returning} onPress={takeControl} />
             )
           ) : (
-            <Text style={{ ...tokens.type.caption, color: colors.inkMuted, textAlign: 'center' }}>
-              {presence === 'using' || stateLine !== 'Nothing open'
-                ? 'My Agent is using the browser. You can look at the page here.'
-                : 'The browser opens here when My Agent uses it.'}
-            </Text>
+            <>
+              {notShowing ? (
+                <Button
+                  label="Try again"
+                  variant="outline"
+                  onPress={() => {
+                    screenMissesRef.current = 0;
+                    setConnecting(true);
+                    setNotShowing(false);
+                    setError(null);
+                    setScreenRetry((value) => value + 1);
+                  }}
+                />
+              ) : null}
+              <Text style={{ ...tokens.type.caption, color: colors.inkMuted, textAlign: 'center' }}>
+                {presence === 'using' || stateLine !== 'Nothing open'
+                  ? 'My Agent is using the browser. You can look at the page here.'
+                  : 'The browser opens here when My Agent uses it.'}
+              </Text>
+            </>
           )}
         </View>
       </KeyboardAvoider>

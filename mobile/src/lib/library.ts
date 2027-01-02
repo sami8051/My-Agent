@@ -2,6 +2,7 @@
 // mark until opened, pinned entries, and how a row shows its preview.
 
 import type { ArtifactEntry } from '../api/types.ts';
+import type { MediaJob } from './make.ts';
 import { localDateKey } from './reminders-plan.ts';
 import { formatRelative } from './format.ts';
 import { filePreviewKind } from './files.ts';
@@ -140,6 +141,74 @@ export function withoutChanged<T extends { id: string }>(
   if (!unfiltered) return [...entries];
   const hide = new Set(changedIds);
   return entries.filter((entry) => !hide.has(entry.id));
+}
+
+/** Body of every delete question in the Library: the file is gone for good. */
+export const DELETE_FILE_BODY = 'This removes the file from your PC. This cannot be undone.';
+
+export interface DeleteQuestion {
+  title: string;
+  body: string;
+  cancelLabel: string;
+  deleteLabel: string;
+}
+
+/** One question before deleting a library file, named by its title. */
+export function deleteArtifactQuestion(title: string): DeleteQuestion {
+  const safe = (title || '').trim() || 'this file';
+  return {
+    title: `Delete ${safe}?`,
+    body: DELETE_FILE_BODY,
+    cancelLabel: 'Cancel',
+    deleteLabel: 'Delete',
+  };
+}
+
+/** One question before deleting a made picture or video. */
+export function deleteMediaQuestion(kind: 'picture' | 'video'): DeleteQuestion {
+  return {
+    title: kind === 'video' ? 'Delete this video?' : 'Delete this picture?',
+    body: DELETE_FILE_BODY,
+    cancelLabel: 'Cancel',
+    deleteLabel: 'Delete',
+  };
+}
+
+/**
+ * The id that DELETE /api/artifacts/:id expects: the artifact's own id, the
+ * same id the artifact screen deletes with, not the list entry id.
+ */
+export function artifactDeleteId(entry: Pick<ArtifactEntry, 'artifact'>): string {
+  return entry.artifact.id;
+}
+
+/** Drops one library entry (by entry id or artifact id) from the shown list. */
+export function removeArtifactEntry(entries: readonly ArtifactEntry[], id: string): ArtifactEntry[] {
+  return entries.filter((entry) => entry.id !== id && entry.artifact.id !== id);
+}
+
+/** Removes one id from the pinned list; the order of the rest stays the same. */
+export function removePinnedId(pinned: readonly string[], id: string): string[] {
+  return pinned.filter((value) => value !== id);
+}
+
+/**
+ * Drops one media file from the media jobs after a delete. A job that loses
+ * its last file is removed; a job that never held the file is left untouched,
+ * so a running job with no files yet keeps its place.
+ */
+export function removeMediaFileFromJobs(jobs: readonly MediaJob[], fileId: string): MediaJob[] {
+  const result: MediaJob[] = [];
+  for (const job of jobs) {
+    const files = job.files ?? [];
+    if (!files.some((file) => file.id === fileId)) {
+      result.push(job);
+      continue;
+    }
+    const remaining = files.filter((file) => file.id !== fileId);
+    if (remaining.length > 0) result.push({ ...job, files: remaining });
+  }
+  return result;
 }
 
 /** First lines of a text document, used under the preview card. */
