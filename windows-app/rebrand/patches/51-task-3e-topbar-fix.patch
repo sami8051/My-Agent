@@ -1,0 +1,81 @@
+diff --git a/src/web/components/bots.css b/src/web/components/bots.css
+index 77d2570..6243d6d 100644
+--- a/src/web/components/bots.css
++++ b/src/web/components/bots.css
+@@ -74,7 +74,7 @@
+ }
+ :root[data-desktop='true'] .sidebar {
+   z-index: 22;
+-  padding-top: calc(var(--desktop-titlebar-height) + 4px);
++  padding-top: calc(var(--desktop-titlebar-height) + 8px);
+ }
+ .bot-nav {
+   display: flex;
+@@ -159,11 +159,10 @@
+ }
+ @media (min-width: 761px) {
+   :root[data-desktop='true'] .sidebar:not(.sidebar-rail) .bot-top {
+-    position: absolute;
+-    top: 8px;
+-    right: 16px;
+-    margin: 0;
+-    padding: 0;
++    position: static;
++    justify-content: flex-end;
++    margin: 0 0 4px;
++    padding: 0 4px 0 0;
+     -webkit-app-region: no-drag;
+   }
+ }
+@@ -368,9 +367,24 @@
+ .chat-top-tools:empty {
+   display: none;
+ }
+-:root[data-desktop='true'] .chat-top {
+-  top: 8px;
+-  z-index: 21;
++:root[data-desktop='true'] :is(.chat-route, .bot-chat-route) > .chat-top {
++  position: relative;
++  inset: auto;
++  flex: none;
++  height: 56px;
++  padding: 6px calc(16px + var(--window-controls-width, 140px)) 6px 16px;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  background: var(--color-bg-page);
++  border-bottom: 1px solid var(--color-border-secondary);
++  pointer-events: auto;
++  -webkit-app-region: drag;
++}
++:root[data-desktop='true'] .chat-top-tools {
++  top: 50%;
++  right: calc(16px + var(--window-controls-width, 140px));
++  transform: translateY(-50%);
+ }
+ :root[data-desktop='true'] :is(.chat-pill, .chat-top-tools) {
+   -webkit-app-region: no-drag;
+@@ -380,7 +394,8 @@
+   mask-image: linear-gradient(to bottom, transparent 0, black 40px);
+ }
+ :root[data-desktop='true'] .chat-surface .chat-page .conversation-scroll {
+-  padding-top: 66px;
++  padding-top: 16px;
++  mask-image: none;
+ }
+ .bot-panel {
+   font-size: 14px;
+diff --git a/vite.config.ts b/vite.config.ts
+index e4ae6a7..89207d3 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -140,7 +140,8 @@ function startupAssets(): Plugin {
+       // Task 2E: +1 KB for the bulk delete bar and the result line.
+       // Task 2J: +2 KB for the My Agent clay logo character.
+       // Task 2K: +4 KB for the opened app view bar and error panel.
+-      await measure('chat', files, 1_814_000, 513_000);
++      // Task 3E: +2 KB raw and +2 KB Brotli for the non-overlapping desktop chat top bar.
++      await measure('chat', files, 1_816_000, 515_000);
+       const analytics = chunks.find((chunk) =>
+         /[\\/]web[\\/]lib[\\/]analytics-client\.ts$/.test(chunk.facadeModuleId ?? ''),
+       );
