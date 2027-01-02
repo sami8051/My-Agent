@@ -99,6 +99,20 @@ import type {
   VaultListEntry,
   VaultLoginInput,
   VaultLoginUpdate,
+  LcEvalChecks,
+  LcEvalRun,
+  LcMemoryInput,
+  LcMemoryItem,
+  LcMemoryLayer,
+  LcMiddlewareRule,
+  LcRagDoc,
+  LcRagDocInput,
+  LcRagHit,
+  LcResumeInput,
+  LcTrace,
+  LcTraceWithSpans,
+  LcWorkflow,
+  LcWorkflowRun,
 } from './types';
 import { serverUrlFor } from '../lib/address.ts';
 import type { BrowserHandoffInput } from '../lib/browser.ts';
@@ -2564,6 +2578,196 @@ export class ApiClient {
       },
     );
   }
+
+  // --- Agent Studio: local LangChain/LangGraph engine (TASK-LC-WAVE2-MOBILE) ---
+  // myAppsTimed adds /my-apps/api, so /lc/... reaches <server>/my-apps/api/lc/...
+
+  /** GET /lc/workflows: workflows of this profile, newest first. */
+  async listLcWorkflows(signal?: AbortSignal): Promise<LcWorkflow[]> {
+    const raw = await this.myAppsTimed<{ workflows?: LcWorkflow[] }>('/lc/workflows', { signal });
+    return Array.isArray(raw?.workflows) ? raw.workflows : [];
+  }
+
+  /** POST /lc/workflows/:id/run: starts one workflow run with an optional initial state. */
+  async runLcWorkflow(id: string, initialState?: Record<string, unknown>): Promise<LcWorkflowRun> {
+    const raw = await this.myAppsTimed<{ run?: LcWorkflowRun }>(
+      `/lc/workflows/${encodeURIComponent(id)}/run`,
+      { method: 'POST', body: { initialState: initialState ?? {} } },
+    );
+    const run = lcRunFrom(raw);
+    if (!run) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return run;
+  }
+
+  /** GET /lc/runs: recent runs of this profile, newest first. */
+  async listLcRuns(signal?: AbortSignal): Promise<LcWorkflowRun[]> {
+    const raw = await this.myAppsTimed<{ runs?: LcWorkflowRun[] }>('/lc/runs', { signal });
+    return Array.isArray(raw?.runs) ? raw.runs : [];
+  }
+
+  /** GET /lc/runs/:runId: one run with its checkpoints. */
+  async getLcRun(runId: string, signal?: AbortSignal): Promise<LcWorkflowRun> {
+    const raw = await this.myAppsTimed<{ run?: LcWorkflowRun }>(
+      `/lc/runs/${encodeURIComponent(runId)}`,
+      { signal },
+    );
+    const run = lcRunFrom(raw);
+    if (!run) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return run;
+  }
+
+  /** POST /lc/runs/:runId/resume: approves or denies a paused run and continues it. */
+  async resumeLcRun(runId: string, body: LcResumeInput): Promise<LcWorkflowRun> {
+    const raw = await this.myAppsTimed<{ run?: LcWorkflowRun }>(
+      `/lc/runs/${encodeURIComponent(runId)}/resume`,
+      { method: 'POST', body },
+    );
+    const run = lcRunFrom(raw);
+    if (!run) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return run;
+  }
+
+  /** POST /lc/runs/:runId/rewind: branches a run from one completed checkpoint. */
+  async rewindLcRun(runId: string, checkpointId: string): Promise<LcWorkflowRun> {
+    const raw = await this.myAppsTimed<{ run?: LcWorkflowRun }>(
+      `/lc/runs/${encodeURIComponent(runId)}/rewind`,
+      { method: 'POST', body: { checkpointId } },
+    );
+    const run = lcRunFrom(raw);
+    if (!run) throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    return run;
+  }
+
+  /** GET /lc/memory: memories of this profile, optionally for one layer. */
+  async listLcMemories(layer?: LcMemoryLayer, signal?: AbortSignal): Promise<LcMemoryItem[]> {
+    const query = layer ? `?layer=${encodeURIComponent(layer)}` : '';
+    const raw = await this.myAppsTimed<{ memories?: LcMemoryItem[] }>(`/lc/memory${query}`, { signal });
+    return Array.isArray(raw?.memories) ? raw.memories : [];
+  }
+
+  /** POST /lc/memory: adds or updates one memory item. */
+  async putLcMemory(input: LcMemoryInput): Promise<LcMemoryItem> {
+    const raw = await this.myAppsTimed<{ memory?: LcMemoryItem }>('/lc/memory', {
+      method: 'POST',
+      body: input,
+    });
+    if (!raw?.memory || typeof raw.memory !== 'object') {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    return raw.memory;
+  }
+
+  /** POST /lc/memory/recall: searches memories by text in the chosen layers. */
+  async recallLcMemories(
+    query: string,
+    layers?: LcMemoryLayer[],
+    signal?: AbortSignal,
+  ): Promise<LcMemoryItem[]> {
+    const body: { query: string; layers?: LcMemoryLayer[] } = { query };
+    if (layers && layers.length > 0) body.layers = layers;
+    const raw = await this.myAppsTimed<{ memories?: LcMemoryItem[] }>('/lc/memory/recall', {
+      method: 'POST',
+      body,
+      signal,
+    });
+    return Array.isArray(raw?.memories) ? raw.memories : [];
+  }
+
+  /** DELETE /lc/memory/:id: removes one memory item. */
+  deleteLcMemory(id: string): Promise<{ ok: boolean; id: string }> {
+    return this.myAppsTimed(`/lc/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  /** GET /lc/rag/docs: indexed knowledge documents, newest first. */
+  async listLcRagDocs(signal?: AbortSignal): Promise<LcRagDoc[]> {
+    const raw = await this.myAppsTimed<{ documents?: LcRagDoc[] }>('/lc/rag/docs', { signal });
+    return Array.isArray(raw?.documents) ? raw.documents : [];
+  }
+
+  /** POST /lc/rag/docs: indexes one document or text note. */
+  async indexLcRagDoc(input: LcRagDocInput): Promise<LcRagDoc> {
+    const raw = await this.myAppsTimed<{ document?: LcRagDoc }>('/lc/rag/docs', {
+      method: 'POST',
+      body: input,
+    });
+    if (!raw?.document || typeof raw.document !== 'object') {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    return raw.document;
+  }
+
+  /** POST /lc/rag/retrieve: ranked excerpts with citations for one query. */
+  async retrieveLcRag(query: string, topK?: number, signal?: AbortSignal): Promise<LcRagHit[]> {
+    const body: { query: string; topK?: number } = { query };
+    if (topK !== undefined) body.topK = topK;
+    const raw = await this.myAppsTimed<{ results?: LcRagHit[] }>('/lc/rag/retrieve', {
+      method: 'POST',
+      body,
+      signal,
+    });
+    return Array.isArray(raw?.results) ? raw.results : [];
+  }
+
+  /** DELETE /lc/rag/docs/:id: removes one document and its chunks. */
+  deleteLcRagDoc(id: string): Promise<{ ok: boolean; docId: string; deleted: boolean }> {
+    return this.myAppsTimed(`/lc/rag/docs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  /** GET /lc/middleware: middleware rules ordered by priority. */
+  async listLcMiddleware(signal?: AbortSignal): Promise<LcMiddlewareRule[]> {
+    const raw = await this.myAppsTimed<{ rules?: LcMiddlewareRule[] }>('/lc/middleware', { signal });
+    return Array.isArray(raw?.rules) ? raw.rules : [];
+  }
+
+  /** PATCH /lc/middleware/:id: turns one middleware rule on or off. */
+  async toggleLcMiddleware(id: string, enabled: boolean): Promise<LcMiddlewareRule> {
+    const raw = await this.myAppsTimed<{ rule?: LcMiddlewareRule }>(
+      `/lc/middleware/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: { enabled } },
+    );
+    if (!raw?.rule || typeof raw.rule !== 'object') {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    return raw.rule;
+  }
+
+  /** GET /lc/traces: recent local traces with span counts, newest first. */
+  async listLcTraces(signal?: AbortSignal): Promise<LcTrace[]> {
+    const raw = await this.myAppsTimed<{ traces?: LcTrace[] }>('/lc/traces', { signal });
+    return Array.isArray(raw?.traces) ? raw.traces : [];
+  }
+
+  /** GET /lc/traces/:id: one trace with its ordered spans. */
+  async getLcTrace(id: string, signal?: AbortSignal): Promise<LcTraceWithSpans> {
+    const raw = await this.myAppsTimed<{ trace?: LcTrace; spans?: unknown }>(
+      `/lc/traces/${encodeURIComponent(id)}`,
+      { signal },
+    );
+    if (!raw?.trace || typeof raw.trace !== 'object') {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    const spans = Array.isArray(raw.spans) ? (raw.spans as LcTraceWithSpans['spans']) : [];
+    return { ...raw.trace, spans };
+  }
+
+  /** POST /lc/traces/:id/eval: runs deterministic checks against one trace. */
+  async evalLcTrace(id: string, checks: LcEvalChecks): Promise<LcEvalRun> {
+    const raw = await this.myAppsTimed<{ evaluation?: LcEvalRun }>(
+      `/lc/traces/${encodeURIComponent(id)}/eval`,
+      { method: 'POST', body: { checks } },
+    );
+    if (!raw?.evaluation || typeof raw.evaluation !== 'object') {
+      throw new MyAppsError('http', MY_APPS_BAD_ANSWER_MESSAGE);
+    }
+    return raw.evaluation;
+  }
+}
+
+/** Reads the run object from a My apps answer, or null when it is missing. */
+function lcRunFrom(raw: unknown): LcWorkflowRun | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const run = (raw as { run?: unknown }).run;
+  return run && typeof run === 'object' ? (run as LcWorkflowRun) : null;
 }
 
 /** Path of one saved login's site icon on the PC. */

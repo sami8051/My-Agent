@@ -67,7 +67,7 @@ import { splitMentions } from '../lib/text-extras';
 import { planMessageMenu, softCutOpacities } from '../lib/message-menu';
 import { SWIPE_REPLY_DP, isSwipeToReply, swipeStartsReply, swipeTranslate } from '../lib/swipe-reply';
 import { isSidewaysTouch, noteSidewaysTouch } from '../lib/sideways-scroll';
-import { parseSignInLink, type SignInLink } from '../lib/signin';
+import { parseSignInLink, resolveSignInLink, type SignInLink } from '../lib/signin';
 import { askReasonText, trustCheckText } from '../lib/trust';
 import {
   approvalAction,
@@ -916,11 +916,12 @@ function ReplyQuote({ role, text }: { role: string; text: string }) {
 // Sign-in link card: a short label (optional) followed by one link, nothing else
 // ---------------------------------------------------------------------------
 
-function SignInCard({ link }: { link: SignInLink }) {
+function SignInCard({ link, serverUrl }: { link: SignInLink; serverUrl: string | null }) {
   const { colors } = useTheme();
-  let host = link.url;
+  const resolvedUrl = resolveSignInLink(link.url, serverUrl);
+  let host = resolvedUrl;
   try {
-    host = new URL(link.url).host;
+    host = new URL(resolvedUrl).host;
   } catch {
     // Keep the raw address when it cannot be parsed.
   }
@@ -950,7 +951,7 @@ function SignInCard({ link }: { link: SignInLink }) {
       <Caption>{host}</Caption>
       <Button
         label="Open sign-in link"
-        onPress={() => void openServerLink(link.url)}
+        onPress={() => void openServerLink(resolvedUrl)}
         accessibilityHint="Opens the sign-in page in your browser"
       />
     </View>
@@ -1313,7 +1314,7 @@ export const MessageItem = React.memo(function MessageItem({
             direction={dir}
           />
         ) : link ? (
-          <SignInCard link={link} />
+          <SignInCard link={link} serverUrl={serverUrl} />
         ) : (
           shownText ? <Markdown text={shownText} pictureContext={pictureContext} onPicturePress={openChatPicture} /> : null
         )

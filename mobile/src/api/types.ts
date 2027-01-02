@@ -1633,3 +1633,246 @@ export interface VaultActivity {
   entries: VaultActivityEntry[];
   next?: { at: string; id: string };
 }
+
+// ---------------------------------------------------------------------------
+// Agent Studio: local LangChain/LangGraph engine (TASK-LC-WAVE2-MOBILE)
+// ---------------------------------------------------------------------------
+
+export type LcMemoryLayer = 'semantic' | 'episodic' | 'procedural';
+
+export type LcRunStatus =
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'cancelled'
+  | 'failed'
+  | 'rewound';
+
+export interface LcWorkflowNode {
+  id: string;
+  kind: string;
+  config?: Record<string, unknown>;
+  requiresApproval?: boolean;
+  maxVisits?: number;
+  [key: string]: unknown;
+}
+
+export interface LcWorkflowEdge {
+  from: string;
+  to?: string | null;
+  [key: string]: unknown;
+}
+
+export interface LcWorkflow {
+  id: string;
+  profileId?: string;
+  name: string;
+  description: string;
+  entryNode: string;
+  nodes: LcWorkflowNode[];
+  edges: LcWorkflowEdge[];
+  maxSteps: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface LcRunInterruptPayload {
+  nodeId?: string;
+  kind?: string;
+  requiresApproval?: boolean;
+  message?: string;
+  toolName?: string;
+  args?: unknown;
+  toolCallHash?: string;
+  config?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface LcCheckpoint {
+  id: string;
+  runId: string;
+  profileId?: string;
+  stepIndex: number;
+  nodeId: string;
+  state: Record<string, unknown>;
+  status: string;
+  createdAtMs: number;
+}
+
+export interface LcWorkflowRun {
+  id: string;
+  profileId?: string;
+  workflowId: string;
+  status: LcRunStatus | string;
+  entryNode: string;
+  currentNodeId: string | null;
+  pendingNodeId: string | null;
+  interruptPayload: LcRunInterruptPayload | null;
+  state: Record<string, unknown>;
+  stepCount: number;
+  rewindCount: number;
+  traceId: string | null;
+  error: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  finishedAtMs: number | null;
+  checkpoints?: LcCheckpoint[];
+}
+
+export interface LcResumeInput {
+  approved: boolean;
+  note?: string;
+  statePatch?: Record<string, unknown>;
+}
+
+export interface LcMemoryItem {
+  id: string;
+  profileId?: string;
+  layer: LcMemoryLayer;
+  namespace: string;
+  key: string;
+  content: string;
+  tags: string[];
+  confidence: number;
+  sourceRunId: string | null;
+  accessCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastAccessedAtMs: number | null;
+}
+
+export interface LcMemoryInput {
+  id?: string;
+  layer: LcMemoryLayer;
+  namespace?: string;
+  key: string;
+  content: string;
+  tags?: string[];
+  confidence?: number;
+  sourceRunId?: string;
+}
+
+export interface LcRagDoc {
+  id: string;
+  profileId?: string;
+  title: string;
+  sourceType: string;
+  sourceRef: string | null;
+  contentBytes: number;
+  chunkSize: number;
+  chunkOverlap: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  chunkCount?: number;
+}
+
+export interface LcRagDocInput {
+  docId?: string;
+  title: string;
+  sourceType?: string;
+  sourceRef?: string;
+  content: string;
+  chunkSize?: number;
+  chunkOverlap?: number;
+}
+
+export interface LcRagHit {
+  docId: string;
+  title: string;
+  sourceType: string;
+  sourceRef: string | null;
+  chunkIndex: number;
+  heading: string;
+  score: number;
+  grade: string;
+  excerpt: string;
+}
+
+export type LcMiddlewareKind =
+  | 'retry'
+  | 'rate_limit'
+  | 'pii_redact'
+  | 'approval_gate'
+  | 'cost_cap'
+  | 'context_trim';
+
+export interface LcMiddlewareRule {
+  id: string;
+  profileId?: string;
+  kind: LcMiddlewareKind | string;
+  name: string;
+  priority: number;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface LcTraceSpan {
+  id: string;
+  traceId: string;
+  profileId?: string;
+  parentSpanId: string | null;
+  name: string;
+  kind: string;
+  status: string;
+  input: unknown;
+  output: unknown;
+  metadata: Record<string, unknown>;
+  costUsd: number;
+  durationMs: number | null;
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  seq: number;
+}
+
+export interface LcTrace {
+  id: string;
+  profileId?: string;
+  name: string;
+  kind: string;
+  status: string;
+  input: unknown;
+  output: unknown;
+  summary: unknown;
+  metadata: Record<string, unknown>;
+  runId: string | null;
+  costUsd: number;
+  durationMs: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  finishedAtMs: number | null;
+  spanCount?: number;
+}
+
+export interface LcTraceWithSpans extends LcTrace {
+  spans: LcTraceSpan[];
+}
+
+export interface LcEvalCheckResult {
+  name: string;
+  passed: boolean;
+  expected?: unknown;
+  actual?: unknown;
+  detail?: string;
+}
+
+export interface LcEvalRun {
+  id: string;
+  profileId?: string;
+  traceId: string;
+  score: number;
+  passed: boolean;
+  checks: LcEvalCheckResult[];
+  allPassed: boolean;
+  createdAtMs: number;
+}
+
+export interface LcEvalChecks {
+  maxDurationMs?: number;
+  maxCostUsd?: number;
+  mustCallTools?: string[];
+  forbidTools?: string[];
+  outputContains?: string | string[];
+  minRagCitations?: number;
+}

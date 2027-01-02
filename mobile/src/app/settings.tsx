@@ -3,6 +3,7 @@ import { AppState, Pressable, ScrollView, Switch, Text, View } from 'react-nativ
 import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Constants from 'expo-constants';
+import { ChevronRight } from 'lucide-react-native';
 
 import {
   Button,
@@ -41,7 +42,7 @@ import {
   type MyAgentAbout,
 } from '../lib/myagent-about';
 import { useTheme } from '../theme/ThemeProvider';
-import { hairline, spacing, type as typeScale } from '../theme/tokens';
+import { hairline, spacing, touchTarget, type as typeScale } from '../theme/tokens';
 import {
   getNotificationPermissionInfo,
   loadNotificationSettings,
@@ -624,6 +625,32 @@ function SettingsContent() {
               accessibilityHint="Opens shared spaces and per-phone profiles"
             />
           </View>
+        </View>
+
+        <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>
+          <Heading>Agent tools</Heading>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Agent Studio"
+            accessibilityHint="Opens workflows, 3-layer memory, knowledge search and traces"
+            onPress={() => router.push('/agent-studio')}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.md,
+              minHeight: touchTarget,
+              paddingVertical: spacing.xs,
+              opacity: pressed ? 0.7 : 1,
+            })}
+          >
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ ...typeScale.message, color: colors.ink }}>Agent Studio</Text>
+              <Text style={{ ...typeScale.caption, color: colors.inkMuted }}>
+                Workflows, 3-layer memory, knowledge search and traces
+              </Text>
+            </View>
+            <ChevronRight size={22} color={colors.inkMuted} strokeWidth={1.75} />
+          </Pressable>
         </View>
 
         <View style={{ gap: spacing.sm, borderTopWidth: hairline, borderColor: colors.line, paddingTop: spacing.lg }}>

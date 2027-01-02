@@ -563,6 +563,42 @@ export function OfflineBar({ onRetry }: { onRetry: () => void }) {
 }
 
 // ---------------------------------------------------------------------------
+// Card
+// ---------------------------------------------------------------------------
+
+/** A calm rounded card around one group of related content. */
+export function Card({
+  children,
+  style,
+  accessibilityLabel,
+}: {
+  children: React.ReactNode;
+  style?: StyleProp<ViewStyle>;
+  accessibilityLabel?: string;
+}) {
+  const { colors } = useTheme();
+  return (
+    <View
+      accessible={accessibilityLabel ? true : undefined}
+      accessibilityLabel={accessibilityLabel}
+      style={[
+        {
+          borderWidth: hairline,
+          borderColor: colors.line,
+          borderRadius: radii.card,
+          backgroundColor: colors.surface,
+          padding: spacing.md,
+          gap: spacing.sm,
+        },
+        style,
+      ]}
+    >
+      {children}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Sheet (bottom modal)
 // ---------------------------------------------------------------------------
 

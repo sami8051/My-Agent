@@ -57,3 +57,44 @@ export function parseSignInLink(text: string): SignInLink | null {
   }
   return parsed;
 }
+
+/**
+ * Rewrites a PC loopback sign-in link to the owner's connected PC gateway.
+ *
+ * The PC engine sends app connect links as http://127.0.0.1:<port>/api/apps/connect/...
+ * or http://localhost:<port>/api/apps/callback.... The phone cannot open the PC's
+ * loopback address, so the origin becomes the saved server address while the path,
+ * query and hash stay the same. Every other link stays exactly as it was.
+ */
+export function resolveSignInLink(
+  rawUrl: string,
+  serverBaseUrl: string | null | undefined,
+): string {
+  const raw = (rawUrl ?? '').trim();
+  if (!raw) return rawUrl;
+  const base = typeof serverBaseUrl === 'string' ? serverBaseUrl.trim().replace(/\/+$/, '') : '';
+  if (!base) return rawUrl;
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(base);
+  } catch {
+    return rawUrl;
+  }
+  if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') return rawUrl;
+
+  let target: URL;
+  try {
+    // Accept a loopback address written without its http scheme.
+    const candidate = /^(127\.0\.0\.1|localhost)(?::\d+)?(?:[/?#]|$)/i.test(raw) ? `http://${raw}` : raw;
+    target = new URL(candidate);
+  } catch {
+    return rawUrl;
+  }
+  if (target.protocol !== 'http:') return rawUrl;
+  const host = target.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost') return rawUrl;
+  const isConnect = target.pathname.startsWith('/api/apps/connect/');
+  const isCallback = target.pathname === '/api/apps/callback' || target.pathname.startsWith('/api/apps/callback/');
+  if (!isConnect && !isCallback) return rawUrl;
+  return `${base}${target.pathname}${target.search}${target.hash}`;
+}
