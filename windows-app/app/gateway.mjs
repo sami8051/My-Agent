@@ -56,6 +56,12 @@ const HEADER_NAME_PATTERN = /^[a-z0-9-]{1,64}$/i;
 // paths, and the service protects them itself (state value, no names).
 const BROWSER_APP_OPEN_PATH = /^\/my-apps\/open\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BROWSER_APP_CALLBACK_PATH = '/my-apps/openrouter/callback';
+// TASK-3H: browser OAuth connect pages of the local engine (an app or MCP
+// connection). They are GET only, exact paths, and protect themselves with a
+// one-time capability or state value. Only the local engine key is added; the
+// browser key never goes in and the engine key never comes back.
+const BROWSER_ENGINE_CONNECT_PATH = /^\/api\/apps\/connect\/[A-Za-z0-9._~-]{8,256}$/;
+const BROWSER_ENGINE_CALLBACK_PATH = '/api/apps/callback';
 
 /**
  * Parse an address and key from a provider callback result.
@@ -189,6 +195,17 @@ function isBrowserAppPath(parsed) {
 }
 
 /**
+ * True only for the engine's two browser OAuth paths, with no encoding at all.
+ * The query string may be present: checkPath keeps it out of both paths.
+ * @param {{ rawPath: string, decodedPath: string }} parsed
+ */
+function isBrowserEnginePath(parsed) {
+  if (parsed.rawPath !== parsed.decodedPath) return false;
+  if (parsed.decodedPath === BROWSER_ENGINE_CALLBACK_PATH) return true;
+  return BROWSER_ENGINE_CONNECT_PATH.test(parsed.decodedPath);
+}
+
+/**
  * Build headers for the upstream request. Removes Origin, Cookie, Authorization
  * from the phone, all X-Forwarded-* and x-nod-* headers from outside, and puts
  * the upstream service's own key and host in place. The key goes only in the
@@ -235,6 +252,8 @@ function downstreamResponseHeaders(proxyRes) {
     if (value === undefined) continue;
     if (HOP_BY_HOP.has(name) || namedByConnection.has(name)) continue;
     if (name.startsWith('proxy-')) continue;
+    // A service key must never come back to a phone or a browser.
+    if (name === 'x-nod-desktop-token' || name === 'authorization') continue;
     headers[name] = value;
     count += 1;
     if (count > MAX_UPSTREAM_RESPONSE_HEADERS) break;
@@ -612,15 +631,18 @@ export async function startGateway({
 
     const parsedUrl = checkPath(req.url ?? '/');
     const browserPath = req.method === 'GET' && parsedUrl !== null && isBrowserAppPath(parsedUrl);
+    const browserEnginePath =
+      req.method === 'GET' && parsedUrl !== null && isBrowserEnginePath(parsedUrl);
+    const browserRequest = browserPath || browserEnginePath;
     const token = bearerToken(req.headers.authorization);
-    if (!browserPath && (token === null || token === '')) {
+    if (!browserRequest && (token === null || token === '')) {
       req.resume();
       sendText(res, 401, 'Missing access key.');
       return;
     }
 
     let auth = null;
-    if (!browserPath) {
+    if (!browserRequest) {
       const sender = senderOfRequest(req);
       try {
         auth = phones.authenticate(token, sender);
@@ -660,7 +682,7 @@ export async function startGateway({
     let memberBotIds = new Set();
     let memberProfileId = null;
     let memberBotId = null;
-    if (!browserPath && auth && auth.phone && !isOwnerProfile(auth.phone.profileId)) {
+    if (!browserRequest && auth && auth.phone && !isOwnerProfile(auth.phone.profileId)) {
       memberProfileId = auth.phone.profileId;
       // Missing or invalid profile ids fail closed to 403 (never owner).
       if (
@@ -749,6 +771,7 @@ export async function startGateway({
 
     let destination;
     if (browserPath) destination = 'myApps';
+    else if (browserEnginePath) destination = 'engine';
     else if (memberMode !== null) destination = memberMode === 'member_my_apps' ? 'myApps' : 'engine';
     else if (url.decodedPath.startsWith('/api/')) destination = 'engine';
     else if (url.decodedPath.startsWith('/my-apps/')) destination = 'myApps';
@@ -758,7 +781,7 @@ export async function startGateway({
       return;
     }
 
-    const phoneId = browserPath ? null : auth.phone.id;
+    const phoneId = browserRequest ? null : auth.phone.id;
     if (phoneId !== null) {
       let idsOnSocket = socketPhones.get(socket);
       if (!idsOnSocket) {

@@ -7,6 +7,19 @@ export const MEMBER_SSE_PING = Object.freeze({ type: 'ping' });
 const UUID_SOURCE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const BOT_ROUTE = /^\/api\/bots\/([^/]+)$/;
 const BOT_MESSAGES_ROUTE = /^\/api\/bots\/([^/]+)\/messages$/;
+// TASK-3H: exact member-safe LangChain routes. The id segment is a safe ASCII
+// key (the gateway already refuses any encoded character in /my-apps paths).
+const LC_ID = '[A-Za-z0-9][A-Za-z0-9._~-]{0,119}';
+const LC_WORKFLOW_ID = new RegExp(`^/my-apps/api/lc/workflows/${LC_ID}$`);
+const LC_WORKFLOW_RUN = new RegExp(`^/my-apps/api/lc/workflows/${LC_ID}/run$`);
+const LC_RUN_ID = new RegExp(`^/my-apps/api/lc/runs/${LC_ID}$`);
+const LC_RUN_RESUME = new RegExp(`^/my-apps/api/lc/runs/${LC_ID}/resume$`);
+const LC_RUN_REWIND = new RegExp(`^/my-apps/api/lc/runs/${LC_ID}/rewind$`);
+const LC_MEMORY_ID = new RegExp(`^/my-apps/api/lc/memory/(?!recall$)${LC_ID}$`);
+const LC_RAG_DOC_ID = new RegExp(`^/my-apps/api/lc/rag/docs/${LC_ID}$`);
+const LC_MIDDLEWARE_ID = new RegExp(`^/my-apps/api/lc/middleware/(?!check$)${LC_ID}$`);
+const LC_TRACE_ID = new RegExp(`^/my-apps/api/lc/traces/${LC_ID}$`);
+const LC_TRACE_EVAL = new RegExp(`^/my-apps/api/lc/traces/${LC_ID}/eval$`);
 
 // Exact My apps routes a member phone may call. Each one is profile-scoped:
 // the gateway strips any client profile header and adds the authenticated
@@ -28,6 +41,36 @@ const MEMBER_MY_APPS_ROUTES = Object.freeze([
   ['POST', new RegExp(`^/my-apps/api/media/jobs/${UUID_SOURCE}/(?:confirm|stop|retry)$`, 'i')],
   ['GET', /^\/my-apps\/api\/media\/file\/[^/]+$/],
   ['DELETE', new RegExp(`^/my-apps/api/media/${UUID_SOURCE}$`, 'i')],
+  // TASK-3H: local LangChain/LangGraph engine (workflows, memory, RAG,
+  // guardrails and traces). Each route is profile-scoped by the gateway.
+  ['GET', /^\/my-apps\/api\/lc\/workflows$/],
+  ['POST', /^\/my-apps\/api\/lc\/workflows$/],
+  ['GET', LC_WORKFLOW_ID],
+  ['DELETE', LC_WORKFLOW_ID],
+  ['POST', LC_WORKFLOW_RUN],
+  ['GET', /^\/my-apps\/api\/lc\/runs$/],
+  ['GET', LC_RUN_ID],
+  ['POST', LC_RUN_RESUME],
+  ['POST', LC_RUN_REWIND],
+  ['GET', /^\/my-apps\/api\/lc\/memory$/],
+  ['POST', /^\/my-apps\/api\/lc\/memory$/],
+  ['POST', /^\/my-apps\/api\/lc\/memory\/recall$/],
+  ['PATCH', LC_MEMORY_ID],
+  ['DELETE', LC_MEMORY_ID],
+  ['GET', /^\/my-apps\/api\/lc\/rag\/docs$/],
+  ['POST', /^\/my-apps\/api\/lc\/rag\/docs$/],
+  ['DELETE', LC_RAG_DOC_ID],
+  ['POST', /^\/my-apps\/api\/lc\/rag\/retrieve$/],
+  ['GET', /^\/my-apps\/api\/lc\/middleware$/],
+  ['POST', /^\/my-apps\/api\/lc\/middleware$/],
+  ['PATCH', LC_MIDDLEWARE_ID],
+  ['DELETE', LC_MIDDLEWARE_ID],
+  ['POST', /^\/my-apps\/api\/lc\/middleware\/check$/],
+  ['GET', /^\/my-apps\/api\/lc\/traces$/],
+  ['GET', LC_TRACE_ID],
+  ['DELETE', LC_TRACE_ID],
+  ['POST', LC_TRACE_EVAL],
+  ['GET', /^\/my-apps\/api\/lc\/evals$/],
 ]);
 
 const BOT_FIELDS = Object.freeze(['id', 'name', 'avatar', 'status']);

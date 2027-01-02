@@ -1,0 +1,3093 @@
+diff --git a/desktop/main/main.mjs b/desktop/main/main.mjs
+index 79fb91c..a3fbd4d 100644
+--- a/desktop/main/main.mjs
++++ b/desktop/main/main.mjs
+@@ -116,6 +116,7 @@ import {
+ } from './myagent/quick-bar.mjs';
+ import { runUnifiedSearch, validateSearchQuery } from './myagent/search.mjs';
+ import { getDoneHealthSnapshot } from './myagent/trust-health.mjs';
++import { createLangchainBridge } from './myagent/langchain-bridge.mjs';
+ import {
+   getActivitySnapshot,
+   normalizeRunningTasks,
+@@ -491,6 +492,9 @@ let engine;
+ let engineFailure;
+ let phoneAccess;
+ let phoneAccessStart;
++const langchainBridge = createLangchainBridge({
++  getTarget: () => phoneAccess?.myAppsTarget?.() ?? null,
++});
+ let sharedSync;
+ let phoneChangedBound = false;
+ let myAppViewState;
+@@ -7171,6 +7175,10 @@ else {
+           return { ok: false, message: 'The sentence was not sent to the running task.' };
+         }
+       });
++      ipcMain.handle('myagent:langchain:request', async (event, action, payload) => {
++        if (!isEngine(event)) throw new Error('This action is unavailable.');
++        return langchainBridge.request(action, payload);
++      });
+       ipcMain.handle('myagent:meetings:list', async (event) => {
+         if (!isEngine(event)) throw new Error('This action is unavailable.');
+         try {
+diff --git a/desktop/preload/engine.cjs b/desktop/preload/engine.cjs
+index 44c162f..8fd2da4 100644
+--- a/desktop/preload/engine.cjs
++++ b/desktop/preload/engine.cjs
+@@ -191,6 +191,50 @@ contextBridge.exposeInMainWorld('myAgentDesktop', {
+     stopAll: () => invoke('myagent:activity:stopAll'),
+     steer: (payload) => invoke('myagent:activity:steer', payload),
+   },
++  langchain: {
++    workflows: {
++      list: () => invoke('myagent:langchain:request', 'workflows.list'),
++      run: (workflowId, initialState) =>
++        invoke('myagent:langchain:request', 'workflows.run', { workflowId, initialState }),
++      runs: (options) => invoke('myagent:langchain:request', 'workflows.runs', options ?? {}),
++      getRun: (runId) => invoke('myagent:langchain:request', 'workflows.getRun', { runId }),
++      resume: (runId, options) =>
++        invoke('myagent:langchain:request', 'workflows.resume', { runId, ...(options ?? {}) }),
++      rewind: (runId, checkpointId, options) =>
++        invoke('myagent:langchain:request', 'workflows.rewind', {
++          runId,
++          checkpointId,
++          ...(options ?? {}),
++        }),
++    },
++    memory: {
++      list: (filter) => invoke('myagent:langchain:request', 'memory.list', filter ?? {}),
++      put: (input) => invoke('myagent:langchain:request', 'memory.put', input),
++      recall: (input) => invoke('myagent:langchain:request', 'memory.recall', input),
++      delete: (id) => invoke('myagent:langchain:request', 'memory.delete', { id }),
++    },
++    rag: {
++      list: () => invoke('myagent:langchain:request', 'rag.list'),
++      index: (input) => invoke('myagent:langchain:request', 'rag.index', input),
++      retrieve: (input) => invoke('myagent:langchain:request', 'rag.retrieve', input),
++      delete: (docId) => invoke('myagent:langchain:request', 'rag.delete', { docId }),
++    },
++    middleware: {
++      list: () => invoke('myagent:langchain:request', 'middleware.list'),
++      create: (input) => invoke('myagent:langchain:request', 'middleware.create', input),
++      update: (id, patch) => invoke('myagent:langchain:request', 'middleware.update', { id, patch }),
++      delete: (id) => invoke('myagent:langchain:request', 'middleware.delete', { id }),
++      check: (input) => invoke('myagent:langchain:request', 'middleware.check', input),
++    },
++    traces: {
++      list: (options) => invoke('myagent:langchain:request', 'traces.list', options ?? {}),
++      get: (traceId) => invoke('myagent:langchain:request', 'traces.get', { traceId }),
++      evaluate: (traceId, checks) =>
++        invoke('myagent:langchain:request', 'traces.evaluate', { traceId, checks }),
++      delete: (traceId) => invoke('myagent:langchain:request', 'traces.delete', { traceId }),
++      evals: (options) => invoke('myagent:langchain:request', 'traces.evals', options ?? {}),
++    },
++  },
+   meetings: {
+     list: () => invoke('myagent:meetings:list'),
+     save: (payload) => invoke('myagent:meetings:save', payload),
+diff --git a/src/shared/app-pages.json b/src/shared/app-pages.json
+index f3cc140..41f80f4 100644
+--- a/src/shared/app-pages.json
++++ b/src/shared/app-pages.json
+@@ -8,6 +8,7 @@
+   "/activity": "Activity",
+   "/apps": "Connections",
+   "/phones": "Phones",
++  "/agent-studio": "Agent Studio",
+   "/channels": "Channels",
+   "/usage": "Usage",
+   "/vault": "Vault",
+diff --git a/src/shared/app-route-groups.json b/src/shared/app-route-groups.json
+index 3cc50dc..bfa5f4d 100644
+--- a/src/shared/app-route-groups.json
++++ b/src/shared/app-route-groups.json
+@@ -1,5 +1,5 @@
+ {
+-  "sidebar": ["/", "/search", "/people", "/library", "/tasks", "/reminders", "/activity", "/apps", "/phones", "/channels", "/usage", "/vault"],
++  "sidebar": ["/", "/search", "/people", "/library", "/tasks", "/reminders", "/activity", "/apps", "/phones", "/agent-studio", "/channels", "/usage", "/vault"],
+   "settings": [
+     "/settings",
+     "/settings/notifications",
+@@ -30,6 +30,7 @@
+     "/activity",
+     "/apps",
+     "/phones",
++    "/agent-studio",
+     "/channels",
+     "/settings",
+     "/settings/notifications",
+diff --git a/src/web/components/bots.tsx b/src/web/components/bots.tsx
+index 6e89b95..d4af50b 100644
+--- a/src/web/components/bots.tsx
++++ b/src/web/components/bots.tsx
+@@ -30,6 +30,7 @@ import {
+   Send,
+   Settings,
+   Smartphone,
++  Workflow,
+   X,
+   type IconComponent,
+ } from '../ui/common-icons';
+@@ -276,6 +277,7 @@ const sidebarIcons: Partial<Record<(typeof sidebarItems)[number]['path'], IconCo
+   '/reminders': ListChecks,
+   '/activity': CalendarClock,
+   '/phones': Smartphone,
++  '/agent-studio': Workflow,
+   '/channels': Send,
+   '/library': FileText,
+ };
+diff --git a/src/web/components/page-title.tsx b/src/web/components/page-title.tsx
+index a9ec777..606e7bf 100644
+--- a/src/web/components/page-title.tsx
++++ b/src/web/components/page-title.tsx
+@@ -8,6 +8,7 @@ const subtitles: Record<string, string> = {
+   '/tasks': 'Every schedule in one place.',
+   '/reminders': 'To-dos, reminders and media jobs in step with your phone.',
+   '/activity': 'Running now and the last 7 days in one place.',
++  '/agent-studio': 'Workflows, memory, knowledge, guardrails and local traces in one place.',
+   '/settings/backup': 'Back up, verify and restore My Agent data.',
+   '/settings/quick-bar': 'Open the Quick bar over any app with a shortcut.',
+   '/settings/calm': 'Topic controls, quiet hours and a calm daily maximum.',
+diff --git a/src/web/lib/myagent-desktop.ts b/src/web/lib/myagent-desktop.ts
+index c4abccd..02ab151 100644
+--- a/src/web/lib/myagent-desktop.ts
++++ b/src/web/lib/myagent-desktop.ts
+@@ -152,6 +152,112 @@ export type MyAgentDesktopBridge = {
+     stopAll(): Promise<MyAgentActivityAnswer>;
+     steer(payload: { taskId: string; sentence: string }): Promise<MyAgentActivityAnswer>;
+   };
++  langchain?: {
++    workflows: {
++      list(): Promise<LangchainAnswer<{ workflows: LangchainWorkflow[]; count?: number }>>;
++      run(
++        workflowId: string,
++        initialState?: Record<string, unknown>,
++      ): Promise<LangchainAnswer<{ run: LangchainWorkflowRun }>>;
++      runs(options?: {
++        workflowId?: string;
++        limit?: number;
++        offset?: number;
++      }): Promise<LangchainAnswer<{ runs: LangchainWorkflowRun[]; count?: number }>>;
++      getRun(runId: string): Promise<LangchainAnswer<{ run: LangchainWorkflowRun }>>;
++      resume(
++        runId: string,
++        options: { approved: boolean; statePatch?: Record<string, unknown>; note?: string },
++      ): Promise<LangchainAnswer<{ run: LangchainWorkflowRun }>>;
++      rewind(
++        runId: string,
++        checkpointId: string,
++        options?: { statePatch?: Record<string, unknown> },
++      ): Promise<LangchainAnswer<{ run: LangchainWorkflowRun }>>;
++    };
++    memory: {
++      list(filter?: {
++        layer?: LangchainMemoryLayer;
++        layers?: LangchainMemoryLayer[];
++        namespace?: string;
++        limit?: number;
++        offset?: number;
++      }): Promise<LangchainAnswer<{ memories: LangchainMemory[]; count?: number }>>;
++      put(input: LangchainMemoryInput): Promise<LangchainAnswer<{ memory: LangchainMemory }>>;
++      recall(input: {
++        query: string;
++        layer?: LangchainMemoryLayer;
++        layers?: LangchainMemoryLayer[];
++        namespace?: string;
++        limit?: number;
++      }): Promise<LangchainAnswer<{ memories: LangchainMemory[]; count?: number }>>;
++      delete(id: string): Promise<LangchainAnswer<{ ok: boolean; id: string }>>;
++    };
++    rag: {
++      list(): Promise<LangchainAnswer<{ documents: LangchainRagDocument[]; count?: number }>>;
++      index(input: LangchainRagIndexInput): Promise<LangchainAnswer<{ document: LangchainRagDocument }>>;
++      retrieve(input: {
++        query: string;
++        topK?: number;
++        sourceTypes?: string[];
++        rewriteQueries?: boolean;
++      }): Promise<
++        LangchainAnswer<{
++          results: LangchainRagResult[];
++          rewrittenQueries?: string[];
++          count?: number;
++        }>
++      >;
++      delete(docId: string): Promise<LangchainAnswer<{ ok: boolean; docId: string }>>;
++    };
++    middleware: {
++      list(): Promise<LangchainAnswer<{ rules: LangchainMiddlewareRule[]; count?: number }>>;
++      create(input: {
++        kind: LangchainMiddlewareKind;
++        name?: string;
++        priority?: number;
++        enabled?: boolean;
++        config?: Record<string, unknown>;
++      }): Promise<LangchainAnswer<{ rule: LangchainMiddlewareRule }>>;
++      update(
++        id: string,
++        patch: {
++          name?: string;
++          priority?: number;
++          enabled?: boolean;
++          config?: Record<string, unknown>;
++        },
++      ): Promise<LangchainAnswer<{ rule: LangchainMiddlewareRule }>>;
++      delete(id: string): Promise<LangchainAnswer<{ ok: boolean; id: string }>>;
++      check(input: {
++        toolName: string;
++        args?: Record<string, unknown>;
++        estimatedCostUsd?: number;
++      }): Promise<LangchainAnswer<Record<string, unknown>>>;
++    };
++    traces: {
++      list(options?: {
++        limit?: number;
++        offset?: number;
++      }): Promise<LangchainAnswer<{ traces: LangchainTrace[]; count?: number }>>;
++      get(traceId: string): Promise<
++        LangchainAnswer<{
++          trace: LangchainTrace;
++          spans: LangchainTraceSpan[];
++          spanTree: LangchainTraceSpan[];
++        }>
++      >;
++      evaluate(
++        traceId: string,
++        checks: Record<string, unknown>,
++      ): Promise<LangchainAnswer<{ evaluation: LangchainEval }>>;
++      delete(traceId: string): Promise<LangchainAnswer<{ ok: boolean; id: string }>>;
++      evals(options?: {
++        traceId?: string;
++        limit?: number;
++      }): Promise<LangchainAnswer<{ evaluations: LangchainEval[]; count?: number }>>;
++    };
++  };
+   meetings?: {
+     list(): Promise<MyAgentMeetingsAnswer>;
+     save(payload: {
+@@ -496,6 +602,199 @@ export type MyAgentActivityAnswer = {
+   message?: string;
+ };
+ 
++export type LangchainAnswer<T = unknown> =
++  | { ok: true; status: number; data: T }
++  | { ok: false; message: string; status?: number };
++
++export type LangchainWorkflowNode = {
++  id: string;
++  kind?: string;
++  requiresApproval?: boolean;
++  config?: Record<string, unknown>;
++  maxVisits?: number;
++};
++
++export type LangchainWorkflow = {
++  id: string;
++  profileId?: string;
++  name: string;
++  description?: string;
++  entryNode: string;
++  nodes: LangchainWorkflowNode[];
++  edges?: Array<Record<string, unknown>>;
++  maxSteps?: number;
++  createdAtMs?: number;
++  updatedAtMs?: number;
++};
++
++export type LangchainCheckpoint = {
++  id: string;
++  runId?: string;
++  stepIndex: number;
++  nodeId: string;
++  state?: Record<string, unknown>;
++  status: string;
++  createdAtMs?: number;
++};
++
++export type LangchainInterruptPayload = {
++  nodeId?: string;
++  kind?: string;
++  requiresApproval?: boolean;
++  message?: string;
++  toolName?: string;
++  args?: Record<string, unknown>;
++  toolCallHash?: string;
++  config?: Record<string, unknown>;
++};
++
++export type LangchainWorkflowRun = {
++  id: string;
++  workflowId: string;
++  status: string;
++  entryNode?: string;
++  currentNodeId?: string | null;
++  pendingNodeId?: string | null;
++  interruptPayload?: LangchainInterruptPayload | null;
++  state?: Record<string, unknown>;
++  stepCount?: number;
++  rewindCount?: number;
++  traceId?: string | null;
++  error?: string | null;
++  createdAtMs?: number;
++  updatedAtMs?: number;
++  finishedAtMs?: number | null;
++  checkpoints?: LangchainCheckpoint[];
++};
++
++export type LangchainMemoryLayer = 'semantic' | 'episodic' | 'procedural';
++
++export type LangchainMemory = {
++  id: string;
++  layer: LangchainMemoryLayer;
++  namespace?: string;
++  key: string;
++  content: string;
++  tags?: string[];
++  confidence?: number;
++  sourceRunId?: string | null;
++  accessCount?: number;
++  createdAtMs?: number;
++  updatedAtMs?: number;
++  lastAccessedAtMs?: number | null;
++  score?: number;
++};
++
++export type LangchainMemoryInput = {
++  id?: string;
++  layer: LangchainMemoryLayer;
++  namespace?: string;
++  key: string;
++  content: string;
++  tags?: string[];
++  confidence?: number;
++  sourceRunId?: string;
++};
++
++export type LangchainRagDocument = {
++  id: string;
++  title: string;
++  sourceType?: string;
++  sourceRef?: string | null;
++  contentBytes?: number;
++  chunkCount?: number;
++  createdAtMs?: number;
++  updatedAtMs?: number;
++};
++
++export type LangchainRagIndexInput = {
++  docId?: string;
++  title: string;
++  sourceType?: string;
++  sourceRef?: string;
++  content: string;
++};
++
++export type LangchainRagResult = {
++  docId: string;
++  title: string;
++  sourceType?: string;
++  sourceRef?: string | null;
++  chunkIndex: number;
++  heading?: string;
++  score: number;
++  grade: string;
++  excerpt: string;
++};
++
++export type LangchainMiddlewareKind =
++  | 'retry'
++  | 'rate_limit'
++  | 'pii_redact'
++  | 'approval_gate'
++  | 'cost_cap'
++  | 'context_trim';
++
++export type LangchainMiddlewareRule = {
++  id: string;
++  kind: LangchainMiddlewareKind;
++  name: string;
++  priority?: number;
++  enabled: boolean;
++  config?: Record<string, unknown>;
++  createdAtMs?: number;
++  updatedAtMs?: number;
++};
++
++export type LangchainTrace = {
++  id: string;
++  name: string;
++  kind?: string;
++  status: string;
++  durationMs?: number | null;
++  costUsd?: number;
++  spanCount?: number;
++  runId?: string | null;
++  summary?: unknown;
++  createdAtMs?: number;
++  updatedAtMs?: number;
++  finishedAtMs?: number | null;
++};
++
++export type LangchainTraceSpan = {
++  id: string;
++  traceId?: string;
++  parentSpanId?: string | null;
++  name: string;
++  kind?: string;
++  status?: string;
++  durationMs?: number | null;
++  costUsd?: number;
++  input?: unknown;
++  output?: unknown;
++  metadata?: Record<string, unknown>;
++  seq?: number;
++  children?: LangchainTraceSpan[];
++};
++
++export type LangchainEvalCheck = {
++  name: string;
++  passed: boolean;
++  expected?: unknown;
++  actual?: unknown;
++  detail?: string;
++};
++
++export type LangchainEval = {
++  id: string;
++  traceId: string;
++  score: number;
++  passed: boolean;
++  allPassed?: boolean;
++  checks: LangchainEvalCheck[];
++  createdAtMs?: number;
++};
++
+ export type MyAgentMeetingNote = {
+   id: string;
+   title: string;
+@@ -1571,6 +1870,27 @@ export async function myAgentCalmFeedback(payload: {
+   }
+ }
+ 
++export type MyAgentLangchainBridge = NonNullable<MyAgentDesktopBridge['langchain']>;
++
++export async function myAgentLangchainCall<T>(
++  pick: (bridge: MyAgentLangchainBridge) => Promise<LangchainAnswer<T>>,
++  fallback = 'Agent Studio is not available in this window.',
++): Promise<LangchainAnswer<T>> {
++  const bridge = (window as unknown as { myAgentDesktop?: { langchain?: MyAgentLangchainBridge } })
++    .myAgentDesktop?.langchain;
++  if (!bridge) return { ok: false, message: fallback };
++  try {
++    const answer = await pick(bridge);
++    if (answer && typeof answer === 'object' && typeof answer.ok === 'boolean') return answer;
++    return { ok: false, message: fallback };
++  } catch (cause) {
++    return {
++      ok: false,
++      message: cause instanceof Error && cause.message ? cause.message : fallback,
++    };
++  }
++}
++
+ export function myAgentDesktop(): MyAgentDesktopBridge | null {
+   const bridge = (window as unknown as { myAgentDesktop?: MyAgentDesktopBridge }).myAgentDesktop;
+   if (!bridge || typeof bridge.phones?.state !== 'function' || typeof bridge.apps?.list !== 'function')
+diff --git a/src/web/lib/navigation.ts b/src/web/lib/navigation.ts
+index 54bcf32..022a06c 100644
+--- a/src/web/lib/navigation.ts
++++ b/src/web/lib/navigation.ts
+@@ -11,6 +11,7 @@ const sidebarKeys: Record<string, string> = {
+   '/activity': '',
+   '/apps': '3',
+   '/phones': '8',
++  '/agent-studio': '',
+   '/channels': '4',
+   '/usage': '5',
+   '/vault': '6',
+diff --git a/src/web/pages/agent-studio.css b/src/web/pages/agent-studio.css
+new file mode 100644
+index 0000000..d10f646
+--- /dev/null
++++ b/src/web/pages/agent-studio.css
+@@ -0,0 +1,717 @@
++.as-page {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++  max-width: 920px;
++  padding-bottom: 48px;
++}
++
++.as-intro {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: var(--text-control);
++  line-height: 1.5;
++}
++
++.as-tabs {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  padding: 4px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 14px;
++  background: var(--color-bg-raised);
++}
++
++.as-tab {
++  padding: 7px 14px;
++  border: 0;
++  border-radius: 10px;
++  background: transparent;
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 1.3;
++  white-space: nowrap;
++  cursor: pointer;
++}
++
++.as-tab:hover {
++  background: var(--control-hover);
++  color: var(--color-text);
++}
++
++.as-tab.is-active {
++  background: var(--accent-soft);
++  color: var(--accent);
++  font-weight: 600;
++}
++
++.as-tab:focus-visible,
++.as-chip:focus-visible,
++.as-run-toggle:focus-visible,
++.as-switch:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.as-panel {
++  display: flex;
++  flex-direction: column;
++}
++
++.as-tab-body {
++  display: flex;
++  flex-direction: column;
++  gap: 14px;
++}
++
++.as-notice {
++  margin: 0;
++  padding: 8px 12px;
++  border-radius: 10px;
++  background: var(--accent-soft);
++  color: var(--accent);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.as-section {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 18px 20px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 16px;
++  background: var(--color-bg-raised);
++}
++
++.as-section-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px 12px;
++}
++
++.as-section h2 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++
++.as-hint {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.as-empty {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.as-count {
++  min-width: 24px;
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 600;
++  text-align: center;
++}
++
++.as-list,
++.as-checkpoints,
++.as-citations,
++.as-eval-checks,
++.as-span-tree,
++.as-span-children {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.as-citations {
++  counter-reset: as-citation;
++}
++
++.as-card {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 10px 14px;
++  padding: 12px 14px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.as-card-main {
++  display: flex;
++  flex: 1 1 220px;
++  flex-direction: column;
++  gap: 5px;
++  min-width: 0;
++}
++
++.as-card-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 8px;
++}
++
++.as-card-title {
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.as-card-text {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.5;
++  overflow-wrap: anywhere;
++}
++
++.as-pre-line {
++  white-space: pre-wrap;
++}
++
++.as-meta {
++  margin: 0;
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.as-score {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.4;
++}
++
++.as-badge {
++  flex: none;
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 11px;
++  font-weight: 600;
++  line-height: 1.5;
++  white-space: nowrap;
++}
++
++.as-status-completed,
++.as-status-done,
++.as-grade-high,
++.as-eval-pass {
++  background: var(--success-soft);
++  color: var(--success);
++}
++
++.as-status-running,
++.as-status-waiting_approval,
++.as-grade-medium {
++  background: var(--warning-soft);
++  color: var(--warning);
++}
++
++.as-status-failed,
++.as-status-cancelled,
++.as-status-denied,
++.as-grade-low,
++.as-eval-fail {
++  background: var(--error-soft);
++  color: var(--error);
++}
++
++.as-layer-semantic {
++  background: var(--accent-soft);
++  color: var(--accent);
++}
++
++.as-layer-episodic {
++  background: var(--warning-soft);
++  color: var(--warning);
++}
++
++.as-layer-procedural {
++  background: var(--success-soft);
++  color: var(--success);
++}
++
++.as-field {
++  display: flex;
++  flex-direction: column;
++  gap: 5px;
++  min-width: 0;
++}
++
++.as-label {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.as-textarea,
++.as-select {
++  width: 100%;
++  min-height: 32px;
++  padding: 7px 10px;
++  border: 1px solid var(--input-border, var(--color-border));
++  border-radius: var(--control-radius);
++  background: var(--input-background);
++  color: var(--color-text);
++  font: inherit;
++  font-size: var(--text-control);
++  line-height: 1.45;
++}
++
++.as-textarea {
++  resize: vertical;
++}
++
++.as-mono {
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++  font-size: 12px;
++}
++
++.as-textarea:focus-visible,
++.as-select:focus-visible {
++  outline: 2px solid var(--ring);
++  outline-offset: 2px;
++}
++
++.as-form-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.as-form-row .input,
++.as-form-row > div:first-of-type {
++  flex: 1 1 220px;
++  min-width: 0;
++}
++
++.as-form-row .button {
++  flex: none;
++}
++
++.as-add-form {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++}
++
++.as-grid-two {
++  display: grid;
++  grid-template-columns: repeat(2, minmax(0, 1fr));
++  gap: 10px 12px;
++}
++
++.as-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.as-filters {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++
++.as-chip {
++  padding: 5px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 999px;
++  background: var(--color-bg-page);
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.4;
++  cursor: pointer;
++}
++
++.as-chip:hover {
++  background: var(--control-hover);
++  color: var(--color-text);
++}
++
++.as-chip.is-active {
++  border-color: transparent;
++  background: var(--accent-soft);
++  color: var(--accent);
++  font-weight: 600;
++}
++
++.as-run {
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++}
++
++.as-run-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 10px;
++  padding: 6px 10px 6px 6px;
++}
++
++.as-run-head > .button {
++  margin-left: auto;
++}
++
++.as-run-toggle {
++  display: flex;
++  flex: 1 1 220px;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 10px;
++  min-width: 0;
++  padding: 6px 8px;
++  border: 0;
++  border-radius: 10px;
++  background: transparent;
++  color: var(--color-text);
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++
++.as-run-toggle:hover {
++  background: var(--control-hover);
++}
++
++.as-run-title {
++  flex: 1 1 120px;
++  font-size: 14px;
++  font-weight: 600;
++  line-height: 1.4;
++  overflow-wrap: anywhere;
++}
++
++.as-chevron {
++  color: var(--color-text-secondary);
++  font-size: 12px;
++  line-height: 1;
++}
++
++.as-approval {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  margin: 0 10px 10px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 10px;
++  background: var(--color-bg-raised);
++}
++
++.as-tool-preview {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++}
++
++.as-tool-line {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px;
++  margin: 0;
++  font-size: 13px;
++  line-height: 1.4;
++}
++
++.as-tool-label {
++  color: var(--color-text-tertiary);
++  font-size: 11px;
++  font-weight: 600;
++  text-transform: uppercase;
++  letter-spacing: 0.04em;
++}
++
++.as-tool-message {
++  margin: 0;
++  color: var(--color-text-secondary);
++  font-size: 13px;
++  line-height: 1.45;
++}
++
++.as-code {
++  max-height: 260px;
++  margin: 0;
++  padding: 9px 11px;
++  overflow: auto;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 8px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text);
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++  font-size: 12px;
++  line-height: 1.45;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++}
++
++.as-run-detail {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  margin: 0 10px 10px;
++  padding: 12px;
++  border-top: 1px solid var(--color-border-secondary);
++}
++
++.as-run-error {
++  margin: 0;
++  padding: 8px 10px;
++  border-radius: 8px;
++  background: var(--error-soft);
++  color: var(--error);
++  font-size: 13px;
++  line-height: 1.45;
++  overflow-wrap: anywhere;
++}
++
++.as-checkpoint {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 10px;
++  padding: 7px 9px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 9px;
++  background: var(--color-bg-raised);
++  font-size: 13px;
++  line-height: 1.4;
++}
++
++.as-checkpoint-step {
++  color: var(--color-text-tertiary);
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++}
++
++.as-checkpoint-node {
++  flex: 1 1 100px;
++  font-weight: 500;
++  overflow-wrap: anywhere;
++}
++
++.as-citation {
++  position: relative;
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  padding: 12px 14px 12px 38px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 12px;
++  background: var(--color-bg-page);
++  counter-increment: as-citation;
++}
++
++.as-citation::before {
++  content: counter(as-citation);
++  position: absolute;
++  top: 12px;
++  left: 13px;
++  display: grid;
++  place-items: center;
++  width: 18px;
++  height: 18px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  color: var(--color-text-secondary);
++  font-size: 11px;
++  font-weight: 600;
++  line-height: 1;
++}
++
++.as-memory {
++  align-items: center;
++}
++
++.as-switch {
++  display: inline-flex;
++  align-items: center;
++  gap: 7px;
++  padding: 4px 8px 4px 4px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 999px;
++  background: var(--color-bg-page);
++  color: var(--color-text-secondary);
++  font: inherit;
++  font-size: 12px;
++  font-weight: 500;
++  line-height: 1.3;
++  cursor: pointer;
++}
++
++.as-switch:disabled {
++  cursor: default;
++  opacity: 0.75;
++}
++
++.as-switch-thumb {
++  width: 24px;
++  height: 16px;
++  border-radius: 999px;
++  background: var(--color-bg-subtle);
++  box-shadow: inset 0 0 0 1px var(--color-border-secondary);
++  position: relative;
++  transition: background 120ms ease;
++}
++
++.as-switch-thumb::after {
++  content: '';
++  position: absolute;
++  top: 2px;
++  left: 2px;
++  width: 12px;
++  height: 12px;
++  border-radius: 999px;
++  background: var(--color-text-tertiary);
++  transition: transform 120ms ease;
++}
++
++.as-switch.is-on {
++  color: var(--accent);
++}
++
++.as-switch.is-on .as-switch-thumb {
++  background: var(--accent-soft);
++  box-shadow: inset 0 0 0 1px var(--accent);
++}
++
++.as-switch.is-on .as-switch-thumb::after {
++  background: var(--accent);
++  transform: translateX(8px);
++}
++
++.as-span-item {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.as-span {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 8px;
++  padding: 6px 8px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 8px;
++  background: var(--color-bg-raised);
++  font-size: 13px;
++  line-height: 1.4;
++}
++
++.as-span-name {
++  font-weight: 500;
++  overflow-wrap: anywhere;
++}
++
++.as-span-details {
++  font-size: 12px;
++  color: var(--color-text-secondary);
++}
++
++.as-span-details summary {
++  padding: 2px 4px;
++  cursor: pointer;
++}
++
++.as-span-details .as-code {
++  margin-top: 6px;
++}
++
++.as-eval {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  padding: 10px 12px;
++  border: 1px solid var(--color-border-secondary);
++  border-radius: 10px;
++  background: var(--color-bg-page);
++}
++
++.as-eval-checks {
++  gap: 4px;
++}
++
++.as-eval-checks li {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 6px;
++  font-size: 12px;
++  line-height: 1.45;
++}
++
++.as-eval-name {
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++}
++
++.as-sr-only {
++  position: absolute;
++  width: 1px;
++  height: 1px;
++  padding: 0;
++  margin: -1px;
++  overflow: hidden;
++  clip: rect(0, 0, 0, 0);
++  white-space: nowrap;
++  border: 0;
++}
++
++@media (max-width: 640px) {
++  .as-page {
++    padding-bottom: 32px;
++  }
++  .as-section {
++    padding: 14px;
++  }
++  .as-grid-two {
++    grid-template-columns: minmax(0, 1fr);
++  }
++  .as-run-detail {
++    margin: 0 8px 8px;
++    padding: 10px;
++  }
++  .as-span-details {
++    margin-left: 10px !important;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .as-switch-thumb,
++  .as-switch-thumb::after {
++    transition: none;
++  }
++}
+diff --git a/src/web/pages/agent-studio.tsx b/src/web/pages/agent-studio.tsx
+new file mode 100644
+index 0000000..f015f8e
+--- /dev/null
++++ b/src/web/pages/agent-studio.tsx
+@@ -0,0 +1,1836 @@
++// TASK-3H: One calm Agent Studio page for the local LangChain/LangGraph
++// engine: workflows and runs, 3-layer memory, agentic RAG, guardrails and
++// local traces with offline evals. All calls go through the desktop bridge
++// for the owner profile; no key or address is in this page.
++import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
++import { Button, Input, Notice } from '../ui/ui';
++import {
++  myAgentLangchainCall,
++  type LangchainAnswer,
++  type LangchainEval,
++  type LangchainMemory,
++  type LangchainMemoryLayer,
++  type LangchainMiddlewareKind,
++  type LangchainMiddlewareRule,
++  type LangchainRagDocument,
++  type LangchainRagResult,
++  type LangchainTrace,
++  type LangchainTraceSpan,
++  type LangchainWorkflow,
++  type LangchainWorkflowRun,
++  type MyAgentLangchainBridge,
++} from '../lib/myagent-desktop';
++import './agent-studio.css';
++
++type StudioTab = 'workflows' | 'memory' | 'knowledge' | 'guardrails' | 'traces';
++
++const TABS: ReadonlyArray<{ value: StudioTab; label: string }> = [
++  { value: 'workflows', label: 'Workflows' },
++  { value: 'memory', label: 'Memory' },
++  { value: 'knowledge', label: 'Knowledge (RAG)' },
++  { value: 'guardrails', label: 'Guardrails' },
++  { value: 'traces', label: 'Traces' },
++];
++
++const MEMORY_LAYERS: ReadonlyArray<{ value: LangchainMemoryLayer; label: string }> = [
++  { value: 'semantic', label: 'Semantic' },
++  { value: 'episodic', label: 'Episodic' },
++  { value: 'procedural', label: 'Procedural' },
++];
++
++const GUARDRAIL_KINDS: ReadonlyArray<{ value: LangchainMiddlewareKind; label: string }> = [
++  { value: 'approval_gate', label: 'Approval gate' },
++  { value: 'rate_limit', label: 'Rate limit' },
++  { value: 'cost_cap', label: 'Cost cap' },
++];
++
++function call<T>(
++  pick: (bridge: MyAgentLangchainBridge) => Promise<LangchainAnswer<T>>,
++): Promise<LangchainAnswer<T>> {
++  return myAgentLangchainCall(pick, 'Agent Studio is not available in this window.');
++}
++
++function layerLabel(layer: string): string {
++  const found = MEMORY_LAYERS.find((entry) => entry.value === layer);
++  return found ? found.label : layer;
++}
++
++function prettyJson(value: unknown): string {
++  try {
++    return JSON.stringify(value, null, 2) ?? '';
++  } catch {
++    return String(value);
++  }
++}
++
++function formatWhen(ms: number | null | undefined): string {
++  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
++  const date = new Date(ms);
++  if (Number.isNaN(date.getTime())) return '';
++  return date.toLocaleString(undefined, {
++    month: 'short',
++    day: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++  });
++}
++
++function formatDuration(ms: number | null | undefined): string {
++  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
++  if (ms < 1000) return `${Math.round(ms)} ms`;
++  return `${(ms / 1000).toFixed(1)} s`;
++}
++
++function formatBytes(bytes: number | undefined): string {
++  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
++  if (bytes < 1024) return `${bytes} B`;
++  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
++  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
++}
++
++function scoreText(score: number | undefined): string {
++  if (typeof score !== 'number' || !Number.isFinite(score)) return '';
++  return `${Math.round(score * 100)}%`;
++}
++
++function StatusLine({ error, notice }: { error: string; notice: string }) {
++  return (
++    <>
++      {error && <Notice kind="error">{error}</Notice>}
++      {notice && (
++        <p className="as-notice" role="status" aria-live="polite">
++          {notice}
++        </p>
++      )}
++    </>
++  );
++}
++
++function ToolPreview({ run }: { run: LangchainWorkflowRun }) {
++  const payload = run.interruptPayload;
++  if (!payload) return null;
++  const toolName = payload.toolName || payload.nodeId || 'Tool call';
++  return (
++    <div className="as-tool-preview">
++      <p className="as-tool-line" dir="auto">
++        <span className="as-tool-label">Tool</span>
++        <strong>{toolName}</strong>
++      </p>
++      {payload.message && (
++        <p className="as-tool-message" dir="auto">
++          {payload.message}
++        </p>
++      )}
++      {payload.args && (
++        <pre className="as-code" dir="ltr">
++          {prettyJson(payload.args)}
++        </pre>
++      )}
++    </div>
++  );
++}
++
++function WorkflowsTab() {
++  const [workflows, setWorkflows] = useState<LangchainWorkflow[]>([]);
++  const [runs, setRuns] = useState<LangchainWorkflowRun[]>([]);
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [startingState, setStartingState] = useState('{}');
++  const [openRunId, setOpenRunId] = useState<string | null>(null);
++  const [runDetail, setRunDetail] = useState<LangchainWorkflowRun | null>(null);
++  const [tick, setTick] = useState(0);
++  const mounted = useRef(true);
++
++  const reload = useCallback(() => setTick((value) => value + 1), []);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  useEffect(() => {
++    let active = true;
++    void (async () => {
++      const [workflowAnswer, runAnswer] = await Promise.all([
++        call((lc) => lc.workflows.list()),
++        call((lc) => lc.workflows.runs({ limit: 50 })),
++      ]);
++      if (!active || !mounted.current) return;
++      setLoading(false);
++      if (!workflowAnswer.ok) {
++        setError(workflowAnswer.message);
++        return;
++      }
++      if (!runAnswer.ok) {
++        setError(runAnswer.message);
++        return;
++      }
++      setError('');
++      setWorkflows(workflowAnswer.data.workflows ?? []);
++      setRuns(runAnswer.data.runs ?? []);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [tick]);
++
++  useEffect(() => {
++    if (!openRunId) {
++      setRunDetail(null);
++      return;
++    }
++    let active = true;
++    void (async () => {
++      const answer = await call((lc) => lc.workflows.getRun(openRunId));
++      if (!active || !mounted.current) return;
++      if (!answer.ok) {
++        setError(answer.message);
++        return;
++      }
++      setRunDetail(answer.data.run ?? null);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [openRunId, tick]);
++
++  async function startRun(workflow: LangchainWorkflow) {
++    if (busy) return;
++    let initialState: Record<string, unknown> = {};
++    const raw = startingState.trim();
++    if (raw !== '') {
++      try {
++        const parsed: unknown = JSON.parse(raw);
++        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
++          setError('The starting state must be a JSON object, for example {"topic": "news"}.');
++          return;
++        }
++        initialState = parsed as Record<string, unknown>;
++      } catch {
++        setError('The starting state is not valid JSON.');
++        return;
++      }
++    }
++    setBusy(`run:${workflow.id}`);
++    setNotice('');
++    setError('');
++    const answer = await call((lc) => lc.workflows.run(workflow.id, initialState));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    const run = answer.data.run;
++    if (run?.id) setOpenRunId(run.id);
++    setNotice(
++      run?.status === 'waiting_approval'
++        ? `Started “${workflow.name}”. It is waiting for your approval.`
++        : `Started “${workflow.name}”.`,
++    );
++    reload();
++  }
++
++  async function decide(runId: string, approved: boolean) {
++    if (busy) return;
++    setBusy(`${approved ? 'approve' : 'deny'}:${runId}`);
++    setNotice('');
++    setError('');
++    const answer = await call((lc) => lc.workflows.resume(runId, { approved }));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setNotice(approved ? 'Approved. The run continues.' : 'Denied. The run stopped.');
++    reload();
++  }
++
++  async function rewind(runId: string, checkpointId: string, nodeId: string) {
++    if (busy) return;
++    setBusy(`rewind:${runId}:${checkpointId}`);
++    setNotice('');
++    setError('');
++    const answer = await call((lc) => lc.workflows.rewind(runId, checkpointId));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setNotice(`The run went back to checkpoint “${nodeId}”.`);
++    reload();
++  }
++
++  const hasWorkflows = workflows.length > 0;
++
++  return (
++    <div className="as-tab-body">
++      <StatusLine error={error} notice={notice} />
++
++      <section className="as-section" aria-labelledby="as-workflows-title">
++        <div className="as-section-head">
++          <h2 id="as-workflows-title">Workflows</h2>
++          <Button
++            type="button"
++            variant="secondary"
++            size="sm"
++            disabled={busy !== null}
++            onClick={reload}
++          >
++            Refresh
++          </Button>
++        </div>
++        <p className="as-hint">
++          Start a saved workflow. Runs that need approval wait here with the tool call to review.
++        </p>
++        <div className="as-field">
++          <label className="as-label" htmlFor="as-starting-state">
++            Starting state (JSON, optional)
++          </label>
++          <textarea
++            id="as-starting-state"
++            className="as-textarea as-mono"
++            dir="ltr"
++            rows={2}
++            spellCheck={false}
++            value={startingState}
++            onChange={(event) => setStartingState(event.target.value)}
++          />
++        </div>
++        {loading ? (
++          <p className="as-empty">Loading workflows…</p>
++        ) : !hasWorkflows ? (
++          <p className="as-empty">
++            No workflows yet. Workflows that you or My Agent create appear here.
++          </p>
++        ) : (
++          <ul className="as-list">
++            {workflows.map((workflow) => (
++              <li key={workflow.id} className="as-card">
++                <div className="as-card-main">
++                  <strong className="as-card-title" dir="auto">
++                    {workflow.name}
++                  </strong>
++                  {workflow.description && (
++                    <p className="as-card-text" dir="auto">
++                      {workflow.description}
++                    </p>
++                  )}
++                  <p className="as-meta">
++                    {(workflow.nodes?.length ?? 0) === 1
++                      ? '1 node'
++                      : `${workflow.nodes?.length ?? 0} nodes`}
++                    {workflow.maxSteps ? ` · max ${workflow.maxSteps} steps` : ''}
++                  </p>
++                </div>
++                <Button
++                  type="button"
++                  variant="default"
++                  size="sm"
++                  disabled={busy !== null}
++                  onClick={() => void startRun(workflow)}
++                >
++                  {busy === `run:${workflow.id}` ? 'Starting…' : 'Start run'}
++                </Button>
++              </li>
++            ))}
++          </ul>
++        )}
++      </section>
++
++      <section className="as-section" aria-labelledby="as-runs-title">
++        <div className="as-section-head">
++          <h2 id="as-runs-title">Runs</h2>
++          <span className="as-count">{runs.length}</span>
++        </div>
++        {loading ? (
++          <p className="as-empty">Loading runs…</p>
++        ) : runs.length === 0 ? (
++          <p className="as-empty">No runs yet.</p>
++        ) : (
++          <ul className="as-list">
++            {runs.map((run) => {
++              const open = openRunId === run.id;
++              const waiting = run.status === 'waiting_approval';
++              const detail = open && runDetail && runDetail.id === run.id ? runDetail : null;
++              return (
++                <li key={run.id} className="as-run">
++                  <div className="as-run-head">
++                    <button
++                      type="button"
++                      className="as-run-toggle"
++                      aria-expanded={open}
++                      onClick={() => setOpenRunId(open ? null : run.id)}
++                    >
++                      <span className={`as-badge as-status-${run.status}`}>{run.status}</span>
++                      <span className="as-run-title" dir="auto">
++                        {run.entryNode || run.pendingNodeId || run.workflowId}
++                      </span>
++                      <span className="as-meta">
++                        {run.stepCount ?? 0} steps
++                        {run.rewindCount ? ` · ${run.rewindCount} rewinds` : ''}
++                      </span>
++                      <span className="as-chevron" aria-hidden="true">
++                        {open ? '▾' : '▸'}
++                      </span>
++                    </button>
++                  </div>
++                  {waiting && (
++                    <div className="as-approval">
++                      <ToolPreview run={run} />
++                      <div className="as-actions">
++                        <Button
++                          type="button"
++                          variant="default"
++                          size="sm"
++                          disabled={busy !== null}
++                          onClick={() => void decide(run.id, true)}
++                        >
++                          {busy === `approve:${run.id}` ? 'Approving…' : 'Approve'}
++                        </Button>
++                        <Button
++                          type="button"
++                          variant="secondary"
++                          size="sm"
++                          disabled={busy !== null}
++                          onClick={() => void decide(run.id, false)}
++                        >
++                          {busy === `deny:${run.id}` ? 'Denying…' : 'Deny'}
++                        </Button>
++                      </div>
++                    </div>
++                  )}
++                  {open && (
++                    <div className="as-run-detail">
++                      {!detail ? (
++                        <p className="as-empty">Loading the run…</p>
++                      ) : (
++                        <>
++                          {detail.error && (
++                            <p className="as-run-error" role="alert" dir="auto">
++                              {detail.error}
++                            </p>
++                          )}
++                          <div className="as-field">
++                            <span className="as-label">State</span>
++                            <pre className="as-code" dir="ltr">
++                              {prettyJson(detail.state ?? {})}
++                            </pre>
++                          </div>
++                          <div className="as-field">
++                            <span className="as-label">Checkpoints</span>
++                            {(detail.checkpoints?.length ?? 0) === 0 ? (
++                              <p className="as-empty">No checkpoints saved yet.</p>
++                            ) : (
++                              <ul className="as-checkpoints">
++                                {(detail.checkpoints ?? []).map((checkpoint) => {
++                                  const canRewind =
++                                    checkpoint.status === 'completed' &&
++                                    detail.status !== 'running';
++                                  const rewinding =
++                                    busy === `rewind:${detail.id}:${checkpoint.id}`;
++                                  return (
++                                    <li key={checkpoint.id} className="as-checkpoint">
++                                      <span className="as-checkpoint-step">
++                                        #{checkpoint.stepIndex + 1}
++                                      </span>
++                                      <span className="as-checkpoint-node" dir="auto">
++                                        {checkpoint.nodeId}
++                                      </span>
++                                      <span className={`as-badge as-status-${checkpoint.status}`}>
++                                        {checkpoint.status}
++                                      </span>
++                                      <span className="as-meta">
++                                        {formatWhen(checkpoint.createdAtMs)}
++                                      </span>
++                                      {canRewind && (
++                                        <Button
++                                          type="button"
++                                          variant="secondary"
++                                          size="sm"
++                                          disabled={busy !== null}
++                                          onClick={() =>
++                                            void rewind(detail.id, checkpoint.id, checkpoint.nodeId)
++                                          }
++                                        >
++                                          {rewinding ? 'Rewinding…' : 'Rewind'}
++                                        </Button>
++                                      )}
++                                    </li>
++                                  );
++                                })}
++                              </ul>
++                            )}
++                          </div>
++                        </>
++                      )}
++                    </div>
++                  )}
++                </li>
++              );
++            })}
++          </ul>
++        )}
++      </section>
++    </div>
++  );
++}
++
++function MemoryCard({
++  memory,
++  busy,
++  onDelete,
++}: {
++  memory: LangchainMemory;
++  busy: boolean;
++  onDelete(): void;
++}) {
++  const tags = memory.tags ?? [];
++  return (
++    <li className="as-card as-memory">
++      <div className="as-card-main">
++        <div className="as-card-head">
++          <span className={`as-badge as-layer-${memory.layer}`}>{layerLabel(memory.layer)}</span>
++          <strong className="as-card-title" dir="auto">
++            {memory.key}
++          </strong>
++          {typeof memory.score === 'number' && (
++            <span className="as-score">match {scoreText(memory.score)}</span>
++          )}
++        </div>
++        <p className="as-card-text as-pre-line" dir="auto">
++          {memory.content}
++        </p>
++        {(memory.namespace || tags.length > 0 || memory.updatedAtMs) && (
++          <p className="as-meta">
++            {memory.namespace ? `namespace ${memory.namespace}` : ''}
++            {tags.length > 0 ? ` · tags ${tags.join(', ')}` : ''}
++            {memory.updatedAtMs ? ` · ${formatWhen(memory.updatedAtMs)}` : ''}
++          </p>
++        )}
++      </div>
++      <Button
++        type="button"
++        variant="secondary"
++        size="sm"
++        disabled={busy}
++        onClick={onDelete}
++      >
++        Delete
++      </Button>
++    </li>
++  );
++}
++
++function MemoryTab() {
++  const [memories, setMemories] = useState<LangchainMemory[]>([]);
++  const [recalled, setRecalled] = useState<LangchainMemory[] | null>(null);
++  const [layerFilter, setLayerFilter] = useState<LangchainMemoryLayer | 'all'>('all');
++  const [query, setQuery] = useState('');
++  const [newLayer, setNewLayer] = useState<LangchainMemoryLayer>('semantic');
++  const [newKey, setNewKey] = useState('');
++  const [newContent, setNewContent] = useState('');
++  const [newTags, setNewTags] = useState('');
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [tick, setTick] = useState(0);
++  const mounted = useRef(true);
++
++  const reload = useCallback(() => setTick((value) => value + 1), []);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  useEffect(() => {
++    let active = true;
++    void (async () => {
++      const answer = await call((lc) =>
++        lc.memory.list(layerFilter === 'all' ? {} : { layer: layerFilter }),
++      );
++      if (!active || !mounted.current) return;
++      setLoading(false);
++      if (!answer.ok) {
++        setError(answer.message);
++        return;
++      }
++      setError('');
++      setMemories(answer.data.memories ?? []);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [layerFilter, tick]);
++
++  async function recall() {
++    if (busy) return;
++    const text = query.trim();
++    if (!text) {
++      setError('Type a word or sentence to recall.');
++      return;
++    }
++    setBusy('recall');
++    setError('');
++    setNotice('');
++    const answer = await call((lc) =>
++      lc.memory.recall({
++        query: text,
++        ...(layerFilter === 'all' ? {} : { layer: layerFilter }),
++      }),
++    );
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    const results = answer.data.memories ?? [];
++    setRecalled(results);
++    setNotice(
++      results.length === 0
++        ? 'No memory matched that search.'
++        : results.length === 1
++          ? 'Found 1 matching memory.'
++          : `Found ${results.length} matching memories.`,
++    );
++  }
++
++  async function addMemory() {
++    if (busy) return;
++    const key = newKey.trim();
++    const content = newContent.trim();
++    if (!key || !content) {
++      setError('Give the memory a key and some text.');
++      return;
++    }
++    const tags = newTags
++      .split(',')
++      .map((tag) => tag.trim())
++      .filter(Boolean);
++    setBusy('add');
++    setError('');
++    setNotice('');
++    const answer = await call((lc) =>
++      lc.memory.put({
++        layer: newLayer,
++        key,
++        content,
++        ...(tags.length > 0 ? { tags } : {}),
++      }),
++    );
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setNewKey('');
++    setNewContent('');
++    setNewTags('');
++    setRecalled(null);
++    setNotice(`Saved the ${layerLabel(newLayer).toLowerCase()} memory “${key}”.`);
++    reload();
++  }
++
++  async function removeMemory(memory: LangchainMemory) {
++    if (busy) return;
++    setBusy(`delete:${memory.id}`);
++    setError('');
++    setNotice('');
++    const answer = await call((lc) => lc.memory.delete(memory.id));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setRecalled((current) => (current ? current.filter((item) => item.id !== memory.id) : current));
++    setNotice(`Deleted the memory “${memory.key}”.`);
++    reload();
++  }
++
++  const shown = recalled ?? memories;
++
++  return (
++    <div className="as-tab-body">
++      <StatusLine error={error} notice={notice} />
++
++      <section className="as-section" aria-labelledby="as-memory-search-title">
++        <div className="as-section-head">
++          <h2 id="as-memory-search-title">Memory</h2>
++          <Button
++            type="button"
++            variant="secondary"
++            size="sm"
++            disabled={busy !== null}
++            onClick={reload}
++          >
++            Refresh
++          </Button>
++        </div>
++        <div className="as-filters" role="group" aria-label="Memory layer filter">
++          <button
++            type="button"
++            className={`as-chip${layerFilter === 'all' ? ' is-active' : ''}`}
++            aria-pressed={layerFilter === 'all'}
++            onClick={() => {
++              setLayerFilter('all');
++              setRecalled(null);
++            }}
++          >
++            All layers
++          </button>
++          {MEMORY_LAYERS.map((layer) => (
++            <button
++              key={layer.value}
++              type="button"
++              className={`as-chip${layerFilter === layer.value ? ' is-active' : ''}`}
++              aria-pressed={layerFilter === layer.value}
++              onClick={() => {
++                setLayerFilter(layer.value);
++                setRecalled(null);
++              }}
++            >
++              {layer.label}
++            </button>
++          ))}
++        </div>
++        <form
++          className="as-form-row"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void recall();
++          }}
++        >
++          <label className="as-label as-sr-only" htmlFor="as-memory-query">
++            Search memory in English or Persian
++          </label>
++          <Input
++            id="as-memory-query"
++            dir="auto"
++            lang="fa"
++            placeholder="Search in English or Persian"
++            value={query}
++            disabled={busy !== null}
++            onChange={(event) => setQuery(event.target.value)}
++          />
++          <Button type="submit" variant="default" size="sm" disabled={busy !== null}>
++            {busy === 'recall' ? 'Searching…' : 'Search'}
++          </Button>
++          {recalled && (
++            <Button
++              type="button"
++              variant="secondary"
++              size="sm"
++              disabled={busy !== null}
++              onClick={() => {
++                setRecalled(null);
++                setNotice('');
++              }}
++            >
++              Clear search
++            </Button>
++          )}
++        </form>
++        {loading ? (
++          <p className="as-empty">Loading memory…</p>
++        ) : shown.length === 0 ? (
++          <p className="as-empty">
++            {recalled ? 'No memory matched that search.' : 'No memories saved yet.'}
++          </p>
++        ) : (
++          <ul className="as-list">
++            {shown.map((memory) => (
++              <MemoryCard
++                key={memory.id}
++                memory={memory}
++                busy={busy !== null}
++                onDelete={() => void removeMemory(memory)}
++              />
++            ))}
++          </ul>
++        )}
++      </section>
++
++      <section className="as-section" aria-labelledby="as-memory-add-title">
++        <h2 id="as-memory-add-title">Add a memory</h2>
++        <form
++          className="as-add-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void addMemory();
++          }}
++        >
++          <div className="as-grid-two">
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-memory-layer">
++                Layer
++              </label>
++              <select
++                id="as-memory-layer"
++                className="as-select"
++                value={newLayer}
++                disabled={busy !== null}
++                onChange={(event) => setNewLayer(event.target.value as LangchainMemoryLayer)}
++              >
++                {MEMORY_LAYERS.map((layer) => (
++                  <option key={layer.value} value={layer.value}>
++                    {layer.label}
++                  </option>
++                ))}
++              </select>
++            </div>
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-memory-key">
++                Key
++              </label>
++              <Input
++                id="as-memory-key"
++                dir="auto"
++                maxLength={120}
++                placeholder="For example: preferred language"
++                value={newKey}
++                disabled={busy !== null}
++                onChange={(event) => setNewKey(event.target.value)}
++              />
++            </div>
++          </div>
++          <div className="as-field">
++            <label className="as-label" htmlFor="as-memory-content">
++              Text
++            </label>
++            <textarea
++              id="as-memory-content"
++              className="as-textarea"
++              dir="auto"
++              rows={3}
++              maxLength={4000}
++              placeholder="What should My Agent remember?"
++              value={newContent}
++              disabled={busy !== null}
++              onChange={(event) => setNewContent(event.target.value)}
++            />
++          </div>
++          <div className="as-field">
++            <label className="as-label" htmlFor="as-memory-tags">
++              Tags (comma separated, optional)
++            </label>
++            <Input
++              id="as-memory-tags"
++              dir="auto"
++              placeholder="For example: family, work"
++              value={newTags}
++              disabled={busy !== null}
++              onChange={(event) => setNewTags(event.target.value)}
++            />
++          </div>
++          <div className="as-actions">
++            <Button type="submit" variant="default" size="sm" disabled={busy !== null}>
++              {busy === 'add' ? 'Saving…' : 'Add memory'}
++            </Button>
++          </div>
++        </form>
++      </section>
++    </div>
++  );
++}
++
++function KnowledgeTab() {
++  const [documents, setDocuments] = useState<LangchainRagDocument[]>([]);
++  const [results, setResults] = useState<LangchainRagResult[] | null>(null);
++  const [rewritten, setRewritten] = useState<string[]>([]);
++  const [query, setQuery] = useState('');
++  const [title, setTitle] = useState('');
++  const [content, setContent] = useState('');
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [tick, setTick] = useState(0);
++  const mounted = useRef(true);
++
++  const reload = useCallback(() => setTick((value) => value + 1), []);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  useEffect(() => {
++    let active = true;
++    void (async () => {
++      const answer = await call((lc) => lc.rag.list());
++      if (!active || !mounted.current) return;
++      setLoading(false);
++      if (!answer.ok) {
++        setError(answer.message);
++        return;
++      }
++      setError('');
++      setDocuments(answer.data.documents ?? []);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [tick]);
++
++  async function indexNote() {
++    if (busy) return;
++    const trimmedTitle = title.trim();
++    if (!trimmedTitle || !content.trim()) {
++      setError('Give the note a title and some text.');
++      return;
++    }
++    setBusy('index');
++    setError('');
++    setNotice('');
++    const answer = await call((lc) =>
++      lc.rag.index({
++        title: trimmedTitle,
++        sourceType: 'note',
++        content,
++      }),
++    );
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    const doc = answer.data.document;
++    setTitle('');
++    setContent('');
++    setNotice(
++      doc?.chunkCount
++        ? `Indexed “${trimmedTitle}” in ${doc.chunkCount} chunks.`
++        : `Indexed “${trimmedTitle}”.`,
++    );
++    reload();
++  }
++
++  async function search() {
++    if (busy) return;
++    const text = query.trim();
++    if (!text) {
++      setError('Type a word or question to search.');
++      return;
++    }
++    setBusy('search');
++    setError('');
++    setNotice('');
++    const answer = await call((lc) => lc.rag.retrieve({ query: text, topK: 8 }));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    const list = answer.data.results ?? [];
++    setResults(list);
++    setRewritten(answer.data.rewrittenQueries ?? []);
++    setNotice(
++      list.length === 0
++        ? 'No note matched that search.'
++        : list.length === 1
++          ? 'Found 1 citation.'
++          : `Found ${list.length} ranked citations.`,
++    );
++  }
++
++  async function removeDocument(document: LangchainRagDocument) {
++    if (busy) return;
++    setBusy(`delete:${document.id}`);
++    setError('');
++    setNotice('');
++    const answer = await call((lc) => lc.rag.delete(document.id));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setResults((current) => (current ? current.filter((item) => item.docId !== document.id) : current));
++    setNotice(`Deleted “${document.title}”.`);
++    reload();
++  }
++
++  return (
++    <div className="as-tab-body">
++      <StatusLine error={error} notice={notice} />
++
++      <section className="as-section" aria-labelledby="as-rag-search-title">
++        <h2 id="as-rag-search-title">Knowledge (RAG)</h2>
++        <form
++          className="as-form-row"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void search();
++          }}
++        >
++          <label className="as-label as-sr-only" htmlFor="as-rag-query">
++            Search your notes
++          </label>
++          <Input
++            id="as-rag-query"
++            dir="auto"
++            placeholder="Search your notes, in English or Persian"
++            value={query}
++            disabled={busy !== null}
++            onChange={(event) => setQuery(event.target.value)}
++          />
++          <Button type="submit" variant="default" size="sm" disabled={busy !== null}>
++            {busy === 'search' ? 'Searching…' : 'Search notes'}
++          </Button>
++          {results && (
++            <Button
++              type="button"
++              variant="secondary"
++              size="sm"
++              disabled={busy !== null}
++              onClick={() => {
++                setResults(null);
++                setRewritten([]);
++                setNotice('');
++              }}
++            >
++              Clear search
++            </Button>
++          )}
++        </form>
++        {rewritten.length > 1 && (
++          <p className="as-meta" dir="auto">
++            Search terms: {rewritten.join(' · ')}
++          </p>
++        )}
++        {results === null ? (
++          <p className="as-empty">
++            Index a note, then search it here to get ranked citations from your own files.
++          </p>
++        ) : results.length === 0 ? (
++          <p className="as-empty">No note matched that search.</p>
++        ) : (
++          <ol className="as-citations">
++            {results.map((result) => (
++              <li key={`${result.docId}:${result.chunkIndex}`} className="as-citation">
++                <div className="as-card-head">
++                  <strong className="as-card-title" dir="auto">
++                    {result.title}
++                  </strong>
++                  <span className={`as-badge as-grade-${result.grade}`}>{result.grade}</span>
++                  <span className="as-score">score {result.score.toFixed(2)}</span>
++                </div>
++                {result.heading && (
++                  <p className="as-meta" dir="auto">
++                    {result.heading}
++                  </p>
++                )}
++                <p className="as-card-text" dir="auto">
++                  {result.excerpt}
++                </p>
++                <p className="as-meta">
++                  {result.sourceType ? `${result.sourceType} · ` : ''}
++                  chunk {result.chunkIndex + 1}
++                </p>
++              </li>
++            ))}
++          </ol>
++        )}
++      </section>
++
++      <section className="as-section" aria-labelledby="as-rag-index-title">
++        <h2 id="as-rag-index-title">Index a note</h2>
++        <form
++          className="as-add-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void indexNote();
++          }}
++        >
++          <div className="as-field">
++            <label className="as-label" htmlFor="as-rag-title">
++              Title
++            </label>
++            <Input
++              id="as-rag-title"
++              dir="auto"
++              maxLength={200}
++              placeholder="For example: Travel checklist"
++              value={title}
++              disabled={busy !== null}
++              onChange={(event) => setTitle(event.target.value)}
++            />
++          </div>
++          <div className="as-field">
++            <label className="as-label" htmlFor="as-rag-content">
++              Text or Markdown
++            </label>
++            <textarea
++              id="as-rag-content"
++              className="as-textarea"
++              dir="auto"
++              rows={5}
++              placeholder="Paste a note or Markdown text"
++              value={content}
++              disabled={busy !== null}
++              onChange={(event) => setContent(event.target.value)}
++            />
++          </div>
++          <div className="as-actions">
++            <Button type="submit" variant="default" size="sm" disabled={busy !== null}>
++              {busy === 'index' ? 'Indexing…' : 'Index note'}
++            </Button>
++          </div>
++        </form>
++      </section>
++
++      <section className="as-section" aria-labelledby="as-rag-docs-title">
++        <div className="as-section-head">
++          <h2 id="as-rag-docs-title">Indexed notes</h2>
++          <span className="as-count">{documents.length}</span>
++        </div>
++        {loading ? (
++          <p className="as-empty">Loading notes…</p>
++        ) : documents.length === 0 ? (
++          <p className="as-empty">No notes indexed yet.</p>
++        ) : (
++          <ul className="as-list">
++            {documents.map((document) => (
++              <li key={document.id} className="as-card">
++                <div className="as-card-main">
++                  <strong className="as-card-title" dir="auto">
++                    {document.title}
++                  </strong>
++                  <p className="as-meta">
++                    {document.sourceType || 'note'}
++                    {typeof document.chunkCount === 'number'
++                      ? ` · ${document.chunkCount === 1 ? '1 chunk' : `${document.chunkCount} chunks`}`
++                      : ''}
++                    {document.contentBytes !== undefined
++                      ? ` · ${formatBytes(document.contentBytes)}`
++                      : ''}
++                    {document.updatedAtMs ? ` · ${formatWhen(document.updatedAtMs)}` : ''}
++                  </p>
++                </div>
++                <Button
++                  type="button"
++                  variant="secondary"
++                  size="sm"
++                  disabled={busy !== null}
++                  onClick={() => void removeDocument(document)}
++                >
++                  Delete
++                </Button>
++              </li>
++            ))}
++          </ul>
++        )}
++      </section>
++    </div>
++  );
++}
++
++function configSummary(rule: LangchainMiddlewareRule): string {
++  const config = rule.config ?? {};
++  if (rule.kind === 'approval_gate') {
++    const tools = Array.isArray(config.tools) ? config.tools.join(', ') : '';
++    const minCost = typeof config.minCostUsd === 'number' ? `min cost $${config.minCostUsd}` : '';
++    const parts = [tools ? `tools: ${tools}` : '', minCost].filter(Boolean);
++    return parts.length > 0 ? parts.join(' · ') : 'asks before matching tool calls';
++  }
++  if (rule.kind === 'rate_limit') {
++    const max = typeof config.maxCallsPerMinute === 'number' ? config.maxCallsPerMinute : null;
++    return max === null ? 'rate limited' : `${max} calls per minute`;
++  }
++  if (rule.kind === 'cost_cap') {
++    const max = typeof config.maxCostUsd === 'number' ? config.maxCostUsd : null;
++    return max === null ? 'cost limited' : `cap $${max}`;
++  }
++  if (rule.kind === 'pii_redact') return 'always on';
++  return Object.keys(config).length > 0 ? prettyJson(config) : 'default settings';
++}
++
++function GuardrailsTab() {
++  const [rules, setRules] = useState<LangchainMiddlewareRule[]>([]);
++  const [kind, setKind] = useState<LangchainMiddlewareKind>('approval_gate');
++  const [name, setName] = useState('');
++  const [tools, setTools] = useState('');
++  const [rate, setRate] = useState('60');
++  const [cost, setCost] = useState('1');
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [tick, setTick] = useState(0);
++  const mounted = useRef(true);
++
++  const reload = useCallback(() => setTick((value) => value + 1), []);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  useEffect(() => {
++    let active = true;
++    void (async () => {
++      const answer = await call((lc) => lc.middleware.list());
++      if (!active || !mounted.current) return;
++      setLoading(false);
++      if (!answer.ok) {
++        setError(answer.message);
++        return;
++      }
++      setError('');
++      setRules(answer.data.rules ?? []);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [tick]);
++
++  async function toggleRule(rule: LangchainMiddlewareRule) {
++    if (busy || rule.kind === 'pii_redact') return;
++    setBusy(`toggle:${rule.id}`);
++    setError('');
++    setNotice('');
++    const answer = await call((lc) => lc.middleware.update(rule.id, { enabled: !rule.enabled }));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setNotice(`“${rule.name}” is now ${rule.enabled ? 'off' : 'on'}.`);
++    reload();
++  }
++
++  async function addRule() {
++    if (busy) return;
++    setError('');
++    setNotice('');
++    let config: Record<string, unknown> = {};
++    if (kind === 'approval_gate') {
++      const list = tools
++        .split(',')
++        .map((entry) => entry.trim())
++        .filter(Boolean);
++      if (list.length > 0) config = { ...config, tools: list };
++    } else if (kind === 'rate_limit') {
++      const value = Number(rate);
++      if (!Number.isInteger(value) || value < 1 || value > 100000) {
++        setError('Calls per minute must be a whole number from 1 to 100000.');
++        return;
++      }
++      config = { maxCallsPerMinute: value };
++    } else if (kind === 'cost_cap') {
++      const value = Number(cost);
++      if (!Number.isFinite(value) || value < 0) {
++        setError('The cost cap must be 0 or more.');
++        return;
++      }
++      config = { maxCostUsd: value };
++    }
++    const trimmedName = name.trim();
++    setBusy('add');
++    const answer = await call((lc) =>
++      lc.middleware.create({
++        kind,
++        ...(trimmedName ? { name: trimmedName } : {}),
++        config,
++      }),
++    );
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setName('');
++    setTools('');
++    setNotice('Added the guardrail rule.');
++    reload();
++  }
++
++  async function removeRule(rule: LangchainMiddlewareRule) {
++    if (busy) return;
++    setBusy(`delete:${rule.id}`);
++    setError('');
++    setNotice('');
++    const answer = await call((lc) => lc.middleware.delete(rule.id));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    setNotice(`Deleted “${rule.name}”.`);
++    reload();
++  }
++
++  return (
++    <div className="as-tab-body">
++      <StatusLine error={error} notice={notice} />
++
++      <Notice kind="info">
++        Hard PII redaction is always active. Sensitive values in tool arguments and traces are
++        redacted before they are stored or shown, and this cannot be turned off.
++      </Notice>
++
++      <section className="as-section" aria-labelledby="as-guardrails-list-title">
++        <div className="as-section-head">
++          <h2 id="as-guardrails-list-title">Guardrails</h2>
++          <Button
++            type="button"
++            variant="secondary"
++            size="sm"
++            disabled={busy !== null}
++            onClick={reload}
++          >
++            Refresh
++          </Button>
++        </div>
++        <p className="as-hint">
++          Rules run before a tool call. Approval gates pause for you, rate limits slow bursts and
++          cost caps stop expensive calls.
++        </p>
++        {loading ? (
++          <p className="as-empty">Loading guardrails…</p>
++        ) : rules.length === 0 ? (
++          <p className="as-empty">No guardrail rules yet.</p>
++        ) : (
++          <ul className="as-list">
++            {rules.map((rule) => {
++              const alwaysOn = rule.kind === 'pii_redact';
++              return (
++                <li key={rule.id} className="as-card">
++                  <div className="as-card-main">
++                    <div className="as-card-head">
++                      <strong className="as-card-title" dir="auto">
++                        {rule.name}
++                      </strong>
++                      <span className="as-badge">{rule.kind.replace(/_/g, ' ')}</span>
++                      <span className="as-meta">priority {rule.priority ?? 100}</span>
++                    </div>
++                    <p className="as-card-text" dir="auto">
++                      {configSummary(rule)}
++                    </p>
++                  </div>
++                  <div className="as-actions">
++                    <button
++                      type="button"
++                      role="switch"
++                      aria-checked={rule.enabled}
++                      aria-label={`${rule.name} ${rule.enabled ? 'on' : 'off'}`}
++                      className={`as-switch${rule.enabled ? ' is-on' : ''}`}
++                      disabled={busy !== null || alwaysOn}
++                      onClick={() => void toggleRule(rule)}
++                    >
++                      <span className="as-switch-thumb" aria-hidden="true" />
++                      <span className="as-switch-text">
++                        {alwaysOn ? 'Always on' : rule.enabled ? 'On' : 'Off'}
++                      </span>
++                    </button>
++                    <Button
++                      type="button"
++                      variant="secondary"
++                      size="sm"
++                      disabled={busy !== null}
++                      onClick={() => void removeRule(rule)}
++                    >
++                      Delete
++                    </Button>
++                  </div>
++                </li>
++              );
++            })}
++          </ul>
++        )}
++      </section>
++
++      <section className="as-section" aria-labelledby="as-guardrails-add-title">
++        <h2 id="as-guardrails-add-title">Add a rule</h2>
++        <form
++          className="as-add-form"
++          onSubmit={(event) => {
++            event.preventDefault();
++            void addRule();
++          }}
++        >
++          <div className="as-grid-two">
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-rule-kind">
++                Kind
++              </label>
++              <select
++                id="as-rule-kind"
++                className="as-select"
++                value={kind}
++                disabled={busy !== null}
++                onChange={(event) => setKind(event.target.value as LangchainMiddlewareKind)}
++              >
++                {GUARDRAIL_KINDS.map((entry) => (
++                  <option key={entry.value} value={entry.value}>
++                    {entry.label}
++                  </option>
++                ))}
++              </select>
++            </div>
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-rule-name">
++                Name (optional)
++              </label>
++              <Input
++                id="as-rule-name"
++                dir="auto"
++                maxLength={120}
++                placeholder="For example: Ask before sending"
++                value={name}
++                disabled={busy !== null}
++                onChange={(event) => setName(event.target.value)}
++              />
++            </div>
++          </div>
++          {kind === 'approval_gate' && (
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-rule-tools">
++                Tools that need approval (comma separated, optional)
++              </label>
++              <Input
++                id="as-rule-tools"
++                dir="ltr"
++                placeholder="For example: send_email, delete_file"
++                value={tools}
++                disabled={busy !== null}
++                onChange={(event) => setTools(event.target.value)}
++              />
++            </div>
++          )}
++          {kind === 'rate_limit' && (
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-rule-rate">
++                Calls per minute
++              </label>
++              <Input
++                id="as-rule-rate"
++                type="number"
++                min={1}
++                max={100000}
++                value={rate}
++                disabled={busy !== null}
++                onChange={(event) => setRate(event.target.value)}
++              />
++            </div>
++          )}
++          {kind === 'cost_cap' && (
++            <div className="as-field">
++              <label className="as-label" htmlFor="as-rule-cost">
++                Maximum cost in USD per tool call
++              </label>
++              <Input
++                id="as-rule-cost"
++                type="number"
++                min={0}
++                step="0.01"
++                value={cost}
++                disabled={busy !== null}
++                onChange={(event) => setCost(event.target.value)}
++              />
++            </div>
++          )}
++          <div className="as-actions">
++            <Button type="submit" variant="default" size="sm" disabled={busy !== null}>
++              {busy === 'add' ? 'Adding…' : 'Add rule'}
++            </Button>
++          </div>
++        </form>
++      </section>
++    </div>
++  );
++}
++
++function SpanNode({ span, depth }: { span: LangchainTraceSpan; depth: number }) {
++  const hasDetail =
++    span.input !== undefined && span.input !== null
++      ? true
++      : span.output !== undefined && span.output !== null
++        ? true
++        : span.metadata !== undefined && span.metadata !== null && Object.keys(span.metadata).length > 0;
++  return (
++    <li className="as-span-item">
++      <div className="as-span" style={{ paddingLeft: `${Math.min(depth, 8) * 18 + 10}px` }}>
++        <span className="as-span-name" dir="auto">
++          {span.name}
++        </span>
++        {span.kind && <span className="as-badge">{span.kind}</span>}
++        {span.status && <span className={`as-badge as-status-${span.status}`}>{span.status}</span>}
++        <span className="as-meta">{formatDuration(span.durationMs)}</span>
++        {typeof span.costUsd === 'number' && span.costUsd > 0 && (
++          <span className="as-meta">${span.costUsd.toFixed(4)}</span>
++        )}
++      </div>
++      {hasDetail && (
++        <details className="as-span-details" style={{ marginLeft: `${Math.min(depth, 8) * 18 + 10}px` }}>
++          <summary>Span details</summary>
++          {span.input !== undefined && span.input !== null && (
++            <pre className="as-code" dir="ltr">
++              {prettyJson(span.input)}
++            </pre>
++          )}
++          {span.output !== undefined && span.output !== null && (
++            <pre className="as-code" dir="ltr">
++              {prettyJson(span.output)}
++            </pre>
++          )}
++        </details>
++      )}
++      {span.children && span.children.length > 0 && (
++        <ul className="as-span-children">
++          {span.children.map((child) => (
++            <SpanNode key={child.id} span={child} depth={depth + 1} />
++          ))}
++        </ul>
++      )}
++    </li>
++  );
++}
++
++function TraceTree({ tree }: { tree: LangchainTraceSpan[] }) {
++  if (tree.length === 0) return <p className="as-empty">This trace has no spans.</p>;
++  return (
++    <ul className="as-span-tree">
++      {tree.map((span) => (
++        <SpanNode key={span.id} span={span} depth={0} />
++      ))}
++    </ul>
++  );
++}
++
++function TracesTab() {
++  const [traces, setTraces] = useState<LangchainTrace[]>([]);
++  const [openId, setOpenId] = useState<string | null>(null);
++  const [detail, setDetail] = useState<{
++    trace: LangchainTrace;
++    spans: LangchainTraceSpan[];
++    spanTree: LangchainTraceSpan[];
++  } | null>(null);
++  const [evaluations, setEvaluations] = useState<LangchainEval[]>([]);
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const [busy, setBusy] = useState<string | null>(null);
++  const [tick, setTick] = useState(0);
++  const mounted = useRef(true);
++
++  const reload = useCallback(() => setTick((value) => value + 1), []);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  useEffect(() => {
++    let active = true;
++    void (async () => {
++      const answer = await call((lc) => lc.traces.list({ limit: 50 }));
++      if (!active || !mounted.current) return;
++      setLoading(false);
++      if (!answer.ok) {
++        setError(answer.message);
++        return;
++      }
++      setError('');
++      setTraces(answer.data.traces ?? []);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [tick]);
++
++  useEffect(() => {
++    if (!openId) {
++      setDetail(null);
++      setEvaluations([]);
++      return;
++    }
++    let active = true;
++    void (async () => {
++      const [traceAnswer, evalAnswer] = await Promise.all([
++        call((lc) => lc.traces.get(openId)),
++        call((lc) => lc.traces.evals({ traceId: openId, limit: 5 })),
++      ]);
++      if (!active || !mounted.current) return;
++      if (!traceAnswer.ok) {
++        setError(traceAnswer.message);
++        return;
++      }
++      setDetail({
++        trace: traceAnswer.data.trace,
++        spans: traceAnswer.data.spans ?? [],
++        spanTree: traceAnswer.data.spanTree ?? [],
++      });
++      setEvaluations(evalAnswer.ok ? (evalAnswer.data.evaluations ?? []) : []);
++    })();
++    return () => {
++      active = false;
++    };
++  }, [openId, tick]);
++
++  async function runEval(traceId: string) {
++    if (busy) return;
++    setBusy(`eval:${traceId}`);
++    setError('');
++    setNotice('');
++    const answer = await call((lc) =>
++      lc.traces.evaluate(traceId, { maxDurationMs: 60000, maxCostUsd: 1 }),
++    );
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    const evaluation = answer.data.evaluation;
++    if (evaluation) {
++      setEvaluations((current) => [evaluation, ...current].slice(0, 5));
++      setNotice(
++        evaluation.passed
++          ? `Quick eval passed with ${scoreText(evaluation.score)}.`
++          : `Quick eval scored ${scoreText(evaluation.score)}.`,
++      );
++    }
++    reload();
++  }
++
++  async function removeTrace(trace: LangchainTrace) {
++    if (busy) return;
++    setBusy(`delete:${trace.id}`);
++    setError('');
++    setNotice('');
++    const answer = await call((lc) => lc.traces.delete(trace.id));
++    if (!mounted.current) return;
++    setBusy(null);
++    if (!answer.ok) {
++      setError(answer.message);
++      return;
++    }
++    if (openId === trace.id) setOpenId(null);
++    setNotice(`Deleted the trace “${trace.name}”.`);
++    reload();
++  }
++
++  return (
++    <div className="as-tab-body">
++      <StatusLine error={error} notice={notice} />
++
++      <section className="as-section" aria-labelledby="as-traces-title">
++        <div className="as-section-head">
++          <h2 id="as-traces-title">Local traces</h2>
++          <Button
++            type="button"
++            variant="secondary"
++            size="sm"
++            disabled={busy !== null}
++            onClick={reload}
++          >
++            Refresh
++          </Button>
++        </div>
++        <p className="as-hint">
++          Traces stay on this computer. Open one to see its spans, then run a quick offline check.
++        </p>
++        {loading ? (
++          <p className="as-empty">Loading traces…</p>
++        ) : traces.length === 0 ? (
++          <p className="as-empty">No traces yet. Run a workflow to make the first one.</p>
++        ) : (
++          <ul className="as-list">
++            {traces.map((trace) => {
++              const open = openId === trace.id;
++              const spanCount = trace.spanCount ?? 0;
++              return (
++                <li key={trace.id} className="as-run">
++                  <div className="as-run-head">
++                    <button
++                      type="button"
++                      className="as-run-toggle"
++                      aria-expanded={open}
++                      onClick={() => setOpenId(open ? null : trace.id)}
++                    >
++                      <span className={`as-badge as-status-${trace.status}`}>{trace.status}</span>
++                      <span className="as-run-title" dir="auto">
++                        {trace.name}
++                      </span>
++                      <span className="as-meta">
++                        {formatDuration(trace.durationMs)} ·{' '}
++                        {spanCount === 1 ? '1 span' : `${spanCount} spans`}
++                      </span>
++                      <span className="as-chevron" aria-hidden="true">
++                        {open ? '▾' : '▸'}
++                      </span>
++                    </button>
++                    <Button
++                      type="button"
++                      variant="secondary"
++                      size="sm"
++                      disabled={busy !== null}
++                      onClick={() => void removeTrace(trace)}
++                    >
++                      Delete
++                    </Button>
++                  </div>
++                  {open && (
++                    <div className="as-run-detail">
++                      {!detail || detail.trace.id !== trace.id ? (
++                        <p className="as-empty">Loading the trace…</p>
++                      ) : (
++                        <>
++                          <div className="as-actions">
++                            <Button
++                              type="button"
++                              variant="default"
++                              size="sm"
++                              disabled={busy !== null}
++                              onClick={() => void runEval(trace.id)}
++                            >
++                              {busy === `eval:${trace.id}` ? 'Running…' : 'Run quick eval'}
++                            </Button>
++                            <span className="as-meta">
++                              {formatWhen(detail.trace.createdAtMs)}
++                              {detail.trace.kind ? ` · ${detail.trace.kind}` : ''}
++                              {detail.trace.runId ? ` · run ${detail.trace.runId}` : ''}
++                            </span>
++                          </div>
++                          <div className="as-field">
++                            <span className="as-label">Span tree</span>
++                            <TraceTree tree={detail.spanTree} />
++                          </div>
++                          {evaluations.length > 0 && (
++                            <div className="as-field">
++                              <span className="as-label">Evals</span>
++                              <ul className="as-list">
++                                {evaluations.map((evaluation) => (
++                                  <li key={evaluation.id} className="as-eval">
++                                    <div className="as-card-head">
++                                      <span
++                                        className={`as-badge ${evaluation.passed ? 'as-eval-pass' : 'as-eval-fail'}`}
++                                      >
++                                        {evaluation.passed ? 'passed' : 'failed'}
++                                      </span>
++                                      <span className="as-score">
++                                        score {scoreText(evaluation.score)}
++                                      </span>
++                                      <span className="as-meta">
++                                        {formatWhen(evaluation.createdAtMs)}
++                                      </span>
++                                    </div>
++                                    <ul className="as-eval-checks">
++                                      {(evaluation.checks ?? []).map((check) => (
++                                        <li key={check.name}>
++                                          <span
++                                            className={`as-badge ${check.passed ? 'as-eval-pass' : 'as-eval-fail'}`}
++                                          >
++                                            {check.passed ? 'pass' : 'fail'}
++                                          </span>{' '}
++                                          <span className="as-eval-name">{check.name}</span>
++                                          {check.detail && (
++                                            <span className="as-meta" dir="auto">
++                                              {' '}
++                                              {check.detail}
++                                            </span>
++                                          )}
++                                        </li>
++                                      ))}
++                                    </ul>
++                                  </li>
++                                ))}
++                              </ul>
++                            </div>
++                          )}
++                        </>
++                      )}
++                    </div>
++                  )}
++                </li>
++              );
++            })}
++          </ul>
++        )}
++      </section>
++    </div>
++  );
++}
++
++export function AgentStudio() {
++  const [tab, setTab] = useState<StudioTab>('workflows');
++
++  function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
++    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
++    event.preventDefault();
++    const offset = event.key === 'ArrowRight' ? 1 : -1;
++    const next = TABS[(index + offset + TABS.length) % TABS.length];
++    setTab(next.value);
++    const element = document.getElementById(`as-tab-${next.value}`);
++    if (element) element.focus();
++  }
++
++  return (
++    <section className="as-page" aria-label="Agent Studio">
++      <p className="as-intro">
++        Run workflows, keep layered memory, search your own notes, set guardrails and inspect local
++        traces. Everything stays on this computer for the owner profile.
++      </p>
++      <div className="as-tabs" role="tablist" aria-label="Agent Studio sections">
++        {TABS.map((entry, index) => {
++          const selected = tab === entry.value;
++          return (
++            <button
++              key={entry.value}
++              id={`as-tab-${entry.value}`}
++              type="button"
++              role="tab"
++              aria-selected={selected}
++              aria-controls={`as-panel-${entry.value}`}
++              tabIndex={selected ? 0 : -1}
++              className={`as-tab${selected ? ' is-active' : ''}`}
++              onClick={() => setTab(entry.value)}
++              onKeyDown={(event) => moveTab(event, index)}
++            >
++              {entry.label}
++            </button>
++          );
++        })}
++      </div>
++      <div
++        id={`as-panel-${tab}`}
++        className="as-panel"
++        role="tabpanel"
++        aria-labelledby={`as-tab-${tab}`}
++      >
++        {tab === 'workflows' && <WorkflowsTab />}
++        {tab === 'memory' && <MemoryTab />}
++        {tab === 'knowledge' && <KnowledgeTab />}
++        {tab === 'guardrails' && <GuardrailsTab />}
++        {tab === 'traces' && <TracesTab />}
++      </div>
++    </section>
++  );
++}
++
++export default AgentStudio;
+diff --git a/src/web/workspace.tsx b/src/web/workspace.tsx
+index c2a2a95..7acb341 100644
+--- a/src/web/workspace.tsx
++++ b/src/web/workspace.tsx
+@@ -65,6 +65,7 @@ const Library = lazyNamed(() => import('./pages/library'), 'Library');
+ const Scheduled = lazyNamed(() => import('./pages/tasks'), 'Scheduled');
+ const TasksReminders = lazyNamed(() => import('./pages/tasks-reminders'), 'TasksReminders');
+ const ActivityPage = lazyNamed(() => import('./pages/activity'), 'ActivityPage');
++const AgentStudio = lazyNamed(() => import('./pages/agent-studio'), 'AgentStudio');
+ const SearchPage = lazyNamed(() => import('./pages/search'), 'SearchPage');
+ const PeoplePage = lazy(() => import('./pages/people'));
+ const BackupSettings = lazyNamed(() => import('./pages/backup'), 'BackupSettings');
+@@ -456,6 +457,7 @@ export default function WorkspaceView({
+                   {path === '/people' && <PeoplePage />}
+                   {path === '/reminders' && <TasksReminders />}
+                   {path === '/activity' && <ActivityPage />}
++                  {path === '/agent-studio' && <AgentStudio />}
+                   {path === '/settings/backup' && <BackupSettings />}
+                   {path === '/settings/quick-bar' && <QuickBarSettings />}
+                   {path === '/settings/calm' && <CalmSettings />}

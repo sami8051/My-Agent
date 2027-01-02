@@ -531,6 +531,7 @@ const myagentParts = [
   'calm-prefs.mjs',
   'people-privacy.mjs',
   'access-timer.mjs',
+  'langchain-bridge.mjs',
   'my-apps-versions.mjs',
   join('miniapps', 'server.mjs'),
 ];
